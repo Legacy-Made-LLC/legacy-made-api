@@ -74,3 +74,14 @@ export interface EntitlementInfo {
     cancellationPending: boolean;
   };
 }
+
+/**
+ * Limits of one sellable tier, for the paywall's plan comparison.
+ * Quotas use -1 for unlimited and MB for storage, as in TierConfig.
+ */
+export interface TierSummary {
+  tier: SubscriptionTier;
+  name: string;
+  pillars: Pillar[];
+  quotas: Record<QuotaFeature, number>;
+}

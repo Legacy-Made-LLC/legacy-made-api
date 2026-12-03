@@ -82,6 +82,9 @@ export const TIER_CONFIG: Record<SubscriptionTier, TierConfig> = {
   },
 };
 
+/** Tiers the paywall compares, in display order. Family isn't on sale. */
+export const PAYWALL_TIERS: SubscriptionTier[] = ['free', 'individual'];
+
 export const UPGRADE_PATH: Partial<Record<SubscriptionTier, SubscriptionTier>> =
   {
     free: 'individual',
