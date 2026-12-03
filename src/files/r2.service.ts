@@ -3,6 +3,7 @@ import {
   S3Client,
   PutObjectCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   DeleteObjectCommand,
   CreateMultipartUploadCommand,
   UploadPartCommand,
@@ -55,6 +56,28 @@ export class R2Service {
     });
 
     return getSignedUrl(this.client, command, { expiresIn });
+  }
+
+  /**
+   * Read an object's stored size.
+   *
+   * @param key - storage key of the object
+   * @returns size in bytes, or null when no object exists at that key
+   */
+  async getObjectSize(key: string): Promise<number | null> {
+    try {
+      const response = await this.client.send(
+        new HeadObjectCommand({ Bucket: this.bucket, Key: key }),
+      );
+      return response.ContentLength ?? 0;
+    } catch (error) {
+      const status = (error as { $metadata?: { httpStatusCode?: number } })
+        .$metadata?.httpStatusCode;
+      if (status === 404) {
+        return null;
+      }
+      throw error;
+    }
   }
 
   /**

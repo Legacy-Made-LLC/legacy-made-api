@@ -126,4 +126,29 @@ describe('EntitlementsController', () => {
       expect(entitlementsService.getEntitlementInfo).not.toHaveBeenCalled();
     });
   });
+
+  describe('getTiers', () => {
+    it('returns Free and Individual limits from the tier config', () => {
+      const tiers = controller.getTiers();
+
+      expect(tiers.map((t) => t.tier)).toEqual(['free', 'individual']);
+      expect(tiers[0].quotas).toMatchObject({
+        entries: 5,
+        wishes: 3,
+        legacy_messages: 2,
+        trusted_contacts: 1,
+        storage_mb: 500,
+      });
+      expect(tiers[1].quotas).toMatchObject({
+        entries: -1,
+        trusted_contacts: 3,
+        storage_mb: 10240,
+      });
+    });
+
+    it('returns copies, so callers cannot change the config', () => {
+      controller.getTiers()[0].quotas.entries = 999;
+      expect(controller.getTiers()[0].quotas.entries).toBe(5);
+    });
+  });
 });
