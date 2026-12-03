@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  HttpException,
   Injectable,
   Logger,
   NotFoundException,
@@ -8,6 +9,7 @@ import { randomBytes } from 'crypto';
 import { and, eq, inArray } from 'drizzle-orm';
 import { ApiConfigService } from '../config/api-config.service';
 import { DbService, DrizzleTransaction } from '../db/db.service';
+import { EntitlementException } from '../entitlements/entitlements.exception';
 import { EntitlementsService } from '../entitlements/entitlements.service';
 import { File, entries, files, messages, wishes } from '../schema';
 import {
@@ -15,6 +17,7 @@ import {
   CreateShareLinkDto,
   FileResponseDto,
   InitiateUploadDto,
+  MAX_FILE_SIZE_BYTES,
 } from './dto';
 import { R2Service } from './r2.service';
 
@@ -224,12 +227,21 @@ export class FilesService {
    * For R2 multipart uploads, this finalizes the upload.
    * For R2 single uploads, this marks the file as complete.
    *
+   * The size the client declared at init is only a claim, so this reads the
+   * stored object's real size and records that instead:
+   * - No object at the key: 400, the file stays pending.
+   * - Larger than the 1 GiB file limit, or the extra bytes don't fit the
+   *   storage quota: the record and the object are deleted, then 400 / 403.
+   * - Otherwise: the record is marked complete with the real size.
+   *
    * Returns the file with signed URLs for immediate access.
    */
   async completeUpload(
     fileId: string,
     dto: CompleteUploadDto,
   ): Promise<FileResponseDto> {
+    let rejection: { error: HttpException; storageKey: string } | null = null;
+
     const file = await this.db.rls(async (tx) => {
       const existingFile = await this.findOneWithPillarCheck(
         tx,
@@ -259,16 +271,92 @@ export class FilesService {
         );
       }
 
+      // Step 1: read what actually landed in storage.
+      const actualSize = await this.r2.getObjectSize(existingFile.storageKey);
+      if (actualSize === null) {
+        throw new BadRequestException(
+          'No uploaded data was found for this file. Upload it before completing.',
+        );
+      }
+
+      // Step 2: reject sizes the init check would have refused.
+      const sizeError = await this.checkStoredSize(
+        tx,
+        existingFile.sizeBytes,
+        actualSize,
+      );
+      if (sizeError) {
+        await tx.delete(files).where(eq(files.id, fileId));
+        rejection = { error: sizeError, storageKey: existingFile.storageKey };
+        return null;
+      }
+
+      // Step 3: mark complete with the real size.
       const [updated] = (await tx
         .update(files)
-        .set({ uploadStatus: 'complete', updatedAt: new Date() })
+        .set({
+          uploadStatus: 'complete',
+          sizeBytes: actualSize,
+          updatedAt: new Date(),
+        })
         .where(eq(files.id, fileId))
         .returning()) as File[];
 
       return updated;
     });
 
-    return this.toFileResponse(file);
+    if (rejection) {
+      // The transaction has committed the record's deletion; drop the bytes.
+      const { error, storageKey } = rejection;
+      try {
+        await this.r2.deleteObject(storageKey);
+      } catch (deleteError) {
+        this.logger.error('Failed to delete rejected upload from storage', {
+          fileId,
+          storageKey,
+          error:
+            deleteError instanceof Error
+              ? deleteError.message
+              : String(deleteError),
+        });
+      }
+      throw error;
+    }
+
+    return this.toFileResponse(file as File);
+  }
+
+  /**
+   * Check a stored object's real size against the limits init enforced on the
+   * declared size.
+   *
+   * @param declaredBytes - size the client declared at init, already counted
+   *   toward storage usage
+   * @param actualBytes - size of the stored object
+   * @returns the error to raise, or null when the size is acceptable
+   */
+  private async checkStoredSize(
+    tx: DrizzleTransaction,
+    declaredBytes: number,
+    actualBytes: number,
+  ): Promise<HttpException | null> {
+    if (actualBytes > MAX_FILE_SIZE_BYTES) {
+      return new BadRequestException(
+        'The uploaded file is larger than the 1 GB limit.',
+      );
+    }
+
+    if (actualBytes <= declaredBytes) {
+      return null;
+    }
+
+    // Usage already includes the declared size, so only the extra bytes
+    // need room.
+    const result = await this.entitlements.canUploadFileSizeInTx(
+      tx,
+      actualBytes - declaredBytes,
+    );
+    return result.allowed ? null : new EntitlementException(result);
   }
 
   /**

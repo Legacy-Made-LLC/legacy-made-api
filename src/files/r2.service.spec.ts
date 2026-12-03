@@ -5,6 +5,7 @@ import {
   S3Client,
   PutObjectCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   DeleteObjectCommand,
   CreateMultipartUploadCommand,
   UploadPartCommand,
@@ -100,6 +101,39 @@ describe('R2Service', () => {
         expect.any(Object),
         expect.any(PutObjectCommand),
         { expiresIn: customExpiry },
+      );
+    });
+  });
+
+  describe('getObjectSize', () => {
+    it('returns the stored size in bytes', async () => {
+      mockS3Client.send = jest.fn().mockResolvedValue({ ContentLength: 4096 });
+
+      await expect(service.getObjectSize('a.pdf')).resolves.toBe(4096);
+      expect(mockS3Client.send).toHaveBeenCalledWith(
+        expect.any(HeadObjectCommand),
+      );
+    });
+
+    it('returns null when no object exists', async () => {
+      mockS3Client.send = jest.fn().mockRejectedValue(
+        Object.assign(new Error('NotFound'), {
+          $metadata: { httpStatusCode: 404 },
+        }),
+      );
+
+      await expect(service.getObjectSize('missing.pdf')).resolves.toBeNull();
+    });
+
+    it('rethrows other storage errors', async () => {
+      mockS3Client.send = jest.fn().mockRejectedValue(
+        Object.assign(new Error('AccessDenied'), {
+          $metadata: { httpStatusCode: 403 },
+        }),
+      );
+
+      await expect(service.getObjectSize('a.pdf')).rejects.toThrow(
+        'AccessDenied',
       );
     });
   });

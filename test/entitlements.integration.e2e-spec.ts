@@ -384,6 +384,39 @@ describeIfEnv('Tier limits integration', () => {
         { limit: 10240, current: 600 },
       );
     });
+
+    it('stops counting uploads abandoned for over a day', async () => {
+      await seedUser('ent_test_storage_pending', { fileSizesMb: [100] });
+      await asOwner(async (tx) => {
+        const [entry] = await tx
+          .select({ id: files.entryId })
+          .from(files)
+          .where(like(files.storageKey, 'ent_test_storage_pending/%'));
+        const pending = (sizeMb: number, ageHours: number, key: string) => ({
+          entryId: entry.id,
+          filename: `${key}.pdf`,
+          mimeType: 'application/pdf',
+          sizeBytes: sizeMb * MB,
+          storageType: 'r2',
+          storageKey: `ent_test_storage_pending/${key}.pdf`,
+          uploadStatus: 'pending',
+          createdAt: new Date(Date.now() - ageHours * 60 * 60 * 1000),
+        });
+        await tx
+          .insert(files)
+          .values([
+            pending(200, 1, 'in_flight'),
+            pending(300, 25, 'abandoned'),
+          ]);
+      });
+      actAs('ent_test_storage_pending');
+
+      const info = await entitlements.getEntitlementInfo();
+      // 100 complete + 200 in flight; the 300 MB abandoned upload is ignored.
+      expect(info.quotas.find((q) => q.feature === 'storage_mb')).toMatchObject(
+        { limit: 500, current: 300 },
+      );
+    });
   });
 
   describe("a trusted contact's file upload", () => {
