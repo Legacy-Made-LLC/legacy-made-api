@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { and, count, eq, ne, sum } from 'drizzle-orm';
+import { and, count, eq, inArray, ne, sum } from 'drizzle-orm';
 import { DbService, DrizzleTransaction } from '../db/db.service';
 import { ApiClsService } from '../lib/api-cls.service';
 import {
@@ -12,6 +12,7 @@ import {
   wishes,
 } from '../schema';
 import {
+  ACTIVE_TRUSTED_CONTACT_STATUSES,
   NON_EXPIRING_TIERS,
   PILLAR_DISPLAY_NAMES,
   QUOTA_DISPLAY_NAMES,
@@ -377,11 +378,20 @@ export class EntitlementsService {
       }
 
       case 'trusted_contacts': {
+        // Only contacts holding a slot count: pending invitations and accepted
+        // contacts. Declined and revoked rows stay for history but free the slot.
         const [tcResult] = await tx
           .select({ count: count() })
           .from(trustedContacts)
           .innerJoin(plans, eq(trustedContacts.planId, plans.id))
-          .where(eq(plans.userId, userId));
+          .where(
+            and(
+              eq(plans.userId, userId),
+              inArray(trustedContacts.accessStatus, [
+                ...ACTIVE_TRUSTED_CONTACT_STATUSES,
+              ]),
+            ),
+          );
         return tcResult?.count ?? 0;
       }
 

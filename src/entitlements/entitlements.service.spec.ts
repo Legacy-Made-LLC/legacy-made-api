@@ -36,6 +36,23 @@ describe('EntitlementsService', () => {
     set: jest.fn().mockReturnThis(),
   });
 
+  /**
+   * No real tier locks a section any more (Free has all four), so tests of the
+   * locked-pillar path lock them on Free for the duration of the test.
+   */
+  const lockFreePillars = () => {
+    const free = TIER_CONFIG.free;
+    const saved = { pillars: free.pillars, viewOnly: free.viewOnlyPillars };
+    beforeEach(() => {
+      free.pillars = ['important_info'];
+      free.viewOnlyPillars = ['wishes', 'messages', 'family_access'];
+    });
+    afterEach(() => {
+      free.pillars = saved.pillars;
+      free.viewOnlyPillars = saved.viewOnly;
+    });
+  };
+
   beforeEach(async () => {
     mockDbService = {
       rls: jest.fn((callback) => callback(createMockTx())),
@@ -102,19 +119,20 @@ describe('EntitlementsService', () => {
 
       expect(freeConfig.name).toBe('Free');
       expect(freeConfig.description).toBe('Get Oriented');
-      expect(freeConfig.pillars).toEqual(['important_info']);
-      expect(freeConfig.viewOnlyPillars).toEqual([
+      expect(freeConfig.pillars).toEqual([
+        'important_info',
         'wishes',
         'messages',
         'family_access',
       ]);
+      expect(freeConfig.viewOnlyPillars).toEqual([]);
       expect(freeConfig.quotas).toEqual({
         entries: 5,
-        wishes: 0,
-        trusted_contacts: 0,
+        wishes: 3,
+        trusted_contacts: 1,
         family_profiles: 0,
-        legacy_messages: 0,
-        storage_mb: 0,
+        legacy_messages: 2,
+        storage_mb: 500,
       });
     });
 
@@ -136,7 +154,7 @@ describe('EntitlementsService', () => {
         trusted_contacts: 3,
         family_profiles: 0,
         legacy_messages: -1, // unlimited
-        storage_mb: 500,
+        storage_mb: 10240, // 10 GB
       });
     });
 
@@ -158,7 +176,7 @@ describe('EntitlementsService', () => {
         trusted_contacts: -1, // unlimited
         family_profiles: 4, // 5 total - 1 primary
         legacy_messages: -1, // unlimited
-        storage_mb: 2000,
+        storage_mb: 10240,
       });
     });
   });
@@ -171,9 +189,26 @@ describe('EntitlementsService', () => {
         );
       });
 
-      it('should allow access to important_info', async () => {
-        const result = await service.canAccessPillar('important_info');
-        expect(result.allowed).toBe(true);
+      it('should allow access to every pillar', async () => {
+        for (const pillar of [
+          'important_info',
+          'wishes',
+          'messages',
+          'family_access',
+        ] as const) {
+          const result = await service.canAccessPillar(pillar);
+          expect(result.allowed).toBe(true);
+        }
+      });
+    });
+
+    describe('a tier without the pillar', () => {
+      lockFreePillars();
+
+      beforeEach(() => {
+        mockDbService.rls.mockImplementation((callback) =>
+          callback(createMockTx('free')),
+        );
       });
 
       it('should deny access to wishes', async () => {
@@ -254,17 +289,17 @@ describe('EntitlementsService', () => {
         expect(result.allowed).toBe(true);
       });
 
-      it('should allow viewing wishes (view-only pillar)', async () => {
+      it('should allow viewing wishes', async () => {
         const result = await service.canViewPillar('wishes');
         expect(result.allowed).toBe(true);
       });
 
-      it('should allow viewing messages (view-only pillar)', async () => {
+      it('should allow viewing messages', async () => {
         const result = await service.canViewPillar('messages');
         expect(result.allowed).toBe(true);
       });
 
-      it('should allow viewing family_access (view-only pillar)', async () => {
+      it('should allow viewing family_access', async () => {
         const result = await service.canViewPillar('family_access');
         expect(result.allowed).toBe(true);
       });
@@ -343,11 +378,16 @@ describe('EntitlementsService', () => {
         );
       });
 
-      it('should deny trusted_contacts (quota is 0)', async () => {
+      it('should allow the first trusted contact', async () => {
         const result = await service.canUseQuota('trusted_contacts');
-        expect(result.allowed).toBe(false);
-        expect(result.reason).toBe('quota_exceeded');
-        expect(result.details?.limit).toBe(0);
+        expect(result.allowed).toBe(true);
+      });
+
+      it('should allow the first wishes and legacy messages', async () => {
+        expect((await service.canUseQuota('wishes')).allowed).toBe(true);
+        expect((await service.canUseQuota('legacy_messages')).allowed).toBe(
+          true,
+        );
       });
 
       it('should deny family_profiles (quota is 0)', async () => {
@@ -356,12 +396,35 @@ describe('EntitlementsService', () => {
         expect(result.reason).toBe('quota_exceeded');
         expect(result.details?.limit).toBe(0);
       });
+    });
 
-      it('should deny legacy_messages (quota is 0)', async () => {
-        const result = await service.canUseQuota('legacy_messages');
+    describe('free tier - at its limits', () => {
+      it.each([
+        ['wishes', 3],
+        ['legacy_messages', 2],
+        ['trusted_contacts', 1],
+      ] as const)('should deny %s at %i', async (feature, limit) => {
+        mockDbService.rls.mockImplementation((callback) =>
+          callback(createMockTx('free', limit)),
+        );
+        const result = await service.canUseQuota(feature);
         expect(result.allowed).toBe(false);
         expect(result.reason).toBe('quota_exceeded');
-        expect(result.details?.limit).toBe(0);
+        expect(result.details).toMatchObject({
+          limit,
+          current: limit,
+          suggestedTier: 'individual',
+        });
+      });
+
+      it.each([
+        ['wishes', 2],
+        ['legacy_messages', 1],
+      ] as const)('should allow %s at %i', async (feature, count) => {
+        mockDbService.rls.mockImplementation((callback) =>
+          callback(createMockTx('free', count)),
+        );
+        expect((await service.canUseQuota(feature)).allowed).toBe(true);
       });
     });
 
@@ -462,14 +525,18 @@ describe('EntitlementsService', () => {
       ).resolves.toBeUndefined();
     });
 
-    it('should throw EntitlementException when access is denied', async () => {
-      mockDbService.rls.mockImplementation((callback) =>
-        callback(createMockTx('free')),
-      );
+    describe('when the tier lacks the pillar', () => {
+      lockFreePillars();
 
-      await expect(service.requirePillarAccess('messages')).rejects.toThrow(
-        EntitlementException,
-      );
+      it('should throw EntitlementException', async () => {
+        mockDbService.rls.mockImplementation((callback) =>
+          callback(createMockTx('free')),
+        );
+
+        await expect(service.requirePillarAccess('messages')).rejects.toThrow(
+          EntitlementException,
+        );
+      });
     });
   });
 
@@ -504,12 +571,13 @@ describe('EntitlementsService', () => {
       expect(info.tier).toBe('free');
       expect(info.tierName).toBe('Free');
       expect(info.tierDescription).toBe('Get Oriented');
-      expect(info.pillars).toEqual(['important_info']);
-      expect(info.viewOnlyPillars).toEqual([
+      expect(info.pillars).toEqual([
+        'important_info',
         'wishes',
         'messages',
         'family_access',
       ]);
+      expect(info.viewOnlyPillars).toEqual([]);
       expect(info.quotas).toHaveLength(6);
 
       const entriesQuota = info.quotas.find((q) => q.feature === 'entries');
@@ -704,21 +772,25 @@ describe('EntitlementsService', () => {
       expect(mockDbService.bypassRls).toHaveBeenCalled();
     });
 
-    it('should deny when plan owner lacks pillar access', async () => {
-      mockClsService.get.mockImplementation((key: string) => {
-        if (key === 'userId') return 'trusted-contact-id';
-        if (key === 'planOwnerId') return 'plan-owner-id';
-        return undefined;
+    describe('when the plan owner lacks the pillar', () => {
+      lockFreePillars();
+
+      it('should deny when plan owner lacks pillar access', async () => {
+        mockClsService.get.mockImplementation((key: string) => {
+          if (key === 'userId') return 'trusted-contact-id';
+          if (key === 'planOwnerId') return 'plan-owner-id';
+          return undefined;
+        });
+
+        // Plan owner on free tier — no access to wishes
+        mockDbService.bypassRls.mockImplementation((callback) =>
+          callback(createMockTx('free')),
+        );
+
+        const result = await service.canAccessPillar('wishes');
+        expect(result.allowed).toBe(false);
+        expect(result.reason).toBe('feature_locked');
       });
-
-      // Plan owner on free tier — no access to wishes
-      mockDbService.bypassRls.mockImplementation((callback) =>
-        callback(createMockTx('free')),
-      );
-
-      const result = await service.canAccessPillar('wishes');
-      expect(result.allowed).toBe(false);
-      expect(result.reason).toBe('feature_locked');
     });
 
     it('should check plan owner quota when planOwnerId is set', async () => {
@@ -780,28 +852,28 @@ describe('EntitlementsService', () => {
       expect(mockDbService.bypassRls).not.toHaveBeenCalled();
     });
 
-    it('should throw EntitlementException when pillar access denied', async () => {
-      mockDbService.rls.mockImplementation((callback) =>
-        callback(createMockTx('free')),
-      );
+    describe('when the tier lacks the pillar', () => {
+      lockFreePillars();
 
-      await expect(
-        service.checkGuardEntitlements({ pillar: 'messages' }),
-      ).rejects.toThrow(EntitlementException);
-    });
+      it('should throw EntitlementException when pillar access denied', async () => {
+        mockDbService.rls.mockImplementation((callback) =>
+          callback(createMockTx('free')),
+        );
 
-    it('should throw EntitlementException when view pillar denied', async () => {
-      // Free tier has all pillars in viewOnlyPillars, so this would need
-      // a pillar not in either list. Let's use a mock to simulate.
-      mockDbService.rls.mockImplementation((callback) =>
-        callback(createMockTx('free')),
-      );
+        await expect(
+          service.checkGuardEntitlements({ pillar: 'messages' }),
+        ).rejects.toThrow(EntitlementException);
+      });
 
-      // Free tier allows viewing all pillars (important_info + viewOnly: wishes, messages, family_access)
-      // So all view checks pass for free tier. Test with edit pillar denied instead.
-      await expect(
-        service.checkGuardEntitlements({ pillar: 'wishes' }),
-      ).rejects.toThrow(EntitlementException);
+      it('should throw EntitlementException when view pillar denied', async () => {
+        mockDbService.rls.mockImplementation((callback) =>
+          callback(createMockTx('free')),
+        );
+
+        await expect(
+          service.checkGuardEntitlements({ pillar: 'wishes' }),
+        ).rejects.toThrow(EntitlementException);
+      });
     });
 
     it('should throw EntitlementException when quota exceeded', async () => {
@@ -814,25 +886,29 @@ describe('EntitlementsService', () => {
       ).rejects.toThrow(EntitlementException);
     });
 
-    it('should check pillar before quota (fail fast on pillar)', async () => {
-      mockDbService.rls.mockImplementation((callback) =>
-        callback(createMockTx('free', 0)),
-      );
+    describe('when the tier lacks the pillar and quota is free', () => {
+      lockFreePillars();
 
-      try {
-        await service.checkGuardEntitlements({
-          pillar: 'messages',
-          quota: 'entries',
-        });
-        fail('Expected EntitlementException');
-      } catch (error) {
-        expect(error).toBeInstanceOf(EntitlementException);
-        const response = (error as EntitlementException).getResponse() as {
-          code: string;
-        };
-        // Should fail on pillar (feature_locked), not quota
-        expect(response.code).toBe('FEATURE_LOCKED');
-      }
+      it('should check pillar before quota (fail fast on pillar)', async () => {
+        mockDbService.rls.mockImplementation((callback) =>
+          callback(createMockTx('free', 0)),
+        );
+
+        try {
+          await service.checkGuardEntitlements({
+            pillar: 'messages',
+            quota: 'entries',
+          });
+          fail('Expected EntitlementException');
+        } catch (error) {
+          expect(error).toBeInstanceOf(EntitlementException);
+          const response = (error as EntitlementException).getResponse() as {
+            code: string;
+          };
+          // Should fail on pillar (feature_locked), not quota
+          expect(response.code).toBe('FEATURE_LOCKED');
+        }
+      });
     });
 
     it('should use a single rls transaction for all checks', async () => {
