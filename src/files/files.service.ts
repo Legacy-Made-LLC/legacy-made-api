@@ -10,7 +10,10 @@ import { and, eq, inArray } from 'drizzle-orm';
 import { ApiConfigService } from '../config/api-config.service';
 import { DbService, DrizzleTransaction } from '../db/db.service';
 import { EntitlementException } from '../entitlements/entitlements.exception';
-import { EntitlementsService } from '../entitlements/entitlements.service';
+import {
+  EntitlementsService,
+  PENDING_UPLOAD_RESERVATION_MS,
+} from '../entitlements/entitlements.service';
 import { File, entries, files, messages, wishes } from '../schema';
 import {
   CompleteUploadDto,
@@ -172,6 +175,7 @@ export class FilesService {
         const uploadUrl = await this.r2.createPresignedUploadUrl(
           storageKey,
           dto.mimeType,
+          dto.sizeBytes,
         );
 
         return {
@@ -230,8 +234,10 @@ export class FilesService {
    * The size the client declared at init is only a claim, so this reads the
    * stored object's real size and records that instead:
    * - No object at the key: 400, the file stays pending.
-   * - Larger than the 1 GiB file limit, or the extra bytes don't fit the
-   *   storage quota: the record and the object are deleted, then 400 / 403.
+   * - Larger than the 1 GiB file limit, or it doesn't fit the storage quota
+   *   (the extra bytes, or the whole file once the upload's 24-hour
+   *   reservation has lapsed): the record and the object are deleted, then
+   *   400 / 403.
    * - Otherwise: the record is marked complete with the real size.
    *
    * Returns the file with signed URLs for immediate access.
@@ -284,6 +290,7 @@ export class FilesService {
         tx,
         existingFile.sizeBytes,
         actualSize,
+        existingFile.createdAt,
       );
       if (sizeError) {
         await tx.delete(files).where(eq(files.id, fileId));
@@ -327,18 +334,25 @@ export class FilesService {
   }
 
   /**
-   * Check a stored object's real size against the limits init enforced on the
-   * declared size.
+   * Check a completed upload's stored size against the file and quota limits.
    *
-   * @param declaredBytes - size the client declared at init, already counted
-   *   toward storage usage
-   * @param actualBytes - size of the stored object
-   * @returns the error to raise, or null when the size is acceptable
+   * - Over the 1 GiB file limit: always refused.
+   * - Reservation still live (pending under 24 hours): usage already counts
+   *   the declared size, so only bytes beyond it need room.
+   * - Reservation lapsed: usage no longer counts this file at all, so the
+   *   whole stored size must fit. Otherwise uploads parked for a day could
+   *   be completed one after another without ever being counted.
+   *
+   * @param declaredBytes - size the client declared at init
+   * @param actualBytes - size of the object in storage
+   * @param createdAt - when the upload was initiated
+   * @returns the error to reject with, or null when the size is allowed
    */
   private async checkStoredSize(
     tx: DrizzleTransaction,
     declaredBytes: number,
     actualBytes: number,
+    createdAt: Date,
   ): Promise<HttpException | null> {
     if (actualBytes > MAX_FILE_SIZE_BYTES) {
       return new BadRequestException(
@@ -346,15 +360,18 @@ export class FilesService {
       );
     }
 
-    if (actualBytes <= declaredBytes) {
+    const reservationLapsed =
+      createdAt.getTime() <= Date.now() - PENDING_UPLOAD_RESERVATION_MS;
+    const bytesNeedingRoom = reservationLapsed
+      ? actualBytes
+      : actualBytes - declaredBytes;
+    if (bytesNeedingRoom <= 0) {
       return null;
     }
 
-    // Usage already includes the declared size, so only the extra bytes
-    // need room.
     const result = await this.entitlements.canUploadFileSizeInTx(
       tx,
-      actualBytes - declaredBytes,
+      bytesNeedingRoom,
     );
     return result.allowed ? null : new EntitlementException(result);
   }

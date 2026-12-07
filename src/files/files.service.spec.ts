@@ -124,6 +124,11 @@ describe('FilesService', () => {
 
       expect(result.fileId).toBe('new-file-id');
       expect(result.uploadUrl).toBe('https://r2.example.com/upload-url');
+      expect(mockR2Service.createPresignedUploadUrl).toHaveBeenCalledWith(
+        expect.any(String),
+        'application/pdf',
+        1024,
+      );
       expect(result.uploadMethod).toBe('PUT');
       expect(result.expiresAt).toBeDefined();
       expect(result.uploadId).toBeUndefined();
@@ -287,7 +292,7 @@ describe('FilesService', () => {
 
     describe('stored size verification', () => {
       /** A transaction whose first select returns a pending file. */
-      const pendingTx = (declaredBytes: number) => {
+      const pendingTx = (declaredBytes: number, createdAt = new Date()) => {
         let whereCalls = 0;
         const tx: any = {
           select: jest.fn().mockReturnThis(),
@@ -300,6 +305,7 @@ describe('FilesService', () => {
                   ...mockFile,
                   uploadStatus: 'pending',
                   sizeBytes: declaredBytes,
+                  createdAt,
                 },
               ]);
             }
@@ -334,6 +340,45 @@ describe('FilesService', () => {
         expect(
           mockEntitlementsService.canUploadFileSizeInTx,
         ).not.toHaveBeenCalled();
+      });
+
+      describe('after the 24-hour reservation lapses', () => {
+        // Usage stops counting a pending upload after a day, so the whole
+        // stored size has to fit again, even when it matches the declaration.
+        const dayAndAMinuteAgo = () =>
+          new Date(Date.now() - 24 * 60 * 60 * 1000 - 60 * 1000);
+
+        it('checks the full stored size against the quota', async () => {
+          pendingTx(5000, dayAndAMinuteAgo());
+          mockR2Service.getObjectSize.mockResolvedValue(4000);
+
+          const result = await service.completeUpload('file-123', {});
+
+          expect(
+            mockEntitlementsService.canUploadFileSizeInTx,
+          ).toHaveBeenCalledWith(expect.anything(), 4000);
+          expect(result.sizeBytes).toBe(4000);
+        });
+
+        it('deletes the file and object when it no longer fits', async () => {
+          const tx = pendingTx(450 * 1024 * 1024, dayAndAMinuteAgo());
+          mockR2Service.getObjectSize.mockResolvedValue(450 * 1024 * 1024);
+          mockEntitlementsService.canUploadFileSizeInTx.mockResolvedValue({
+            allowed: false,
+            reason: 'quota_exceeded',
+            message: 'This file would exceed your storage limit.',
+            details: { feature: 'storage_mb' },
+          });
+
+          await expect(service.completeUpload('file-123', {})).rejects.toThrow(
+            EntitlementException,
+          );
+          expect(tx.delete).toHaveBeenCalled();
+          expect(tx.update).not.toHaveBeenCalled();
+          expect(mockR2Service.deleteObject).toHaveBeenCalledWith(
+            mockFile.storageKey,
+          );
+        });
       });
 
       it('rejects completion when nothing was uploaded', async () => {

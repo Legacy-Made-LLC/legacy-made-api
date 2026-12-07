@@ -41,18 +41,30 @@ export class R2Service {
   }
 
   /**
-   * Generate a presigned URL for direct file upload.
-   * The client uploads directly to R2 using this URL.
+   * Generate a presigned URL for a single-request upload straight to R2.
+   *
+   * The declared size is signed into the URL as `Content-Length`, so R2
+   * refuses a PUT whose body is any other size. Without it, the URL could be
+   * used again after `complete` to replace the recorded file with a much
+   * larger object that no quota or size check would ever see.
+   *
+   * @param key - storage key of the object
+   * @param contentType - MIME type stored with the object
+   * @param contentLength - the size declared at init, in bytes
+   * @param expiresIn - URL lifetime in seconds
+   * @returns the presigned PUT URL
    */
   async createPresignedUploadUrl(
     key: string,
     contentType: string,
+    contentLength: number,
     expiresIn = 3600,
   ): Promise<string> {
     const command = new PutObjectCommand({
       Bucket: this.bucket,
       Key: key,
       ContentType: contentType,
+      ContentLength: contentLength,
     });
 
     return getSignedUrl(this.client, command, { expiresIn });
