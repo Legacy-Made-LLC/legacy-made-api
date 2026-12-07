@@ -64,9 +64,9 @@ export class AuthGuard implements CanActivate {
     const { isAuthenticated, toAuth } =
       await this.clerkClient.authenticateRequest(webApiRequest);
 
-    // A pending session (e.g. an unfinished sign-up task) is authenticated but
-    // toAuth() returns a signed-out object with no userId or sessionClaims,
-    // despite the types; treat it as signed out.
+    // A pending session (one with an open session task, such as choosing an
+    // organization) is authenticated, but toAuth() returns a signed-out object
+    // with no userId or sessionClaims, despite the types; treat it as signed out.
     const auth = isAuthenticated ? toAuth() : null;
     const userId = auth?.userId;
     if (!userId || !isAuthorizedParty(auth.sessionClaims?.azp)) {
