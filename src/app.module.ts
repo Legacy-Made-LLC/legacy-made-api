@@ -3,9 +3,7 @@ import { ConfigModule } from '@nestjs/config';
 import { APP_FILTER, APP_INTERCEPTOR, APP_PIPE } from '@nestjs/core';
 import { ScheduleModule } from '@nestjs/schedule';
 import { SentryGlobalFilter, SentryModule } from '@sentry/nestjs/setup';
-import { ThrottlerModule } from '@nestjs/throttler';
-import { throttlerOptionsFactory } from './auth/throttler-options';
-import { ApiClsService } from './lib/api-cls.service';
+import { ThrottlerConfigModule } from './auth/throttler-options';
 import { ZodSerializerInterceptor, ZodValidationPipe } from 'nestjs-zod';
 import { RequestContextInterceptor } from './lib/request-context.interceptor';
 import { AuthModule } from './auth/auth.module';
@@ -45,10 +43,7 @@ import { RevenuecatModule } from './revenuecat/revenuecat.module';
     // Rate limiting - not applied globally, used via @UseGuards(ThrottlerGuard)
     // on specific endpoints. Limits count per signed-in user, else per client
     // IP (see throttleTracker).
-    ThrottlerModule.forRootAsync({
-      inject: [ApiClsService],
-      useFactory: throttlerOptionsFactory,
-    }),
+    ThrottlerConfigModule,
     CacheModule,
     ApiConfigModule,
     AuthModule, // Must come before DbModule for CLS to be available

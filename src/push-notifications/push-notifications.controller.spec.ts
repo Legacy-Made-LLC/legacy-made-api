@@ -2,7 +2,7 @@ import { Global, INestApplication, Module } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import request from 'supertest';
 import { ThrottlerModule } from '@nestjs/throttler';
-import { throttlerOptionsFactory } from '../auth/throttler-options';
+import { ThrottlerConfigModule } from '../auth/throttler-options';
 import { ApiClsService } from '../lib/api-cls.service';
 import { PushNotificationsController } from './push-notifications.controller';
 import { PushNotificationsService } from './push-notifications.service';
@@ -47,8 +47,8 @@ describe('PushNotificationsController', () => {
     let app: INestApplication;
     let currentUser: string | undefined;
 
-    // The throttler is built the way app.module.ts builds it: the real
-    // options factory, with ApiClsService from a global module.
+    // The app's throttler module (ThrottlerConfigModule), with ApiClsService
+    // from a global module as in the app.
     @Global()
     @Module({
       providers: [
@@ -61,13 +61,7 @@ describe('PushNotificationsController', () => {
     beforeEach(async () => {
       currentUser = 'user_a';
       const module = await Test.createTestingModule({
-        imports: [
-          TestClsModule,
-          ThrottlerModule.forRootAsync({
-            inject: [ApiClsService],
-            useFactory: throttlerOptionsFactory,
-          }),
-        ],
+        imports: [TestClsModule, ThrottlerConfigModule],
         controllers: [PushNotificationsController],
         providers: [
           {

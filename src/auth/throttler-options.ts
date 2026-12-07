@@ -1,8 +1,10 @@
-import type {
-  ThrottlerModuleOptions,
-  ThrottlerOptions,
+import {
+  ThrottlerModule,
+  type ThrottlerModuleOptions,
+  type ThrottlerOptions,
 } from '@nestjs/throttler';
 import { ApiClsService } from '../lib/api-cls.service';
+import { clientIp } from '../lib/client-ip';
 
 /**
  * Default throttlers. Endpoints opt in with `@UseGuards(ThrottlerGuard)` and
@@ -17,13 +19,11 @@ export const THROTTLERS: ThrottlerOptions[] = [
  * Who a rate limit counts against.
  *
  * 1. The signed-in user (Clerk ID), when there is one.
- * 2. Otherwise the client IP from `X-Real-IP`, which Railway's public edge
- *    sets on every request (overwriting any client-sent copy).
- * 3. Otherwise `req.ip`.
+ * 2. Otherwise the client IP (`clientIp`: Railway's edge-set `X-Real-IP`,
+ *    else `req.ip`).
  *
- * Not `req.ip` first: without `trust proxy` it is the address of Railway's
- * edge proxy, shared by many users, so limits would be shared too. Railway
- * advises reading `X-Real-IP` rather than picking from `X-Forwarded-For`.
+ * Not `req.ip` alone: without `trust proxy` it is the address of Railway's
+ * edge proxy, shared by many users, so limits would be shared too.
  *
  * @param req the Express request.
  * @param userId the signed-in user's Clerk ID, if any.
@@ -34,16 +34,7 @@ export function throttleTracker(
   userId: string | undefined,
 ): string {
   if (userId) return `user:${userId}`;
-
-  const headers = (req.headers ?? {}) as Record<
-    string,
-    string | string[] | undefined
-  >;
-  const realIp = headers['x-real-ip'];
-  const clientIp = Array.isArray(realIp) ? realIp[0] : realIp;
-  if (clientIp) return `ip:${clientIp}`;
-
-  return `ip:${String(req.ip)}`;
+  return `ip:${clientIp(req as Parameters<typeof clientIp>[0]) ?? 'unknown'}`;
 }
 
 /**
@@ -60,3 +51,12 @@ export function throttlerOptionsFactory(
     getTracker: (req) => throttleTracker(req, cls.get('userId')),
   };
 }
+
+/**
+ * The throttler module as the app configures it. Imported by AppModule and by
+ * tests, so tests exercise the real configuration.
+ */
+export const ThrottlerConfigModule = ThrottlerModule.forRootAsync({
+  inject: [ApiClsService],
+  useFactory: throttlerOptionsFactory,
+});

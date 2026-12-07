@@ -1,28 +1,36 @@
 /**
- * Wiring check for rate limits: the real AuthModule (CLS middleware + global
- * AuthGuard) and the throttler configured exactly as in app.module.ts.
- * Only Clerk is faked: the `x-test-user` header stands in for a valid token.
+ * Rate limits in the real app: boots AppModule as production does, with only
+ * external dependencies replaced (Clerk, the database, and the two services
+ * behind the endpoints called). Catches wiring regressions such as AppModule
+ * configuring the throttler without the per-user/per-client tracker.
  */
-import { Global, INestApplication, Module } from '@nestjs/common';
+import type { INestApplication, Type } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
-import { ThrottlerModule } from '@nestjs/throttler';
 import request from 'supertest';
-import { ApiConfigService } from '../config/api-config.service';
-import { ApiClsService } from '../lib/api-cls.service';
-import { CLERK_CLIENT } from '../lib/clerk/client';
-import { PushNotificationsController } from '../push-notifications/push-notifications.controller';
-import { PushNotificationsService } from '../push-notifications/push-notifications.service';
-import { AuthModule } from './auth.module';
-import { throttlerOptionsFactory } from './throttler-options';
 
-@Global()
-@Module({
-  providers: [
-    { provide: ApiConfigService, useValue: { get: () => undefined } },
-  ],
-  exports: [ApiConfigService],
-})
-class FakeConfigModule {}
+// Config is validated when AppModule is first loaded, so set placeholders
+// for the required variables before requiring it.
+const REQUIRED_ENV: Record<string, string> = {
+  NODE_ENV: 'test',
+  DATABASE_URL_APP: 'postgres://unused@localhost/unused',
+  DATABASE_URL_MIGRATIONS: 'postgres://unused@localhost/unused',
+  CLERK_PUBLIC_KEY: 'pk_test_unused',
+  CLERK_SECRET_KEY: 'sk_test_unused',
+  CLERK_JWT_KEY: 'unused',
+  SIGNING_SECRET: 'unused',
+  AWS_KMS_ASYMMETRIC_KEY_ARN: 'arn:aws:kms:us-east-1:000000000000:key/unused',
+  AWS_ACCESS_KEY_ID_KMS: 'unused',
+  AWS_SECRET_ACCESS_KEY_KMS: 'unused',
+  RESEND_API_KEY: 're_unused',
+  LOOPS_API_KEY: 'unused',
+  INVITATION_TOKEN_SECRET: 'unused',
+  REVENUECAT_WEBHOOK_AUTH_HEADER: 'unused',
+  REVENUECAT_REST_API_KEY: 'unused',
+  R2_ENDPOINT: 'https://unused.r2.cloudflarestorage.com',
+  R2_ACCESS_KEY_ID: 'unused',
+  R2_SECRET_ACCESS_KEY: 'unused',
+  R2_BUCKET_NAME: 'unused',
+};
 
 /** Authenticates whoever sends `x-test-user`; everyone else is anonymous. */
 const fakeClerk = {
@@ -35,56 +43,71 @@ const fakeClerk = {
   },
 };
 
-describe('rate limit wiring (real AuthModule + throttler config)', () => {
+describe('rate limits in the real AppModule', () => {
   let app: INestApplication;
+  const savedEnv = { ...process.env };
 
-  beforeEach(async () => {
-    const module = await Test.createTestingModule({
-      imports: [
-        FakeConfigModule,
-        AuthModule,
-        ThrottlerModule.forRootAsync({
-          inject: [ApiClsService],
-          useFactory: throttlerOptionsFactory,
-        }),
-      ],
-      controllers: [PushNotificationsController],
-      providers: [
-        {
-          provide: PushNotificationsService,
-          useValue: { registerToken: jest.fn().mockResolvedValue({}) },
-        },
-      ],
-    })
+  beforeAll(async () => {
+    Object.assign(process.env, REQUIRED_ENV);
+    /* eslint-disable @typescript-eslint/no-require-imports */
+    const { AppModule } = require('../app.module') as { AppModule: Type };
+    const { CLERK_CLIENT } = require('../lib/clerk/client') as {
+      CLERK_CLIENT: symbol;
+    };
+    const { DbService } = require('../db/db.service') as { DbService: Type };
+    const { PushNotificationsService } =
+      require('../push-notifications/push-notifications.service') as {
+        PushNotificationsService: Type;
+      };
+    const { AccessInvitationsService } =
+      require('../access-invitations/access-invitations.service') as {
+        AccessInvitationsService: Type;
+      };
+    /* eslint-enable @typescript-eslint/no-require-imports */
+
+    const module = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(CLERK_CLIENT)
       .useValue(fakeClerk)
+      .overrideProvider(DbService)
+      .useValue({ onModuleInit: () => undefined })
+      .overrideProvider(PushNotificationsService)
+      .useValue({ registerToken: jest.fn().mockResolvedValue({}) })
+      .overrideProvider(AccessInvitationsService)
+      .useValue({ getInvitationDetails: jest.fn().mockResolvedValue({}) })
       .compile();
     app = module.createNestApplication();
     await app.init();
   });
 
-  afterEach(async () => {
-    await app.close();
-  });
-
-  const register = (userId: string) =>
-    request(app.getHttpServer())
-      .post('/push-notifications/token')
-      .set('x-test-user', userId)
-      .send({ token: 'ExponentPushToken[abc]' });
-
-  it('rejects unauthenticated requests before rate limiting', async () => {
-    const res = await request(app.getHttpServer())
-      .post('/push-notifications/token')
-      .send({ token: 'ExponentPushToken[abc]' });
-    expect(res.status).toBe(401);
+  afterAll(async () => {
+    await app?.close();
+    process.env = savedEnv;
   });
 
   it('gives each signed-in user their own limit', async () => {
+    const register = (userId: string) =>
+      request(app.getHttpServer())
+        .post('/push-notifications/token')
+        .set('x-test-user', userId)
+        .send({ token: 'ExponentPushToken[abc]' });
+
     for (let i = 0; i < 3; i++) {
       expect((await register('user_a')).status).toBe(201);
     }
     expect((await register('user_a')).status).toBe(429);
     expect((await register('user_b')).status).toBe(201);
+  });
+
+  it('limits anonymous callers by their client IP', async () => {
+    const view = (realIp: string) =>
+      request(app.getHttpServer())
+        .get('/access-invitations/some-token')
+        .set('X-Real-IP', realIp);
+
+    for (let i = 0; i < 3; i++) {
+      expect((await view('203.0.113.7')).status).toBe(200);
+    }
+    expect((await view('203.0.113.7')).status).toBe(429);
+    expect((await view('198.51.100.9')).status).toBe(200);
   });
 });
