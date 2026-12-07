@@ -5,6 +5,7 @@ import {
   S3Client,
   PutObjectCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   DeleteObjectCommand,
   CreateMultipartUploadCommand,
   UploadPartCommand,
@@ -75,13 +76,21 @@ describe('R2Service', () => {
   });
 
   describe('createPresignedUploadUrl', () => {
-    it('should generate a presigned upload URL', async () => {
-      const key = 'test-key.pdf';
-      const contentType = 'application/pdf';
-
-      const result = await service.createPresignedUploadUrl(key, contentType);
+    it('signs the declared size into the upload URL', async () => {
+      const result = await service.createPresignedUploadUrl(
+        'test-key.pdf',
+        'application/pdf',
+        4096,
+      );
 
       expect(result).toBe('https://r2.example.com/signed-url');
+      expect(PutObjectCommand).toHaveBeenCalledWith(
+        expect.objectContaining({
+          Key: 'test-key.pdf',
+          ContentType: 'application/pdf',
+          ContentLength: 4096,
+        }),
+      );
       expect(getSignedUrl).toHaveBeenCalledWith(
         expect.any(Object),
         expect.any(PutObjectCommand),
@@ -89,17 +98,84 @@ describe('R2Service', () => {
       );
     });
 
-    it('should use custom expiration time', async () => {
-      const key = 'test-key.pdf';
-      const contentType = 'application/pdf';
-      const customExpiry = 7200;
+    it('the real presigner signs content-length, so R2 can refuse other sizes', async () => {
+      // Unmocked SDK: proves ContentLength ends up in X-Amz-SignedHeaders
+      // (content-type, by contrast, is left unsigned by the presigner).
+      const real =
+        jest.requireActual<typeof import('@aws-sdk/client-s3')>(
+          '@aws-sdk/client-s3',
+        );
+      const { getSignedUrl: realGetSignedUrl } = jest.requireActual<
+        typeof import('@aws-sdk/s3-request-presigner')
+      >('@aws-sdk/s3-request-presigner');
+      const client = new real.S3Client({
+        region: 'auto',
+        endpoint: 'https://test.r2.cloudflarestorage.com',
+        credentials: { accessKeyId: 'key', secretAccessKey: 'secret' },
+      });
 
-      await service.createPresignedUploadUrl(key, contentType, customExpiry);
+      const url = await realGetSignedUrl(
+        client,
+        new real.PutObjectCommand({
+          Bucket: 'test-bucket',
+          Key: 'test-key.pdf',
+          ContentType: 'application/pdf',
+          ContentLength: 4096,
+        }),
+        { expiresIn: 3600 },
+      );
+
+      const signedHeaders = new URL(url).searchParams.get(
+        'X-Amz-SignedHeaders',
+      );
+      expect(signedHeaders?.split(';')).toContain('content-length');
+    });
+
+    it('should use custom expiration time', async () => {
+      await service.createPresignedUploadUrl(
+        'test-key.pdf',
+        'application/pdf',
+        4096,
+        7200,
+      );
 
       expect(getSignedUrl).toHaveBeenCalledWith(
         expect.any(Object),
         expect.any(PutObjectCommand),
-        { expiresIn: customExpiry },
+        { expiresIn: 7200 },
+      );
+    });
+  });
+
+  describe('getObjectSize', () => {
+    it('returns the stored size in bytes', async () => {
+      mockS3Client.send = jest.fn().mockResolvedValue({ ContentLength: 4096 });
+
+      await expect(service.getObjectSize('a.pdf')).resolves.toBe(4096);
+      expect(mockS3Client.send).toHaveBeenCalledWith(
+        expect.any(HeadObjectCommand),
+      );
+    });
+
+    it('returns null when no object exists', async () => {
+      mockS3Client.send = jest.fn().mockRejectedValue(
+        Object.assign(new Error('NotFound'), {
+          $metadata: { httpStatusCode: 404 },
+        }),
+      );
+
+      await expect(service.getObjectSize('missing.pdf')).resolves.toBeNull();
+    });
+
+    it('rethrows other storage errors', async () => {
+      mockS3Client.send = jest.fn().mockRejectedValue(
+        Object.assign(new Error('AccessDenied'), {
+          $metadata: { httpStatusCode: 403 },
+        }),
+      );
+
+      await expect(service.getObjectSize('a.pdf')).rejects.toThrow(
+        'AccessDenied',
       );
     });
   });
