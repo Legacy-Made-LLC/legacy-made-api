@@ -10,6 +10,7 @@ import { AuthGuard } from './auth.guard';
 // Real Clerk verification, networkless: tokens are signed with a local RSA key
 // and the client verifies them with the matching public key as `jwtKey`, the
 // same way production uses CLERK_JWT_KEY.
+process.env.CLERK_TELEMETRY_DISABLED = '1';
 const { privateKey, publicKey } = generateKeyPairSync('rsa', {
   modulusLength: 2048,
 });
@@ -27,7 +28,10 @@ const SESSION_TOKEN_CATEGORY = 'cl_B7d4PD111AAA';
  * @param claims - Claims to add or override (e.g. `azp`).
  * @returns The compact RS256 JWT.
  */
-const signSessionToken = (claims: Record<string, unknown> = {}) => {
+const signSessionToken = (
+  claims: Record<string, unknown> = {},
+  headerOverrides: Record<string, unknown> = {},
+) => {
   const nowSeconds = Math.floor(Date.now() / 1000);
   const header = base64url(
     JSON.stringify({
@@ -35,6 +39,7 @@ const signSessionToken = (claims: Record<string, unknown> = {}) => {
       typ: 'JWT',
       kid: 'ins_test',
       cat: SESSION_TOKEN_CATEGORY,
+      ...headerOverrides,
     }),
   );
   const payload = base64url(
@@ -95,11 +100,13 @@ describe('AuthGuard', () => {
    */
   const contextFor = (
     token: string | undefined,
-    flags: { isPublic?: boolean } = {},
+    flags: { isPublic?: boolean; bypassJwtAuth?: boolean } = {},
   ): ExecutionContext => {
-    mockReflector.getAllAndOverride.mockImplementation((key: string) =>
-      key === 'isPublic' ? (flags.isPublic ?? false) : false,
-    );
+    mockReflector.getAllAndOverride.mockImplementation((key: string) => {
+      if (key === 'isPublic') return flags.isPublic ?? false;
+      if (key === 'bypassJwtAuth') return flags.bypassJwtAuth ?? false;
+      return false;
+    });
     const headers: Record<string, string> = { host: 'api.legacy-made.test' };
     if (token) headers.authorization = `Bearer ${token}`;
     const request = {
@@ -152,6 +159,31 @@ describe('AuthGuard', () => {
         contextFor(`${header}.${payload}.${base64url(forged)}`),
       ),
     ).rejects.toBeInstanceOf(UnauthorizedException);
+  });
+
+  it('rejects a pending session instead of failing with a 500', async () => {
+    const token = signSessionToken({ sts: 'pending' });
+    await expect(guard.canActivate(contextFor(token))).rejects.toBeInstanceOf(
+      UnauthorizedException,
+    );
+    await expect(
+      guard.canActivate(contextFor(token, { isPublic: true })),
+    ).resolves.toBe(true);
+    expect(mockClsService.set).not.toHaveBeenCalled();
+  });
+
+  it('rejects a token without the session category header', async () => {
+    const token = signSessionToken({}, { cat: undefined });
+    await expect(guard.canActivate(contextFor(token))).rejects.toBeInstanceOf(
+      UnauthorizedException,
+    );
+  });
+
+  it('lets BypassJwtAuth routes through without a token', async () => {
+    await expect(
+      guard.canActivate(contextFor(undefined, { bypassJwtAuth: true })),
+    ).resolves.toBe(true);
+    expect(mockClsService.set).not.toHaveBeenCalled();
   });
 
   it('rejects a request with no token', async () => {

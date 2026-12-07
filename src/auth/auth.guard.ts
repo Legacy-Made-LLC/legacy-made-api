@@ -22,7 +22,9 @@ export const BypassJwtAuth = () => SetMetadata(BYPASS_JWT_AUTH, true);
 /**
  * Browser origins whose session tokens the API accepts, matched against the
  * token's `azp` (authorized party) claim.
- * - Tokens from the native app carry no `azp` and are always accepted.
+ * - Tokens with no `azp` are always accepted. The native app's tokens have
+ *   none, but so do some browser tokens (Clerk omits `azp` on top-level
+ *   navigations), so this list alone does not keep browsers out.
  * - Empty because there is no browser client yet; add its origin when one
  *   ships (e.g. a web dashboard).
  * - Checked here, not via Clerk's `authorizedParties` option: since
@@ -62,8 +64,12 @@ export class AuthGuard implements CanActivate {
     const { isAuthenticated, toAuth } =
       await this.clerkClient.authenticateRequest(webApiRequest);
 
+    // A pending session (e.g. an unfinished sign-up task) is authenticated but
+    // toAuth() returns a signed-out object with no userId or sessionClaims,
+    // despite the types; treat it as signed out.
     const auth = isAuthenticated ? toAuth() : null;
-    if (auth === null || !isAuthorizedParty(auth.sessionClaims.azp)) {
+    const userId = auth?.userId;
+    if (!userId || !isAuthorizedParty(auth.sessionClaims?.azp)) {
       if (isPublic) {
         return true;
       } else {
@@ -71,9 +77,9 @@ export class AuthGuard implements CanActivate {
       }
     }
 
-    this.cls.set('userId', auth.userId);
+    this.cls.set('userId', userId);
     // Clerk ID only; no email or name leaves for Sentry.
-    Sentry.setUser({ id: auth.userId });
+    Sentry.setUser({ id: userId });
 
     return true;
   }
@@ -81,7 +87,7 @@ export class AuthGuard implements CanActivate {
 
 /**
  * Whether a token's `azp` claim is acceptable.
- * @param azp - The token's authorized party (browser origin); undefined for native-app tokens.
+ * @param azp - The token's authorized party (browser origin), if any.
  * @returns true when there is no `azp`, or it is in AUTHORIZED_BROWSER_ORIGINS.
  */
 const isAuthorizedParty = (azp: string | undefined): boolean =>
