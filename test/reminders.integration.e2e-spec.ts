@@ -614,6 +614,27 @@ describeIfEnv('Reminder delivery integration', () => {
       expect(kept.map((t) => t.token).sort()).toEqual(tokens.slice(2).sort());
     });
 
+    it('holds the cap when registrations run concurrently', async () => {
+      await seedUser('rem_test_concurrent_devices', { token: false });
+      cls.set('userId', 'rem_test_concurrent_devices');
+      const tokens = Array.from(
+        { length: 14 },
+        (_, i) =>
+          `ExponentPushToken[rem-test-concurrent-devices-${String(i).padStart(2, '0')}]`,
+      );
+      await Promise.all(
+        tokens.map((token) => push.registerToken({ token, platform: 'ios' })),
+      );
+
+      const kept = await asOwner((tx) =>
+        tx
+          .select({ token: pushTokens.token })
+          .from(pushTokens)
+          .where(eq(pushTokens.userId, 'rem_test_concurrent_devices')),
+      );
+      expect(kept).toHaveLength(10);
+    });
+
     it('still blocks reading another user’s tokens through the app role', async () => {
       cls.set('userId', 'rem_test_defaults');
       const visible = await db.rls((tx) => tx.select().from(pushTokens));

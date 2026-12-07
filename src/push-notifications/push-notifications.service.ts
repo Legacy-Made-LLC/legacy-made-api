@@ -55,11 +55,12 @@ export class PushNotificationsService {
    *   sign-out unregisters only on a best-effort basis.
    * - Under RLS, the upsert's `ON CONFLICT DO UPDATE` can't touch another
    *   user's row (Postgres 42501), so the signed-in user never got the token.
-   *   This one statement runs with RLS bypassed; `userId` comes from the
+   *   This transaction runs with RLS bypassed; `userId` comes from the
    *   authenticated session, never the request body.
-   * - Keeps at most `MAX_PUSH_TOKENS_PER_USER` tokens per user (the most
-   *   recently registered), so one account can't fan sends out to an
-   *   unbounded list of tokens.
+   * - Keeps at most `MAX_PUSH_TOKENS_PER_USER` tokens per user: the one just
+   *   registered plus the most recently registered others, so one account
+   *   can't fan sends out to an unbounded list of tokens. A per-user lock
+   *   serializes concurrent registrations so the cap holds.
    * - Also ensures a default preferences row exists so the reminder
    *   scheduler can find users who have registered a device.
    */
@@ -67,6 +68,11 @@ export class PushNotificationsService {
     const userId = this.cls.requireUserId();
 
     const token = await this.db.bypassRls(async (tx) => {
+      // One registration per user at a time, so the cap below holds
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtext(${`push-tokens:${userId}`}))`,
+      );
+
       const [existing] = await tx
         .select({ userId: pushTokens.userId })
         .from(pushTokens)
@@ -90,7 +96,8 @@ export class PushNotificationsService {
           set: {
             userId,
             platform: dto.platform,
-            updatedAt: new Date(),
+            // Database clock, like inserts, so the cap's ordering is consistent
+            updatedAt: sql`now()`,
             // A takeover starts a new registration; don't hand the caller
             // the previous owner's timestamp.
             createdAt: sql`CASE WHEN ${pushTokens.userId} = excluded.user_id THEN ${pushTokens.createdAt} ELSE now() END`,
@@ -98,15 +105,17 @@ export class PushNotificationsService {
         })
         .returning();
 
-      // Drop this user's oldest tokens beyond the cap
+      // Drop this user's oldest tokens beyond the cap; the row just written
+      // is always kept
       await tx.execute(sql`
         DELETE FROM push_tokens
         WHERE user_id = ${userId}
+          AND id <> ${row.id}
           AND id NOT IN (
             SELECT id FROM push_tokens
-            WHERE user_id = ${userId}
-            ORDER BY updated_at DESC
-            LIMIT ${MAX_PUSH_TOKENS_PER_USER}
+            WHERE user_id = ${userId} AND id <> ${row.id}
+            ORDER BY updated_at DESC, id
+            LIMIT ${MAX_PUSH_TOKENS_PER_USER - 1}
           )
       `);
 
