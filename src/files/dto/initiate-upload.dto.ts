@@ -1,6 +1,9 @@
 import { createZodDto } from 'nestjs-zod';
 import { z } from 'zod';
 
+/** Largest single file the API accepts, in bytes (1 GiB). */
+export const MAX_FILE_SIZE_BYTES = 1024 * 1024 * 1024;
+
 /**
  * Allowed MIME types for file uploads.
  * This prevents uploading potentially dangerous file types.
@@ -79,11 +82,7 @@ export const initiateUploadSchema = z.object({
         ),
       { error: 'File type not allowed' },
     ),
-  sizeBytes: z
-    .number()
-    .int()
-    .positive()
-    .max(1024 * 1024 * 1024), // 1GB max
+  sizeBytes: z.number().int().positive().max(MAX_FILE_SIZE_BYTES),
   isEncrypted: z.boolean().optional().default(false),
 });
 

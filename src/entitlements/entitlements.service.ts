@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { and, count, eq, ne, sum } from 'drizzle-orm';
+import { and, count, eq, gt, inArray, ne, or, sum } from 'drizzle-orm';
 import { DbService, DrizzleTransaction } from '../db/db.service';
 import { ApiClsService } from '../lib/api-cls.service';
 import {
@@ -12,6 +12,7 @@ import {
   wishes,
 } from '../schema';
 import {
+  ACTIVE_TRUSTED_CONTACT_STATUSES,
   NON_EXPIRING_TIERS,
   PILLAR_DISPLAY_NAMES,
   QUOTA_DISPLAY_NAMES,
@@ -28,6 +29,13 @@ import {
   SubscriptionStatus,
   SubscriptionTier,
 } from './entitlements.types';
+
+/**
+ * How long an unfinished upload keeps counting toward storage, in ms. Long
+ * enough to cover any real upload; after that the record is treated as
+ * abandoned.
+ */
+export const PENDING_UPLOAD_RESERVATION_MS = 24 * 60 * 60 * 1000;
 
 @Injectable()
 export class EntitlementsService {
@@ -377,11 +385,20 @@ export class EntitlementsService {
       }
 
       case 'trusted_contacts': {
+        // Only contacts holding a slot count: pending invitations and accepted
+        // contacts. Declined and revoked rows stay for history but free the slot.
         const [tcResult] = await tx
           .select({ count: count() })
           .from(trustedContacts)
           .innerJoin(plans, eq(trustedContacts.planId, plans.id))
-          .where(eq(plans.userId, userId));
+          .where(
+            and(
+              eq(plans.userId, userId),
+              inArray(trustedContacts.accessStatus, [
+                ...ACTIVE_TRUSTED_CONTACT_STATUSES,
+              ]),
+            ),
+          );
         return tcResult?.count ?? 0;
       }
 
@@ -399,6 +416,15 @@ export class EntitlementsService {
       }
 
       case 'storage_mb': {
+        // Completed files, plus uploads started in the last day: in-flight
+        // uploads reserve their space, abandoned ones stop counting.
+        const countsTowardStorage = or(
+          eq(files.uploadStatus, 'complete'),
+          gt(
+            files.createdAt,
+            new Date(Date.now() - PENDING_UPLOAD_RESERVATION_MS),
+          ),
+        );
         const [[entryFilesResult], [wishFilesResult], [messageFilesResult]] =
           await Promise.all([
             tx
@@ -406,19 +432,19 @@ export class EntitlementsService {
               .from(files)
               .innerJoin(entries, eq(files.entryId, entries.id))
               .innerJoin(plans, eq(entries.planId, plans.id))
-              .where(eq(plans.userId, userId)),
+              .where(and(eq(plans.userId, userId), countsTowardStorage)),
             tx
               .select({ totalBytes: sum(files.sizeBytes) })
               .from(files)
               .innerJoin(wishes, eq(files.wishId, wishes.id))
               .innerJoin(plans, eq(wishes.planId, plans.id))
-              .where(eq(plans.userId, userId)),
+              .where(and(eq(plans.userId, userId), countsTowardStorage)),
             tx
               .select({ totalBytes: sum(files.sizeBytes) })
               .from(files)
               .innerJoin(messages, eq(files.messageId, messages.id))
               .innerJoin(plans, eq(messages.planId, plans.id))
-              .where(eq(plans.userId, userId)),
+              .where(and(eq(plans.userId, userId), countsTowardStorage)),
           ]);
 
         const entryBytes = Number(entryFilesResult?.totalBytes ?? 0);

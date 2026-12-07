@@ -1,5 +1,11 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { ThrottlerModule } from '@nestjs/throttler';
+import { Reflector } from '@nestjs/core';
+import {
+  REQUIRED_PILLAR,
+  REQUIRED_QUOTA,
+} from '../entitlements/entitlements.guard';
+import { EntitlementsService } from '../entitlements/entitlements.service';
 import { TrustedContactsController } from './trusted-contacts.controller';
 import { TrustedContactsService } from './trusted-contacts.service';
 
@@ -29,6 +35,10 @@ describe('TrustedContactsController', () => {
           provide: TrustedContactsService,
           useValue: mockTrustedContactsService,
         },
+        {
+          provide: EntitlementsService,
+          useValue: { checkGuardEntitlements: jest.fn() },
+        },
       ],
     }).compile();
 
@@ -39,5 +49,18 @@ describe('TrustedContactsController', () => {
 
   it('should be defined', () => {
     expect(controller).toBeDefined();
+  });
+
+  describe('create', () => {
+    const reflector = new Reflector();
+    const handler = TrustedContactsController.prototype.create;
+
+    it('requires the family_access pillar', () => {
+      expect(reflector.get(REQUIRED_PILLAR, handler)).toBe('family_access');
+    });
+
+    it('requires a free trusted_contacts slot', () => {
+      expect(reflector.get(REQUIRED_QUOTA, handler)).toBe('trusted_contacts');
+    });
   });
 });

@@ -3,7 +3,19 @@ import { and, eq } from 'drizzle-orm';
 import { DbService } from '../db/db.service';
 import { ApiClsService } from '../lib/api-cls.service';
 import { AccessLevel, PlanAccessRole } from '../lib/types/cls';
-import { plans, trustedContacts } from '../schema';
+import {
+  entries,
+  files,
+  messages,
+  plans,
+  trustedContacts,
+  wishes,
+} from '../schema';
+
+/** A plan-scoped record that files hang off, as named in file routes. */
+export type FileParentRef =
+  | { type: 'entry' | 'wish' | 'message'; id: string }
+  | { type: 'file'; id: string };
 
 export interface PlanAccessContext {
   role: PlanAccessRole;
@@ -69,6 +81,63 @@ export class PlanAccessService {
       }
 
       return null;
+    });
+  }
+
+  /**
+   * Find the plan a file route's record belongs to.
+   *
+   * File routes carry an entry, wish, message or file id instead of a planId,
+   * so the plan has to be looked up before plan access can be decided.
+   *
+   * Uses bypassRls so a trusted contact's request can resolve the owner's plan.
+   * Only the plan id is returned; getPlanAccess still decides whether the
+   * caller may use it.
+   *
+   * @param ref - the record named in the route
+   * @returns the plan id, or null when the record doesn't exist
+   */
+  async resolvePlanId(ref: FileParentRef): Promise<string | null> {
+    return this.db.bypassRls(async (tx) => {
+      switch (ref.type) {
+        case 'entry': {
+          const [row] = await tx
+            .select({ planId: entries.planId })
+            .from(entries)
+            .where(eq(entries.id, ref.id));
+          return row?.planId ?? null;
+        }
+        case 'wish': {
+          const [row] = await tx
+            .select({ planId: wishes.planId })
+            .from(wishes)
+            .where(eq(wishes.id, ref.id));
+          return row?.planId ?? null;
+        }
+        case 'message': {
+          const [row] = await tx
+            .select({ planId: messages.planId })
+            .from(messages)
+            .where(eq(messages.id, ref.id));
+          return row?.planId ?? null;
+        }
+        case 'file': {
+          // A file belongs to exactly one of an entry, wish or message.
+          const [row] = await tx
+            .select({
+              entryPlanId: entries.planId,
+              wishPlanId: wishes.planId,
+              messagePlanId: messages.planId,
+            })
+            .from(files)
+            .leftJoin(entries, eq(files.entryId, entries.id))
+            .leftJoin(wishes, eq(files.wishId, wishes.id))
+            .leftJoin(messages, eq(files.messageId, messages.id))
+            .where(eq(files.id, ref.id));
+          if (!row) return null;
+          return row.entryPlanId ?? row.wishPlanId ?? row.messagePlanId ?? null;
+        }
+      }
     });
   }
 }
