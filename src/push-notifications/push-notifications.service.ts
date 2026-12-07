@@ -13,6 +13,9 @@ import { PreferencesService } from '../preferences/preferences.service';
 import { NewPushTicket, pushTickets, pushTokens } from '../schema';
 import { RegisterTokenDto } from './dto/register-token.dto';
 
+/** Most device tokens kept per user; older registrations are dropped. */
+export const MAX_PUSH_TOKENS_PER_USER = 10;
+
 /** Outcome of one `sendToUser` call. */
 export interface PushSendResult {
   /** Push tokens the user had before the send. */
@@ -54,6 +57,9 @@ export class PushNotificationsService {
    *   user's row (Postgres 42501), so the signed-in user never got the token.
    *   This one statement runs with RLS bypassed; `userId` comes from the
    *   authenticated session, never the request body.
+   * - Keeps at most `MAX_PUSH_TOKENS_PER_USER` tokens per user (the most
+   *   recently registered), so one account can't fan sends out to an
+   *   unbounded list of tokens.
    * - Also ensures a default preferences row exists so the reminder
    *   scheduler can find users who have registered a device.
    */
@@ -91,6 +97,18 @@ export class PushNotificationsService {
           },
         })
         .returning();
+
+      // Drop this user's oldest tokens beyond the cap
+      await tx.execute(sql`
+        DELETE FROM push_tokens
+        WHERE user_id = ${userId}
+          AND id NOT IN (
+            SELECT id FROM push_tokens
+            WHERE user_id = ${userId}
+            ORDER BY updated_at DESC
+            LIMIT ${MAX_PUSH_TOKENS_PER_USER}
+          )
+      `);
 
       return row;
     });

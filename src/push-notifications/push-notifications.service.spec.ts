@@ -258,6 +258,7 @@ describe('PushNotificationsService', () => {
           insert: jest.fn().mockReturnValue({
             values: jest.fn().mockReturnValue({ onConflictDoUpdate }),
           }),
+          execute: jest.fn().mockResolvedValue({ rows: [] }),
         };
         return cb(tx);
       });

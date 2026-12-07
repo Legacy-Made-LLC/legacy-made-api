@@ -592,6 +592,28 @@ describeIfEnv('Reminder delivery integration', () => {
       expect(row.userId).toBe('rem_test_new_account');
     });
 
+    it('keeps only the 10 most recently registered tokens per user', async () => {
+      await seedUser('rem_test_many_devices', { token: false });
+      cls.set('userId', 'rem_test_many_devices');
+      // Expo tokens are 22+ characters inside the brackets
+      const tokens = Array.from(
+        { length: 12 },
+        (_, i) =>
+          `ExponentPushToken[rem-test-many-devices-${String(i).padStart(2, '0')}]`,
+      );
+      for (const token of tokens) {
+        await push.registerToken({ token, platform: 'ios' });
+      }
+
+      const kept = await asOwner((tx) =>
+        tx
+          .select({ token: pushTokens.token })
+          .from(pushTokens)
+          .where(eq(pushTokens.userId, 'rem_test_many_devices')),
+      );
+      expect(kept.map((t) => t.token).sort()).toEqual(tokens.slice(2).sort());
+    });
+
     it('still blocks reading another user’s tokens through the app role', async () => {
       cls.set('userId', 'rem_test_defaults');
       const visible = await db.rls((tx) => tx.select().from(pushTokens));
