@@ -43,9 +43,9 @@ describe('RequestContextInterceptor', () => {
     expect(interceptor).toBeDefined();
   });
 
-  it('should set ipAddress from x-forwarded-for header', (done) => {
+  it('should set ipAddress from the edge-set x-real-ip header', (done) => {
     const context = createMockContext(
-      { 'x-forwarded-for': '1.2.3.4, 5.6.7.8', 'user-agent': 'TestAgent' },
+      { 'x-real-ip': '1.2.3.4', 'user-agent': 'TestAgent' },
       '127.0.0.1',
     );
 
@@ -56,7 +56,7 @@ describe('RequestContextInterceptor', () => {
     });
   });
 
-  it('should fall back to req.ip when x-forwarded-for is absent', (done) => {
+  it('should fall back to req.ip when x-real-ip is absent', (done) => {
     const context = createMockContext(
       { 'user-agent': 'TestAgent' },
       '192.168.1.1',

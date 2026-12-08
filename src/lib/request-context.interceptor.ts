@@ -7,6 +7,7 @@ import {
 import { type Request } from 'express';
 import { Observable } from 'rxjs';
 import { ApiClsService } from './api-cls.service';
+import { clientIp } from './client-ip';
 
 @Injectable()
 export class RequestContextInterceptor implements NestInterceptor {
@@ -15,9 +16,7 @@ export class RequestContextInterceptor implements NestInterceptor {
   intercept(context: ExecutionContext, next: CallHandler): Observable<any> {
     const req = context.switchToHttp().getRequest<Request>();
 
-    const ipAddress =
-      (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ??
-      req.ip;
+    const ipAddress = clientIp(req);
     const userAgent = req.headers['user-agent'];
 
     this.cls.set('ipAddress', ipAddress);
