@@ -12,6 +12,11 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { Throttle, ThrottlerGuard } from '@nestjs/throttler';
+import {
+  EntitlementsGuard,
+  RequiresPillar,
+  RequiresQuota,
+} from '../entitlements/entitlements.guard';
 import { CreateTrustedContactDto } from './dto/create-trusted-contact.dto';
 import { UpdateTrustedContactDto } from './dto/update-trusted-contact.dto';
 import { TrustedContactsService } from './trusted-contacts.service';
@@ -22,7 +27,17 @@ export class TrustedContactsController {
     private readonly trustedContactsService: TrustedContactsService,
   ) {}
 
+  /**
+   * Invite a trusted contact.
+   * POST /plans/:planId/trusted-contacts
+   *
+   * Requires: family_access pillar + a free trusted_contacts slot. Pending and
+   * accepted contacts use a slot; declined and revoked ones don't.
+   */
   @Post()
+  @UseGuards(EntitlementsGuard)
+  @RequiresPillar('family_access')
+  @RequiresQuota('trusted_contacts')
   create(
     @Param('planId', ParseUUIDPipe) planId: string,
     @Body() createTrustedContactDto: CreateTrustedContactDto,

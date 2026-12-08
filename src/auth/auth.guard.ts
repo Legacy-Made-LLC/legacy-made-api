@@ -19,6 +19,20 @@ export const Public = () => SetMetadata(IS_PUBLIC_KEY, true);
 export const BYPASS_JWT_AUTH = 'bypassJwtAuth';
 export const BypassJwtAuth = () => SetMetadata(BYPASS_JWT_AUTH, true);
 
+/**
+ * Browser origins whose session tokens the API accepts, matched against the
+ * token's `azp` (authorized party) claim.
+ * - Tokens with no `azp` are always accepted. The native app's tokens have
+ *   none, but so do some browser tokens (Clerk omits `azp` on top-level
+ *   navigations), so this list alone does not keep browsers out.
+ * - Empty because there is no browser client yet; add its origin when one
+ *   ships (e.g. a web dashboard).
+ * - Checked here, not via Clerk's `authorizedParties` option: since
+ *   @clerk/backend 3.x that option also rejects tokens with no `azp`, which
+ *   would lock out the native app.
+ */
+export const AUTHORIZED_BROWSER_ORIGINS: readonly string[] = [];
+
 @Injectable()
 export class AuthGuard implements CanActivate {
   constructor(
@@ -44,16 +58,18 @@ export class AuthGuard implements CanActivate {
 
     const request = context.switchToHttp().getRequest<ExpressRequest>();
 
-    // Clerk has a bug where it's expecting the Web API Request object, not
-    // the Express Request object.
+    // authenticateRequest takes a Web API Request, not an Express request.
     const webApiRequest = createWebApiRequest(request);
 
     const { isAuthenticated, toAuth } =
-      await this.clerkClient.authenticateRequest(webApiRequest, {
-        authorizedParties: ['https://example.com'],
-      });
+      await this.clerkClient.authenticateRequest(webApiRequest);
 
-    if (!isAuthenticated) {
+    // A pending session (one with an open session task, such as choosing an
+    // organization) is authenticated, but toAuth() returns a signed-out object
+    // with no userId or sessionClaims, despite the types; treat it as signed out.
+    const auth = isAuthenticated ? toAuth() : null;
+    const userId = auth?.userId;
+    if (!userId || !isAuthorizedParty(auth.sessionClaims?.azp)) {
       if (isPublic) {
         return true;
       } else {
@@ -61,16 +77,21 @@ export class AuthGuard implements CanActivate {
       }
     }
 
-    const auth = toAuth();
-    if (auth !== null) {
-      this.cls.set('userId', auth.userId);
-      // Clerk ID only; no email or name leaves for Sentry.
-      Sentry.setUser({ id: auth.userId });
-    }
+    this.cls.set('userId', userId);
+    // Clerk ID only; no email or name leaves for Sentry.
+    Sentry.setUser({ id: userId });
 
     return true;
   }
 }
+
+/**
+ * Whether a token's `azp` claim is acceptable.
+ * @param azp - The token's authorized party (browser origin), if any.
+ * @returns true when there is no `azp`, or it is in AUTHORIZED_BROWSER_ORIGINS.
+ */
+const isAuthorizedParty = (azp: string | undefined): boolean =>
+  azp === undefined || AUTHORIZED_BROWSER_ORIGINS.includes(azp);
 
 const createWebApiRequest = (req: ExpressRequest): Request => {
   const url = `${req.protocol}://${req.get('host')}${req.originalUrl}`;

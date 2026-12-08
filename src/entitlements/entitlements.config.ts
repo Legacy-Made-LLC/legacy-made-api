@@ -16,19 +16,26 @@ export const SUBSCRIPTION_GRACE_PERIOD_MS = 24 * 60 * 60 * 1000; // 24 hours
  */
 export const NON_EXPIRING_TIERS: SubscriptionTier[] = ['free', 'lifetime'];
 
+/**
+ * Trusted-contact statuses that use one of the plan's trusted_contacts slots.
+ * Declined and revoked contacts don't count, so removing someone frees a slot.
+ */
+export const ACTIVE_TRUSTED_CONTACT_STATUSES = ['pending', 'accepted'] as const;
+
 export const TIER_CONFIG: Record<SubscriptionTier, TierConfig> = {
   free: {
     name: 'Free',
     description: 'Get Oriented',
-    pillars: ['important_info'], // Can only add Important Information
-    viewOnlyPillars: ['wishes', 'messages', 'family_access'], // Can view all sections
+    // Every section is open on Free; the quotas below are the only limits.
+    pillars: ['important_info', 'wishes', 'messages', 'family_access'],
+    viewOnlyPillars: [],
     quotas: {
       entries: 5, // Up to 5 Important Information items
-      wishes: 0, // No wishes on free tier
-      trusted_contacts: 0, // No trusted contacts
+      wishes: 3, // Up to 3 wishes and guidance pages
+      trusted_contacts: 1, // One person, counting pending invitations
       family_profiles: 0, // No additional family profiles
-      legacy_messages: 0, // No legacy messages
-      storage_mb: 0, // No uploads
+      legacy_messages: 2, // Up to 2 legacy messages
+      storage_mb: 500, // Document & media uploads
     },
   },
   individual: {
@@ -39,10 +46,10 @@ export const TIER_CONFIG: Record<SubscriptionTier, TierConfig> = {
     quotas: {
       entries: -1, // Unlimited Important Information
       wishes: -1, // Unlimited wishes
-      trusted_contacts: 1, // 1 trusted contact (view-only)
+      trusted_contacts: 3, // e.g. a spouse plus two adult children
       family_profiles: 0, // No additional family profiles
       legacy_messages: -1, // Unlimited legacy messages
-      storage_mb: 500, // Document & media uploads
+      storage_mb: 10 * 1024, // 10 GB of document & media uploads
     },
   },
   family: {
@@ -56,7 +63,7 @@ export const TIER_CONFIG: Record<SubscriptionTier, TierConfig> = {
       trusted_contacts: -1, // Multiple trusted contacts
       family_profiles: 4, // Up to 4 additional profiles (5 total people)
       legacy_messages: -1, // Unlimited legacy messages
-      storage_mb: 2000, // More storage
+      storage_mb: 10 * 1024, // At least as much as Individual
     },
   },
   lifetime: {
@@ -70,10 +77,13 @@ export const TIER_CONFIG: Record<SubscriptionTier, TierConfig> = {
       trusted_contacts: -1, // Multiple trusted contacts
       family_profiles: 4, // Up to 4 additional profiles (5 total people)
       legacy_messages: -1, // Unlimited legacy messages
-      storage_mb: 2000, // More storage
+      storage_mb: 10 * 1024, // At least as much as Individual
     },
   },
 };
+
+/** Tiers the paywall compares, in display order. Family isn't on sale. */
+export const PAYWALL_TIERS: SubscriptionTier[] = ['free', 'individual'];
 
 export const UPGRADE_PATH: Partial<Record<SubscriptionTier, SubscriptionTier>> =
   {

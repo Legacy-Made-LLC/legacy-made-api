@@ -21,9 +21,18 @@ import {
   CreateShareLinkDto,
   InitiateUploadDto,
 } from './dto';
+import {
+  FilePlanAccessGuard,
+  RequiresAccessLevel,
+} from '../plan-access/plan-access.guard';
 import { FilesService } from './files.service';
 import { ShareTokenPipe } from './share-token.pipe';
 
+/**
+ * File routes name an entry, wish, message or file rather than a plan, so
+ * FilePlanAccessGuard resolves the plan first. For a trusted contact, quotas
+ * and pillars are then checked against the plan owner's tier.
+ */
 @Controller()
 export class FilesController {
   constructor(private readonly filesService: FilesService) {}
@@ -47,9 +56,10 @@ export class FilesController {
    *    same transaction as file record creation.
    */
   @Post('entries/:entryId/files/upload/init')
-  @UseGuards(ThrottlerGuard, EntitlementsGuard)
+  @UseGuards(ThrottlerGuard, FilePlanAccessGuard, EntitlementsGuard)
   @RequiresPillar('important_info')
   @RequiresQuota('storage_mb')
+  @RequiresAccessLevel('full_edit')
   @Throttle({
     short: { limit: 3, ttl: 1000 },
     medium: { limit: 20, ttl: 60000 },
@@ -69,7 +79,7 @@ export class FilesController {
    * GET /entries/:entryId/files
    */
   @Get('entries/:entryId/files')
-  @UseGuards(EntitlementsGuard)
+  @UseGuards(FilePlanAccessGuard, EntitlementsGuard)
   @RequiresViewPillar('important_info')
   findAllForEntry(@Param('entryId', ParseUUIDPipe) entryId: string) {
     return this.filesService.findAllForEntry(entryId);
@@ -92,9 +102,10 @@ export class FilesController {
    *    specific file size fits within remaining quota.
    */
   @Post('wishes/:wishId/files/upload/init')
-  @UseGuards(ThrottlerGuard, EntitlementsGuard)
+  @UseGuards(ThrottlerGuard, FilePlanAccessGuard, EntitlementsGuard)
   @RequiresPillar('wishes')
   @RequiresQuota('storage_mb')
+  @RequiresAccessLevel('full_edit')
   @Throttle({
     short: { limit: 3, ttl: 1000 },
     medium: { limit: 20, ttl: 60000 },
@@ -111,7 +122,7 @@ export class FilesController {
    * GET /wishes/:wishId/files
    */
   @Get('wishes/:wishId/files')
-  @UseGuards(EntitlementsGuard)
+  @UseGuards(FilePlanAccessGuard, EntitlementsGuard)
   @RequiresViewPillar('wishes')
   findAllForWish(@Param('wishId', ParseUUIDPipe) wishId: string) {
     return this.filesService.findAllForWish(wishId);
@@ -134,9 +145,10 @@ export class FilesController {
    *    specific file size fits within remaining quota.
    */
   @Post('messages/:messageId/files/upload/init')
-  @UseGuards(ThrottlerGuard, EntitlementsGuard)
+  @UseGuards(ThrottlerGuard, FilePlanAccessGuard, EntitlementsGuard)
   @RequiresPillar('messages')
   @RequiresQuota('storage_mb')
+  @RequiresAccessLevel('full_edit')
   @Throttle({
     short: { limit: 3, ttl: 1000 },
     medium: { limit: 20, ttl: 60000 },
@@ -156,7 +168,7 @@ export class FilesController {
    * GET /messages/:messageId/files
    */
   @Get('messages/:messageId/files')
-  @UseGuards(EntitlementsGuard)
+  @UseGuards(FilePlanAccessGuard, EntitlementsGuard)
   @RequiresViewPillar('messages')
   findAllForMessage(@Param('messageId', ParseUUIDPipe) messageId: string) {
     return this.filesService.findAllForMessage(messageId);
@@ -173,7 +185,8 @@ export class FilesController {
    * Pillar access is checked at the service level based on file's parent.
    */
   @Post('files/:id/complete')
-  @UseGuards(EntitlementsGuard)
+  @UseGuards(FilePlanAccessGuard, EntitlementsGuard)
+  @RequiresAccessLevel('full_edit')
   completeUpload(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: CompleteUploadDto,
@@ -188,7 +201,7 @@ export class FilesController {
    * Pillar access is checked at the service level based on file's parent.
    */
   @Get('files/:id')
-  @UseGuards(EntitlementsGuard)
+  @UseGuards(FilePlanAccessGuard, EntitlementsGuard)
   findOne(@Param('id', ParseUUIDPipe) id: string) {
     return this.filesService.findOne(id);
   }
@@ -200,7 +213,7 @@ export class FilesController {
    * Pillar access is checked at the service level based on file's parent.
    */
   @Get('files/:id/download')
-  @UseGuards(EntitlementsGuard)
+  @UseGuards(FilePlanAccessGuard, EntitlementsGuard)
   getDownloadUrl(@Param('id', ParseUUIDPipe) id: string) {
     return this.filesService.getDownloadUrl(id);
   }
@@ -212,7 +225,8 @@ export class FilesController {
    * Pillar access is checked at the service level based on file's parent.
    */
   @Post('files/:id/share')
-  @UseGuards(EntitlementsGuard)
+  @UseGuards(FilePlanAccessGuard, EntitlementsGuard)
+  @RequiresAccessLevel('full_edit')
   createShareLink(
     @Param('id', ParseUUIDPipe) id: string,
     @Body() dto: CreateShareLinkDto,
@@ -227,7 +241,8 @@ export class FilesController {
    * Pillar access is checked at the service level based on file's parent.
    */
   @Delete('files/:id/share')
-  @UseGuards(EntitlementsGuard)
+  @UseGuards(FilePlanAccessGuard, EntitlementsGuard)
+  @RequiresAccessLevel('full_edit')
   revokeShareLink(@Param('id', ParseUUIDPipe) id: string) {
     return this.filesService.revokeShareLink(id);
   }
@@ -239,7 +254,8 @@ export class FilesController {
    * Pillar access is checked at the service level based on file's parent.
    */
   @Delete('files/:id')
-  @UseGuards(EntitlementsGuard)
+  @UseGuards(FilePlanAccessGuard, EntitlementsGuard)
+  @RequiresAccessLevel('full_edit')
   remove(@Param('id', ParseUUIDPipe) id: string) {
     return this.filesService.remove(id);
   }

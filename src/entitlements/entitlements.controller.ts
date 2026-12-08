@@ -10,8 +10,9 @@ import {
 import { Throttle, ThrottlerGuard } from '@nestjs/throttler';
 import { ApiClsService } from 'src/lib/api-cls.service';
 import { RevenuecatService } from 'src/revenuecat/revenuecat.service';
+import { PAYWALL_TIERS, TIER_CONFIG } from './entitlements.config';
 import { EntitlementsService } from './entitlements.service';
-import { EntitlementInfo } from './entitlements.types';
+import { EntitlementInfo, TierSummary } from './entitlements.types';
 
 @Controller('entitlements')
 export class EntitlementsController {
@@ -24,6 +25,23 @@ export class EntitlementsController {
   @Get()
   getEntitlements(): Promise<EntitlementInfo> {
     return this.entitlementsService.getEntitlementInfo();
+  }
+
+  /**
+   * Limits of the tiers the paywall compares (Free and Individual).
+   * GET /entitlements/tiers
+   *
+   * Lets the app show "3 trusted contacts" or "10 GB" from this config
+   * instead of copies that drift. Same for every user; no DB access.
+   */
+  @Get('tiers')
+  getTiers(): TierSummary[] {
+    return PAYWALL_TIERS.map((tier) => ({
+      tier,
+      name: TIER_CONFIG[tier].name,
+      pillars: [...TIER_CONFIG[tier].pillars],
+      quotas: { ...TIER_CONFIG[tier].quotas },
+    }));
   }
 
   /**
