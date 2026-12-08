@@ -24,7 +24,8 @@ export const configSchema = z.object({
   // CLERK
   CLERK_PUBLIC_KEY: z.string(),
   CLERK_SECRET_KEY: z.string(),
-  CLERK_JWT_KEY: z.string(),
+  // Non-empty: an empty key makes Clerk fall back to fetching JWKS over the network.
+  CLERK_JWT_KEY: z.string().min(1),
   // -- clerk: webhooks --
   SIGNING_SECRET: z.string(),
 
