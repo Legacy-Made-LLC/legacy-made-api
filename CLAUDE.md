@@ -29,6 +29,13 @@ npx drizzle-kit push       # Push schema directly (dev only)
 npx drizzle-kit migrate    # Run migrations
 ```
 
+## Deploy (Railway)
+
+- Railway builds with Railpack: `npm install`, then `npm run build`.
+- `railpack.json` sets the start command to `node dist/main`, the same as `npm run start:prod`. Never use `nest start` in production: it type-checks and recompiles on every boot, and it needs dev dependencies in the image.
+- Migrations run at boot (`DbService.onModuleInit`), not in a pre-deploy step.
+- Every other service setting (health check `/health`, restart policy, variables) lives in the Railway dashboard. The service doesn't use `railway.json` / `railway.toml`.
+
 ## Documentation reference
 
 ALWAYS USE CONTEXT7 when needing to look up documentation on any framework or library.
