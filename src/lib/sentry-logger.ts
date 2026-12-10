@@ -30,7 +30,7 @@ export class SentryLogger extends ConsoleLogger {
  * Reports one `logger.error` call to Sentry.
  *
  * - An `Error` among the arguments is sent as an exception, with the log
- *   message attached as context.
+ *   message attached as context (and, for a structured message, its fields).
  * - Otherwise the message itself is sent as an error-level message.
  * - Calls from contexts in `ALREADY_CAPTURED_CONTEXTS` are skipped.
  *
@@ -66,6 +66,11 @@ export function captureLoggedError(
     if (error) {
       if (error !== message) {
         scope.setExtra('log_message', describe(message));
+        // The fields of a structured log line (such as a plan id) say which
+        // record the error was about.
+        if (isPlainObject(message)) {
+          scope.setExtras(message);
+        }
       }
       Sentry.captureException(error);
       return;

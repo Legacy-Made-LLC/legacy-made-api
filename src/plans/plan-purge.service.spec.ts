@@ -2,10 +2,14 @@ import { Logger } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { getTableName, SQL, Table } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
+import { ApiConfigService } from '../config/api-config.service';
 import { DbService } from '../db/db.service';
 import { R2Service } from '../files/r2.service';
 import { OriginalPlanState, readOriginalPlanStateInTx } from './original-plan';
-import { PlanPurgeService } from './plan-purge.service';
+import {
+  PlanPurgeService,
+  STORAGE_DELETE_TIMEOUT_MS,
+} from './plan-purge.service';
 import { PLAN_RECOVERY_WINDOW_DAYS } from './plans.constants';
 
 // The oldest-plan lookup has its own spec (original-plan.spec.ts). Here it
@@ -24,17 +28,60 @@ describe('PlanPurgeService', () => {
   let mockTx: ReturnType<typeof createMockTx>;
   let logError: jest.SpyInstance;
   let logInfo: jest.SpyInstance;
+  let logWarning: jest.SpyInstance;
+  /**
+   * What happened, in order: 'transaction opened', 'transaction closed' and
+   * one 'storage call' per object delete.
+   */
+  let timeline: string[];
 
   const PLAN_ID = 'plan-to-purge';
   const OWNER_ID = 'owner-user-id';
   const dialect = new PgDialect();
 
   const mockDb = {
-    bypassRls: jest.fn(<Result>(callback: (tx: unknown) => Result) =>
-      callback(mockTx),
+    bypassRls: jest.fn(
+      async <Result>(callback: (tx: unknown) => Result | Promise<Result>) => {
+        timeline.push('transaction opened');
+        try {
+          return await callback(mockTx);
+        } finally {
+          timeline.push('transaction closed');
+        }
+      },
     ),
   };
   const mockR2 = { deleteObject: jest.fn() };
+
+  /** Storage that answers at once, and notes each call on the timeline. */
+  const storageSucceeds = () =>
+    mockR2.deleteObject.mockImplementation(() => {
+      timeline.push('storage call');
+      return Promise.resolve();
+    });
+
+  /**
+   * Build the service as the app does.
+   *
+   * @param purgeEnabled - the PLAN_PURGE_ENABLED setting
+   */
+  const createService = async (purgeEnabled: boolean) => {
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [
+        PlanPurgeService,
+        { provide: DbService, useValue: mockDb },
+        { provide: R2Service, useValue: mockR2 },
+        {
+          provide: ApiConfigService,
+          useValue: {
+            get: (key: string) =>
+              key === 'PLAN_PURGE_ENABLED' ? purgeEnabled : undefined,
+          },
+        },
+      ],
+    }).compile();
+    return module.get<PlanPurgeService>(PlanPurgeService);
+  };
 
   /**
    * Mock tx whose selects answer from a queue, in the order they are run,
@@ -146,9 +193,9 @@ describe('PlanPurgeService', () => {
     childFiles?: { id: string; storageKey: string }[];
     escrowCopies?: { id: string }[];
   } = {}) => {
-    // Step 1: the claim.
-    mockTx.queueSelects([{ id: PLAN_ID, userId: OWNER_ID }]);
-    // Step 2: attached files, then child files level by level until a level
+    // First transaction: the plan is due.
+    mockTx.queueSelects([{ id: PLAN_ID }]);
+    // Then its attached files, and child files level by level until a level
     // adds nothing new.
     mockTx.queueSelects(attachedFiles);
     if (attachedFiles.length > 0) {
@@ -157,27 +204,25 @@ describe('PlanPurgeService', () => {
         mockTx.queueSelects([]);
       }
     }
-    // Step 4: the escrow key copy.
+    // Second transaction: the claim, then the escrow key copy.
+    mockTx.queueSelects([{ id: PLAN_ID, userId: OWNER_ID }]);
     mockTx.queueSelects(escrowCopies);
   };
 
+  /** How the "window has ended" condition reads in SQL. */
+  const WINDOW_ENDED_SQL = '"plans"."deleted_at" <= clock_timestamp()';
+
   beforeEach(async () => {
     jest.clearAllMocks();
+    timeline = [];
     mockTx = createMockTx();
-    mockR2.deleteObject.mockResolvedValue(undefined);
+    storageSucceeds();
     setOldestPlan('some-older-plan');
     logError = jest.spyOn(Logger.prototype, 'error').mockImplementation();
     logInfo = jest.spyOn(Logger.prototype, 'log').mockImplementation();
+    logWarning = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
 
-    const module: TestingModule = await Test.createTestingModule({
-      providers: [
-        PlanPurgeService,
-        { provide: DbService, useValue: mockDb },
-        { provide: R2Service, useValue: mockR2 },
-      ],
-    }).compile();
-
-    service = module.get<PlanPurgeService>(PlanPurgeService);
+    service = await createService(true);
   });
 
   afterEach(() => {
@@ -189,40 +234,32 @@ describe('PlanPurgeService', () => {
   });
 
   describe('purgePlan', () => {
-    it('claims the plan with a row lock that skips locked rows', async () => {
+    it('checks the window by the database clock before anything is deleted', async () => {
       queuePurgeSelects();
 
       await service.purgePlan(PLAN_ID);
 
       expect(mockTx.selectedTables[0]).toBe('plans');
-      expect(mockTx.forLock).toHaveBeenCalledTimes(1);
-      expect(mockTx.forLock).toHaveBeenCalledWith('update', {
-        skipLocked: true,
-      });
-    });
-
-    it('claims only this plan, and only once its window has ended by the database clock', async () => {
-      queuePurgeSelects();
-
-      await service.purgePlan(PLAN_ID);
-
-      const claim = dialect.sqlToQuery(mockTx.selectWheres[0]);
-      expect(claim.sql).toContain('"plans"."id" = $1');
-      expect(claim.sql).toContain('"plans"."deleted_at" IS NOT NULL');
-      expect(claim.sql).toContain('"plans"."deleted_at" <= clock_timestamp()');
-      expect(claim.params).toEqual([
+      const dueCheck = dialect.sqlToQuery(mockTx.selectWheres[0]);
+      expect(dueCheck.sql).toContain('"plans"."id" = $1');
+      expect(dueCheck.sql).toContain('"plans"."deleted_at" IS NOT NULL');
+      expect(dueCheck.sql).toContain(WINDOW_ENDED_SQL);
+      expect(dueCheck.params).toEqual([
         PLAN_ID,
         PLAN_RECOVERY_WINDOW_DAYS * 24 * 60 * 60,
       ]);
     });
 
-    it('skips a plan it could not claim, and touches nothing', async () => {
-      // No row: locked by another instance, restored, or already gone.
+    it('never touches a plan that is not past its window', async () => {
+      // No row: live, still in its window, or already gone.
       mockTx.queueSelects([]);
 
       await expect(service.purgePlan(PLAN_ID)).resolves.toBe('skipped');
 
+      // One read, in one transaction, and nothing else.
+      expect(mockDb.bypassRls).toHaveBeenCalledTimes(1);
       expect(mockTx.select).toHaveBeenCalledTimes(1);
+      expect(mockTx.forLock).not.toHaveBeenCalled();
       expect(mockR2.deleteObject).not.toHaveBeenCalled();
       expect(mockReadOriginalPlanState).not.toHaveBeenCalled();
       expect(mockTx.update).not.toHaveBeenCalled();
@@ -230,12 +267,110 @@ describe('PlanPurgeService', () => {
       expect(mockTx.delete).not.toHaveBeenCalled();
     });
 
-    it('runs every step in one transaction that bypasses RLS', async () => {
+    it('has no transaction open while storage is called', async () => {
+      queuePurgeSelects({
+        attachedFiles: [
+          { id: 'file-1', storageKey: 'entries/entry-1/file-1' },
+          { id: 'file-2', storageKey: 'wishes/wish-1/file-2' },
+        ],
+      });
+
+      await expect(service.purgePlan(PLAN_ID)).resolves.toBe('purged');
+
+      // Read, close; delete the objects; open again for the rows.
+      expect(timeline).toEqual([
+        'transaction opened',
+        'transaction closed',
+        'storage call',
+        'storage call',
+        'transaction opened',
+        'transaction closed',
+      ]);
+    });
+
+    it('reads the plan and its storage keys in one transaction, and changes rows only in the next', async () => {
+      queuePurgeSelects({
+        attachedFiles: [{ id: 'file-1', storageKey: 'entries/entry-1/file-1' }],
+        escrowCopies: [{ id: 'escrow-dek-id' }],
+      });
+      setOldestPlan(PLAN_ID);
+      const writesBeforeStorage: number[] = [];
+      mockR2.deleteObject.mockImplementation(() => {
+        writesBeforeStorage.push(
+          mockTx.update.mock.calls.length +
+            mockTx.insert.mock.calls.length +
+            mockTx.delete.mock.calls.length,
+        );
+        return Promise.resolve();
+      });
+
+      await service.purgePlan(PLAN_ID);
+
+      expect(mockDb.bypassRls).toHaveBeenCalledTimes(2);
+      expect(writesBeforeStorage).toEqual([0]);
+      expect(mockTx.update).toHaveBeenCalledTimes(1);
+      expect(mockTx.insert).toHaveBeenCalledTimes(1);
+      expect(mockTx.delete).toHaveBeenCalledTimes(1);
+    });
+
+    it('claims the row after storage, with a lock that skips locked rows and the window checked again', async () => {
       queuePurgeSelects();
 
       await service.purgePlan(PLAN_ID);
 
-      expect(mockDb.bypassRls).toHaveBeenCalledTimes(1);
+      // The first read takes no lock; the claim is the only one that does.
+      expect(mockTx.forLock).toHaveBeenCalledTimes(1);
+      expect(mockTx.forLock).toHaveBeenCalledWith('update', {
+        skipLocked: true,
+      });
+      // Selects: due check, attached files, then the claim.
+      expect(mockTx.selectedTables.slice(0, 3)).toEqual([
+        'plans',
+        'files',
+        'plans',
+      ]);
+      const claim = dialect.sqlToQuery(mockTx.selectWheres[2]);
+      expect(claim.sql).toContain('"plans"."id" = $1');
+      expect(claim.sql).toContain('"plans"."deleted_at" IS NOT NULL');
+      expect(claim.sql).toContain(WINDOW_ENDED_SQL);
+      expect(claim.params).toEqual([
+        PLAN_ID,
+        PLAN_RECOVERY_WINDOW_DAYS * 24 * 60 * 60,
+      ]);
+    });
+
+    it('skips a plan whose row it could not claim, and changes no row', async () => {
+      // Due, with one file; then no row at the claim: another instance
+      // holds it or already removed it.
+      mockTx.queueSelects(
+        [{ id: PLAN_ID }],
+        [{ id: 'file-1', storageKey: 'entries/entry-1/file-1' }],
+        [],
+        [],
+      );
+
+      await expect(service.purgePlan(PLAN_ID)).resolves.toBe('skipped');
+
+      // The objects were deleted here too, which is harmless.
+      expect(mockR2.deleteObject).toHaveBeenCalledTimes(1);
+      expect(mockReadOriginalPlanState).not.toHaveBeenCalled();
+      expect(mockTx.update).not.toHaveBeenCalled();
+      expect(mockTx.insert).not.toHaveBeenCalled();
+      expect(mockTx.delete).not.toHaveBeenCalled();
+    });
+
+    it('gives each storage delete a time limit', async () => {
+      queuePurgeSelects({
+        attachedFiles: [{ id: 'file-1', storageKey: 'entries/entry-1/file-1' }],
+      });
+
+      await service.purgePlan(PLAN_ID);
+
+      expect(mockR2.deleteObject).toHaveBeenCalledWith(
+        'entries/entry-1/file-1',
+        { timeoutMs: STORAGE_DELETE_TIMEOUT_MS },
+      );
+      expect(STORAGE_DELETE_TIMEOUT_MS).toBeGreaterThan(0);
     });
 
     it('deletes the stored objects of every file, children included, before the plan row', async () => {
@@ -316,6 +451,25 @@ describe('PlanPurgeService', () => {
       expect(mockTx.update).not.toHaveBeenCalled();
       expect(mockTx.insert).not.toHaveBeenCalled();
       expect(mockTx.delete).not.toHaveBeenCalled();
+      // The row was never claimed: no second transaction, no lock.
+      expect(mockDb.bypassRls).toHaveBeenCalledTimes(1);
+      expect(mockTx.forLock).not.toHaveBeenCalled();
+    });
+
+    it('keeps the storage error as the cause of the failure', async () => {
+      queuePurgeSelects({
+        attachedFiles: [{ id: 'file-1', storageKey: 'entries/entry-1/file-1' }],
+      });
+      const storageError = new Error('storage is down');
+      mockR2.deleteObject.mockRejectedValue(storageError);
+
+      const failure: unknown = await service.purgePlan(PLAN_ID).then(
+        () => null,
+        (error: unknown) => error,
+      );
+
+      expect(failure).toBeInstanceOf(Error);
+      expect((failure as Error).cause).toBe(storageError);
     });
 
     it('deletes stored objects in batches, and tries every batch after a failure', async () => {
@@ -471,6 +625,18 @@ describe('PlanPurgeService', () => {
         planId: 'plan-2',
       });
     });
+
+    it('logs a failed plan with the error itself, so its cause reaches Sentry', async () => {
+      mockTx.queueSelects([{ id: 'plan-1' }]);
+      const storageError = new Error('storage is down');
+      jest.spyOn(service, 'purgePlan').mockRejectedValueOnce(storageError);
+
+      await service.purgeDuePlans();
+
+      // The Error object, not its stack as a string: SentryLogger reports
+      // an Error argument as an exception.
+      expect(logError.mock.calls[0][1]).toBe(storageError);
+    });
   });
 
   describe('purgeExpiredPlans', () => {
@@ -489,17 +655,88 @@ describe('PlanPurgeService', () => {
       });
     });
 
-    it('never throws: a run that fails outright is logged', async () => {
+    it('logs a run that fails outright, then throws so the cron monitor sees it', async () => {
+      const connectionLost = new Error('connection lost');
+      jest.spyOn(service, 'purgeDuePlans').mockRejectedValue(connectionLost);
+
+      await expect(service.purgeExpiredPlans()).rejects.toBe(connectionLost);
+
+      expect(logError).toHaveBeenCalledTimes(1);
+      expect(logError.mock.calls[0]).toEqual([
+        { msg: 'deleted_plans_purge_failed' },
+        connectionLost,
+      ]);
+    });
+
+    it('does not throw when single plans fail', async () => {
+      mockTx.queueSelects([{ id: 'plan-1' }]);
       jest
-        .spyOn(service, 'purgeDuePlans')
-        .mockRejectedValue(new Error('connection lost'));
+        .spyOn(service, 'purgePlan')
+        .mockRejectedValueOnce(new Error('storage is down'));
 
       await expect(service.purgeExpiredPlans()).resolves.toBeUndefined();
 
-      expect(logError).toHaveBeenCalledTimes(1);
-      expect(logError.mock.calls[0][0]).toEqual({
-        msg: 'deleted_plans_purge_failed',
+      expect(logInfo).toHaveBeenCalledWith({
+        msg: 'deleted_plans_purged',
+        purged: 0,
+        skipped: 0,
+        failed: 1,
       });
+    });
+
+    it('does nothing, and says so, when the purge is turned off', async () => {
+      const switchedOff = await createService(false);
+      const purgeDuePlans = jest.spyOn(switchedOff, 'purgeDuePlans');
+
+      await expect(switchedOff.purgeExpiredPlans()).resolves.toBeUndefined();
+
+      expect(purgeDuePlans).not.toHaveBeenCalled();
+      expect(mockDb.bypassRls).not.toHaveBeenCalled();
+      expect(mockR2.deleteObject).not.toHaveBeenCalled();
+      expect(logWarning).toHaveBeenCalledWith({
+        msg: 'deleted_plans_purge_disabled',
+      });
+      expect(logInfo).not.toHaveBeenCalledWith(
+        expect.objectContaining({ msg: 'deleted_plans_purged' }),
+      );
+    });
+
+    it('is scheduled daily, and checks in with the Sentry cron monitor on each run', async () => {
+      // @Cron stores its options on the method.
+      const scheduled = Object.getOwnPropertyDescriptor(
+        PlanPurgeService.prototype,
+        'purgeExpiredPlans',
+      )?.value as object;
+      expect(Reflect.getMetadata('SCHEDULE_CRON_OPTIONS', scheduled)).toEqual(
+        expect.objectContaining({
+          cronTime: '0 04 * * *',
+          waitForCompletion: true,
+        }),
+      );
+
+      // @SentryCron calls withMonitor on the @sentry/node module object.
+      const withMonitor = jest.spyOn(
+        jest.requireActual<{ withMonitor: (...args: unknown[]) => unknown }>(
+          '@sentry/node',
+        ),
+        'withMonitor',
+      );
+      jest
+        .spyOn(service, 'purgeDuePlans')
+        .mockResolvedValue({ purged: 0, skipped: 0, failed: 0 });
+
+      await service.purgeExpiredPlans();
+
+      expect(withMonitor).toHaveBeenCalledTimes(1);
+      expect(withMonitor.mock.calls[0][0]).toBe('plan-purge');
+      // The schedule Sentry expects comes from @Cron.
+      expect(withMonitor.mock.calls[0][2]).toEqual(
+        expect.objectContaining({
+          schedule: { type: 'crontab', value: '0 04 * * *' },
+          checkinMargin: 30,
+          maxRuntime: 120,
+        }),
+      );
     });
   });
 });

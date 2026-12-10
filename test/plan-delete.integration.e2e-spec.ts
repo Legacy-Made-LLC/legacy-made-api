@@ -110,7 +110,10 @@ function appRoleUrl(ownerUrl: string): string {
   return url.toString();
 }
 
-function fakeConfig(appUrl: string): ApiConfigService {
+function fakeConfig(
+  appUrl: string,
+  overrides: Record<string, unknown> = {},
+): ApiConfigService {
   const values: Record<string, unknown> = {
     DATABASE_URL_APP: appUrl,
     DATABASE_URL_MIGRATIONS: DB_URL,
@@ -118,6 +121,8 @@ function fakeConfig(appUrl: string): ApiConfigService {
     INVITATION_TOKEN_SECRET: 'plan-delete-test-secret',
     MULTIPART_THRESHOLD_BYTES: 100 * 1024 * 1024,
     NODE_ENV: 'test',
+    PLAN_PURGE_ENABLED: true,
+    ...overrides,
   };
   return { get: (key: string) => values[key] } as unknown as ApiConfigService;
 }
@@ -135,9 +140,12 @@ class FakeStorage {
   readonly failingKeys = new Set<string>();
   /** How long each delete takes, to make two runs overlap. */
   deleteDelayMs = 0;
+  /** Runs inside every delete, while the caller waits on storage. */
+  duringDelete: (() => Promise<void>) | null = null;
 
   async deleteObject(key: string): Promise<void> {
     this.deleteCalls.push(key);
+    await this.duringDelete?.();
     if (this.deleteDelayMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, this.deleteDelayMs));
     }
@@ -164,6 +172,7 @@ class FakeStorage {
     this.deleteCalls.length = 0;
     this.failingKeys.clear();
     this.deleteDelayMs = 0;
+    this.duringDelete = null;
   }
 }
 
@@ -722,7 +731,7 @@ describeIfEnv('Plan deletion integration', () => {
     planGuard = new PlanAccessGuard(planAccess, new Reflector(), apiCls);
     fileGuard = new FilePlanAccessGuard(planAccess, new Reflector(), apiCls);
     plansService = new PlansService(db, apiCls, entitlements, emailService);
-    purge = new PlanPurgeService(db, r2);
+    purge = new PlanPurgeService(db, r2, config);
     filesService = new FilesService(db, config, r2, entitlements, planAccess);
     entriesService = new EntriesService(
       db,
@@ -2672,7 +2681,7 @@ describeIfEnv('Plan deletion integration', () => {
       expect(await retiredAtOf(ownerId)).toBeInstanceOf(Date);
     });
 
-    it('never throws from the scheduled run, whatever fails', async () => {
+    it('does not throw from the scheduled run when a plan fails', async () => {
       const ownerId = await seedUser('owner');
       const stuck = await fillPlan(await seedPlan(ownerId), ownerId);
       await deleteAndExpire(ownerId, stuck.planId);
@@ -2683,6 +2692,56 @@ describeIfEnv('Plan deletion integration', () => {
       expect((await census(stuck)).plans).toBe(1);
     });
 
+    it('holds no transaction open while it waits on storage', async () => {
+      const ownerId = await seedUser('owner');
+      const contents = await fillPlan(await seedPlan(ownerId), ownerId);
+      await deleteAndExpire(ownerId, contents.planId);
+      // Asked from the owner connection during every storage call: how many
+      // of the app's connections are inside a transaction right now?
+      const openTransactionsDuringStorage: number[] = [];
+      storage.duringDelete = async () => {
+        const result = await owner.execute<{ open: number }>(
+          sql`SELECT count(*)::int AS open
+              FROM pg_stat_activity
+              WHERE datname = current_database()
+                AND usename = ${APP_ROLE}
+                AND xact_start IS NOT NULL`,
+        );
+        openTransactionsDuringStorage.push(result.rows[0].open);
+      };
+
+      await expect(purge.purgePlan(contents.planId)).resolves.toBe('purged');
+
+      expect(openTransactionsDuringStorage).toEqual(
+        contents.storageKeys.map(() => 0),
+      );
+      expect(await census(contents)).toEqual(NOTHING_LEFT);
+    });
+
+    it('does nothing from the scheduled run when the purge is turned off', async () => {
+      const ownerId = await seedUser('owner');
+      const contents = await fillPlan(await seedPlan(ownerId), ownerId);
+      await deleteAndExpire(ownerId, contents.planId);
+      const switchedOff = new PlanPurgeService(
+        appDb,
+        storage as unknown as R2Service,
+        fakeConfig(appRoleUrl(DB_URL!), { PLAN_PURGE_ENABLED: false }),
+      );
+
+      await expect(switchedOff.purgeExpiredPlans()).resolves.toBeUndefined();
+
+      expect(storage.deleteCalls).toEqual([]);
+      expect(await census(contents)).toEqual({
+        ...FULL_PLAN,
+        trustedContacts: 1,
+        keyCopies: 2,
+      });
+
+      // Turned on again, the same plan goes.
+      await purge.purgeExpiredPlans();
+      expect(await census(contents)).toEqual(NOTHING_LEFT);
+    });
+
     it('purges each plan once when two runs overlap', async () => {
       const ownerId = await seedUser('owner');
       const otherOwnerId = await seedUser('other_owner');
@@ -2690,8 +2749,8 @@ describeIfEnv('Plan deletion integration', () => {
       const second = await fillPlan(await seedPlan(otherOwnerId), otherOwnerId);
       await deleteAndExpire(ownerId, first.planId);
       await deleteAndExpire(otherOwnerId, second.planId);
-      // Slow storage keeps each plan's transaction open long enough for the
-      // other run to reach the same plan.
+      // Slow storage keeps each run on a plan long enough for the other run
+      // to reach the same plan.
       storage.deleteDelayMs = 150;
 
       const [runA, runB] = await Promise.all([
@@ -2699,14 +2758,18 @@ describeIfEnv('Plan deletion integration', () => {
         purge.purgeDuePlans(),
       ]);
 
+      // Each plan's row is removed by exactly one run.
       expect(runA.purged + runB.purged).toBe(2);
       expect(runA.failed + runB.failed).toBe(0);
       // Each run skips the plan the other one holds or already removed.
       expect(runA.skipped + runB.skipped).toBeLessThanOrEqual(2);
       expect(await census(first)).toEqual(NOTHING_LEFT);
       expect(await census(second)).toEqual(NOTHING_LEFT);
-      // No object was deleted twice, and one escrow event per plan.
-      expect([...storage.deleteCalls].sort()).toEqual(
+      // Both runs may delete the same objects (no lock is held while storage
+      // is called, and a repeated delete is harmless). Every object was
+      // deleted, none that isn't theirs, and there is one escrow event per
+      // plan.
+      expect([...new Set(storage.deleteCalls)].sort()).toEqual(
         [...first.storageKeys, ...second.storageKeys].sort(),
       );
       const events = await asOwner((tx) =>
@@ -2729,9 +2792,19 @@ describeIfEnv('Plan deletion integration', () => {
         purge.purgePlan(contents.planId),
       ]);
 
+      // One removes the rows. Both may have deleted the objects.
       expect([...outcomes].sort()).toEqual(['purged', 'skipped']);
-      expect(storage.deleteCalls).toHaveLength(contents.storageKeys.length);
+      expect([...new Set(storage.deleteCalls)].sort()).toEqual(
+        [...contents.storageKeys].sort(),
+      );
       expect(await census(contents)).toEqual(NOTHING_LEFT);
+      const events = await asOwner((tx) =>
+        tx
+          .select({ id: keyRecoveryEvents.id })
+          .from(keyRecoveryEvents)
+          .where(eq(keyRecoveryEvents.userId, ownerId)),
+      );
+      expect(events).toHaveLength(1);
     });
 
     it('cannot be raced by a restore: a plan past its window stays gone', async () => {
@@ -2741,7 +2814,9 @@ describeIfEnv('Plan deletion integration', () => {
       storage.deleteDelayMs = 150;
       actAs(ownerId);
 
-      // The restore arrives while the purge holds the plan's row.
+      // The restore arrives while the purge is deleting the plan's stored
+      // objects. The purge holds no lock then; the restore is refused because
+      // the window has ended.
       const purging = purge.purgePlan(contents.planId);
       await new Promise((resolve) => setTimeout(resolve, 50));
       const restoring = plansService.restore(contents.planId);
@@ -2759,8 +2834,8 @@ describeIfEnv('Plan deletion integration', () => {
       storage.failingKeys.add(contents.storageKeys[0]);
       actAs(ownerId);
 
-      // The purge deletes three of four objects, then rolls back. The
-      // restore, waiting on the row, must not bring that plan back.
+      // The purge deletes three of four objects, then gives up without
+      // touching a row. The restore must not bring that plan back.
       const purging = purge.purgePlan(contents.planId);
       await new Promise((resolve) => setTimeout(resolve, 50));
       const restoring = plansService.restore(contents.planId);

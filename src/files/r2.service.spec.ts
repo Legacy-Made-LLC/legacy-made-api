@@ -326,6 +326,17 @@ describe('R2Service', () => {
       );
     });
 
+    it('passes a time limit to the request when one is given', async () => {
+      mockS3Client.send = jest.fn().mockResolvedValue({});
+
+      await service.deleteObject('test-key.pdf', { timeoutMs: 5000 });
+
+      expect(mockS3Client.send).toHaveBeenCalledWith(
+        expect.any(DeleteObjectCommand),
+        { abortSignal: expect.any(AbortSignal) },
+      );
+    });
+
     it('should propagate errors from S3', async () => {
       const key = 'test-key.pdf';
       const error = new Error('S3 deletion failed');

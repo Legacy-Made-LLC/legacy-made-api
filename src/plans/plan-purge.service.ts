@@ -1,6 +1,8 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
+import { SentryCron } from '@sentry/nestjs';
 import { and, asc, eq, inArray, isNull, or, sql } from 'drizzle-orm';
+import { ApiConfigService } from '../config/api-config.service';
 import { DbService, DrizzleTransaction } from '../db/db.service';
 import { R2Service } from '../files/r2.service';
 import {
@@ -20,6 +22,13 @@ import { planRecoveryWindowEnded } from './plans.constants';
 /** How many stored objects are deleted at once. */
 const STORAGE_DELETE_BATCH_SIZE = 10;
 
+/**
+ * How long one stored object's delete may take, retries included, in
+ * milliseconds. A storage request that hangs fails after this, so it can't
+ * stall the whole run; the plan is then left for the next run.
+ */
+export const STORAGE_DELETE_TIMEOUT_MS = 30_000;
+
 /** What one purge run did, in plans. */
 export interface PlanPurgeCounts {
   /** Removed for good. */
@@ -33,30 +42,56 @@ export interface PlanPurgeCounts {
 /**
  * Removes deleted plans for good once their recovery window has ended.
  *
- * - Runs once a day in every API instance. Each plan is claimed with a row
- *   lock (`FOR UPDATE SKIP LOCKED`), so two instances never purge the same
- *   plan and neither waits for the other.
+ * - Runs once a day in every API instance, unless `PLAN_PURGE_ENABLED` is
+ *   off.
  * - Only a plan whose window has ended by the database clock is touched. The
- *   check is repeated when the plan is claimed.
+ *   check is made before its stored objects are deleted and again when its
+ *   row is claimed.
+ * - No transaction is open while storage is called. A slow or hung storage
+ *   request must never hold a database transaction or a row lock.
+ * - The plan row is claimed with a row lock (`FOR UPDATE SKIP LOCKED`), so
+ *   two instances never remove the same plan and neither waits for the
+ *   other. Both may delete the same stored objects, which is harmless.
  * - One plan failing doesn't stop the others.
  */
 @Injectable()
 export class PlanPurgeService {
   private readonly logger = new Logger(PlanPurgeService.name);
+  private readonly purgeEnabled: boolean;
 
   constructor(
     private readonly db: DbService,
     private readonly r2: R2Service,
-  ) {}
+    private readonly config: ApiConfigService,
+  ) {
+    this.purgeEnabled = this.config.get('PLAN_PURGE_ENABLED');
+  }
 
-  /** Daily run. Never throws; the outcome is logged. */
-  @Cron(CronExpression.EVERY_DAY_AT_4AM)
+  /**
+   * Daily run. Does nothing, and says so in the log, when the purge is
+   * turned off (`PLAN_PURGE_ENABLED`; see "Rolling back" in
+   * docs/plan-deletion.md).
+   *
+   * @throws when the run fails as a whole (the due plans can't be listed),
+   *   after logging it, so the Sentry cron monitor records a failed run.
+   *   Nest's scheduler catches it. A single plan failing doesn't throw.
+   */
+  // waitForCompletion: a slow run is never overlapped by the next one.
+  @Cron(CronExpression.EVERY_DAY_AT_4AM, { waitForCompletion: true })
+  // Sentry alerts when a run is missed or overruns; schedule comes from @Cron.
+  @SentryCron('plan-purge', { checkinMargin: 30, maxRuntime: 120 })
   async purgeExpiredPlans(): Promise<void> {
+    if (!this.purgeEnabled) {
+      this.logger.warn({ msg: 'deleted_plans_purge_disabled' });
+      return;
+    }
+
     try {
       const counts = await this.purgeDuePlans();
       this.logger.log({ msg: 'deleted_plans_purged', ...counts });
     } catch (err) {
       this.logger.error({ msg: 'deleted_plans_purge_failed' }, err);
+      throw err;
     }
   }
 
@@ -67,7 +102,7 @@ export class PlanPurgeService {
    */
   async purgeDuePlans(): Promise<PlanPurgeCounts> {
     // Step 1: the plans that are due, longest-deleted first. No lock yet;
-    // each one is checked again when it is claimed.
+    // each one is checked again before anything of it is removed.
     const duePlans = await this.db.bypassRls((tx) =>
       tx
         .select({ id: plans.id })
@@ -76,7 +111,7 @@ export class PlanPurgeService {
         .orderBy(asc(plans.deletedAt), asc(plans.id)),
     );
 
-    // Step 2: one plan at a time, each in its own transaction.
+    // Step 2: one plan at a time.
     const counts: PlanPurgeCounts = { purged: 0, skipped: 0, failed: 0 };
     for (const { id: planId } of duePlans) {
       try {
@@ -84,10 +119,9 @@ export class PlanPurgeService {
         counts[outcome] += 1;
       } catch (err) {
         counts.failed += 1;
-        this.logger.error(
-          { msg: 'deleted_plan_purge_failed', planId },
-          err instanceof Error ? err.stack : String(err),
-        );
+        // The error itself, so its cause and stack reach Sentry. Ids only:
+        // nothing here names a person.
+        this.logger.error({ msg: 'deleted_plan_purge_failed', planId }, err);
       }
     }
 
@@ -95,85 +129,120 @@ export class PlanPurgeService {
   }
 
   /**
-   * Purge one plan, if it is due and no other instance is purging it.
+   * Purge one plan, if it is due and no other instance is removing it.
    *
-   * Everything happens in one transaction that holds the plan's row lock:
-   * - A failure (storage included) rolls back the database changes, and the
-   *   plan stays for the next run. Stored objects already deleted stay
-   *   deleted; deleting them again next time is harmless.
-   * - A restore can't interleave: it locks the same row, and it refuses a
-   *   plan whose window has ended.
+   * Three steps, with no transaction open during the second:
+   * 1. Short transaction: check the plan is past its window and read the
+   *    keys of its stored objects.
+   * 2. No transaction: delete the stored objects.
+   * 3. Short transaction: claim the plan row, then remove it.
+   *
+   * Why the objects may go before the rows: a plan past its window can
+   * never be live again. `deleted_at` is written only by delete and restore,
+   * and restore refuses a plan past its window. Nothing can add a file to a
+   * deleted plan either, so the keys read in step 1 are all of them.
+   *
+   * What a failure leaves:
+   * - Storage fails: every row stays, and the next run tries again. Objects
+   *   already deleted stay deleted; deleting them again is harmless.
+   * - Two instances at once: both may delete the objects, one removes the
+   *   row, the other answers 'skipped'.
    *
    * @param planId - a plan thought to be due
-   * @returns 'purged', or 'skipped' when the plan is locked by another
-   *   instance, already gone, or not past its recovery window
+   * @returns 'purged', or 'skipped' when the plan is not past its recovery
+   *   window, already gone, or being removed by another instance
    * @throws when a stored object can't be deleted or a query fails
    */
   async purgePlan(planId: string): Promise<'purged' | 'skipped'> {
-    return this.db.bypassRls(async (tx) => {
-      // Step 1: claim the plan. The window check here, not the caller's
-      // list, decides whether it may be purged.
-      const [plan] = await tx
-        .select({ id: plans.id, userId: plans.userId })
+    // Step 1: is the plan due, and which objects does it have? The window
+    // check here, not the caller's list, decides whether anything is deleted.
+    const storageKeys = await this.db.bypassRls(async (tx) => {
+      const [duePlan] = await tx
+        .select({ id: plans.id })
         .from(plans)
-        .where(and(eq(plans.id, planId), planRecoveryWindowEnded()))
-        .for('update', { skipLocked: true });
-      if (!plan) {
-        return 'skipped';
-      }
-
-      // Step 2: stored objects first. The rows that name them go with the
-      // plan, so after that nothing could find the objects again.
-      const storageKeys = await this.findStorageKeysInTx(tx, planId);
-      await this.deleteStoredObjects(planId, storageKeys);
-
-      // Step 3: if this is the account's oldest plan (deleted ones
-      // included), GET /plans/me must keep answering "update the app" after
-      // the row is gone. See PlansService.getOrCreate.
-      const { oldestPlan } = await readOriginalPlanStateInTx(tx, plan.userId);
-      if (oldestPlan?.id === planId) {
-        await tx
-          .update(users)
-          .set({ plansMeRetiredAt: sql`now()` })
-          .where(
-            and(eq(users.id, plan.userId), isNull(users.plansMeRetiredAt)),
-          );
-      }
-
-      // Step 4: the plan's escrow key copy goes with the plan. Record it the
-      // way turning recovery off does (EncryptionService.revokeEscrow), which
-      // makes no KMS call either. No email: the owner was told at deletion.
-      const [escrowCopy] = await tx
-        .select({ id: encryptedDeks.id })
-        .from(encryptedDeks)
-        .where(
-          and(
-            eq(encryptedDeks.planId, planId),
-            eq(encryptedDeks.dekType, 'escrow'),
-          ),
-        )
-        .limit(1);
-      if (escrowCopy) {
-        await tx.insert(keyRecoveryEvents).values({
-          userId: plan.userId,
-          eventType: 'escrow_revoked' satisfies KeyRecoveryEventType,
-          details: { planId, reason: 'plan_purged' },
-        });
-      }
-
-      // Step 5: the plan row. Foreign keys cascade to its entries, wishes,
-      // messages, progress, trusted contacts, activity log and key copies,
-      // and from entries, wishes and messages to their file rows.
-      await tx.delete(plans).where(eq(plans.id, planId));
-
-      return 'purged';
+        .where(and(eq(plans.id, planId), planRecoveryWindowEnded()));
+      return duePlan ? this.findStorageKeysInTx(tx, planId) : null;
     });
+    if (storageKeys === null) {
+      return 'skipped';
+    }
+
+    // Step 2: stored objects, with no transaction open. They go first: the
+    // rows that name them go with the plan, and after that nothing could
+    // find the objects again.
+    await this.deleteStoredObjects(planId, storageKeys);
+
+    // Step 3: the rows.
+    return this.db.bypassRls((tx) => this.removeClaimedPlanInTx(tx, planId));
+  }
+
+  /**
+   * Claim a plan whose stored objects are gone, and remove it.
+   *
+   * @param tx - a short transaction with RLS bypassed
+   * @param planId - the plan to remove
+   * @returns 'purged', or 'skipped' when another instance holds the row or
+   *   already removed it
+   */
+  private async removeClaimedPlanInTx(
+    tx: DrizzleTransaction,
+    planId: string,
+  ): Promise<'purged' | 'skipped'> {
+    // Step 1: claim the row, checking the window once more. A restore locks
+    // the same row, and refuses a plan whose window has ended.
+    const [plan] = await tx
+      .select({ id: plans.id, userId: plans.userId })
+      .from(plans)
+      .where(and(eq(plans.id, planId), planRecoveryWindowEnded()))
+      .for('update', { skipLocked: true });
+    if (!plan) {
+      return 'skipped';
+    }
+
+    // Step 2: if this is the account's oldest plan (deleted ones included),
+    // GET /plans/me must keep answering "update the app" after the row is
+    // gone. See PlansService.getOrCreate.
+    const { oldestPlan } = await readOriginalPlanStateInTx(tx, plan.userId);
+    if (oldestPlan?.id === planId) {
+      await tx
+        .update(users)
+        .set({ plansMeRetiredAt: sql`now()` })
+        .where(and(eq(users.id, plan.userId), isNull(users.plansMeRetiredAt)));
+    }
+
+    // Step 3: the plan's escrow key copy goes with the plan. Record it the
+    // way turning recovery off does (EncryptionService.revokeEscrow), which
+    // makes no KMS call either. No email: the owner was told at deletion.
+    const [escrowCopy] = await tx
+      .select({ id: encryptedDeks.id })
+      .from(encryptedDeks)
+      .where(
+        and(
+          eq(encryptedDeks.planId, planId),
+          eq(encryptedDeks.dekType, 'escrow'),
+        ),
+      )
+      .limit(1);
+    if (escrowCopy) {
+      await tx.insert(keyRecoveryEvents).values({
+        userId: plan.userId,
+        eventType: 'escrow_revoked' satisfies KeyRecoveryEventType,
+        details: { planId, reason: 'plan_purged' },
+      });
+    }
+
+    // Step 4: the plan row. Foreign keys cascade to its entries, wishes,
+    // messages, progress, trusted contacts, activity log and key copies,
+    // and from entries, wishes and messages to their file rows.
+    await tx.delete(plans).where(eq(plans.id, planId));
+
+    return 'purged';
   }
 
   /**
    * The storage keys of every file in a plan, whatever its upload status.
    *
-   * @param tx - the purge transaction (RLS bypassed)
+   * @param tx - a short transaction with RLS bypassed
    * @param planId - the plan being purged
    * @returns one key per file row, children (such as thumbnails) included
    */
@@ -221,10 +290,12 @@ export class PlanPurgeService {
   }
 
   /**
-   * Delete a plan's stored objects, a few at a time.
+   * Delete a plan's stored objects, a few at a time. Call it with no
+   * transaction open.
    *
-   * Every key is tried even after a failure, so one bad object doesn't keep
-   * the rest around until the next run.
+   * - Every key is tried even after a failure, so one bad object doesn't
+   *   keep the rest around until the next run.
+   * - Each delete gives up after STORAGE_DELETE_TIMEOUT_MS.
    *
    * @param planId - the plan being purged, for the log
    * @param storageKeys - the object keys to delete
@@ -244,7 +315,11 @@ export class PlanPurgeService {
     ) {
       const batch = storageKeys.slice(start, start + STORAGE_DELETE_BATCH_SIZE);
       const results = await Promise.allSettled(
-        batch.map((storageKey) => this.r2.deleteObject(storageKey)),
+        batch.map((storageKey) =>
+          this.r2.deleteObject(storageKey, {
+            timeoutMs: STORAGE_DELETE_TIMEOUT_MS,
+          }),
+        ),
       );
       for (const result of results) {
         if (result.status === 'rejected') {
@@ -259,8 +334,10 @@ export class PlanPurgeService {
         firstFailure instanceof Error
           ? firstFailure.message
           : String(firstFailure);
+      // The first failure rides along as the cause, so it reaches Sentry.
       throw new Error(
         `${failedCount} of ${storageKeys.length} stored objects could not be deleted for plan ${planId}: ${reason}`,
+        { cause: firstFailure },
       );
     }
   }

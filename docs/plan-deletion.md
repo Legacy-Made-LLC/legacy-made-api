@@ -113,25 +113,46 @@ The last row is what `users.plans_me_retired_at` is for. The purge job sets it i
 
 `PlanPurgeService.purgeExpiredPlans` runs in the API process once a day at 04:00 server time.
 
-For each plan whose window has ended, in its own transaction:
+For each plan whose window has ended:
 
-1. Claim the plan row with `FOR UPDATE SKIP LOCKED`, re-checking that the window has ended. Several API instances can run the job at once; each plan is purged by one of them and none waits.
-2. Delete the plan's stored objects (files and their thumbnails).
-3. If the plan is the account's oldest, set `users.plans_me_retired_at`.
-4. If the plan had a Legacy Made recovery (escrow) copy, record an `escrow_revoked` event with `{ planId, reason: 'plan_purged' }`.
-5. Delete the plan row. The database cascades to entries, wishes, messages, files, progress, the activity log, trusted contacts and key copies.
+1. **Short transaction.** Check the plan is past its window (database clock) and read the storage keys of its files and their thumbnails.
+2. **No transaction.** Delete the stored objects. Each delete gives up after 30 seconds (`STORAGE_DELETE_TIMEOUT_MS`), so a hung storage request can't stall the run.
+3. **Short transaction.** Claim the plan row with `FOR UPDATE SKIP LOCKED`, checking the window again, then:
+   - if the plan is the account's oldest, set `users.plans_me_retired_at`;
+   - if the plan had a Legacy Made recovery (escrow) copy, record an `escrow_revoked` event with `{ planId, reason: 'plan_purged' }`;
+   - delete the plan row. The database cascades to entries, wishes, messages, files, progress, the activity log, trusted contacts and key copies.
+
+No transaction or row lock is held while storage is called. A stalled storage request would otherwise leave a transaction idle until the database ended the session.
+
+Deleting the objects before the rows is safe because a plan past its window can never be live again: `deleted_at` is written only by delete and restore, and restore refuses a plan past its window. Nothing can add a file to a deleted plan, so the keys read in step 1 are all of them.
 
 Failure handling:
 
-- A storage failure rolls the transaction back and leaves the plan for the next run. Objects already deleted stay deleted; deleting a missing object is not an error.
+- A storage failure leaves every row of the plan for the next run. Objects already deleted stay deleted; deleting a missing object is not an error.
+- Several API instances can run the job at once. They may delete the same objects, which is harmless; each plan row is removed by one of them and none waits.
 - One plan failing doesn't stop the others.
-- Each run logs `deleted_plans_purged` with `purged`, `skipped` and `failed` counts. A failed plan logs `deleted_plan_purge_failed`.
+- Each run logs `deleted_plans_purged` with `purged`, `skipped` and `failed` counts. A failed plan logs `deleted_plan_purge_failed` with the plan id and the error, which also goes to Sentry.
 
-A restore and a purge of the same plan can't both win: both lock the plan row, and a plan past its window is not restorable even when a purge of it has failed.
+A restore can't bring back a plan the purge has started on: a plan past its window is not restorable, whether or not its purge has finished or failed.
 
 Nothing is emailed at purge time.
 
 After a purge, a few things still name the plan's id and now point at nothing: older `key_recovery_events.details.planId` values, invitation links (they answer `404`), and download links issued before the delete (they fail once the object is gone).
+
+**Monitoring.** The job checks in with the Sentry cron monitor `plan-purge` on every run, so a job that stops running, overruns, or fails as a whole (the due plans can't be listed) raises an alert.
+
+**Turning it off.** Set `PLAN_PURGE_ENABLED=false` (default on). The daily run then does nothing and logs `deleted_plans_purge_disabled`. Plans past their window stay hidden and unrestorable; they are removed once the job is turned on again.
+
+### Rolling back
+
+If this release is rolled back after someone has deleted a plan, the older code doesn't know `deleted_at`: it shows the plan as live again, and people may add to it. Rolled forward again as it is, the plan would be hidden once more and later purged, along with what was added in between.
+
+Before rolling forward again:
+
+1. Set `PLAN_PURGE_ENABLED=false`.
+2. Find the plans deleted before the rollback (`deleted_at IS NOT NULL`). If there are none, skip to step 4.
+3. Clear `deleted_at` on those plans, so they stay live. Their owners can delete them again.
+4. Deploy, check that no plan has a `deleted_at` from before the rollback, then remove `PLAN_PURGE_ENABLED` (or set it to `true`).
 
 ---
 
