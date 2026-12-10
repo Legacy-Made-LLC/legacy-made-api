@@ -1,9 +1,13 @@
 /**
  * DEK copies — integration test against a real Postgres.
  *
- * Covers PUT /encryption/deks (EncryptionService.rotateDeks): saving a
- * recovery document replaces the plan's recovery copy and leaves its device,
- * trusted-contact and escrow copies in place.
+ * Covers which copies of a plan's DEK each of these removes:
+ * - PUT /encryption/deks (EncryptionService.rotateDeks): saving a recovery
+ *   document replaces the plan's recovery copy and leaves its device,
+ *   trusted-contact and escrow copies in place.
+ * - Revoking or deleting a trusted contact, including an invitation that is
+ *   still pending.
+ * - Removing or deactivating a device key, by an owner and by a contact.
  *
  * - Runs migrations itself, then creates a non-superuser role for the app
  *   connection so RLS is actually enforced (a superuser bypasses it).
@@ -14,7 +18,7 @@
  */
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
-import { eq, like, sql } from 'drizzle-orm';
+import { and, eq, like, sql } from 'drizzle-orm';
 import { Pool } from 'pg';
 import { ApiConfigService } from '../src/config/api-config.service';
 import { DbService } from '../src/db/db.service';
@@ -23,6 +27,9 @@ import { EncryptionService } from '../src/encryption/encryption.service';
 import { KmsService } from '../src/encryption/kms.service';
 import { ApiClsService } from '../src/lib/api-cls.service';
 import { PushNotificationsService } from '../src/push-notifications/push-notifications.service';
+import { ActivityLogService } from '../src/activity-log/activity-log.service';
+import { InvitationTokenService } from '../src/trusted-contacts/invitation-token.service';
+import { TrustedContactsService } from '../src/trusted-contacts/trusted-contacts.service';
 import {
   encryptedDeks,
   keyRecoveryEvents,
@@ -33,7 +40,7 @@ import {
 } from '../src/schema';
 
 // EmailService imports React Email templates (.tsx), which this Jest config
-// doesn't transform. rotateDeks sends no email.
+// doesn't transform. Nothing under test here sends an email.
 jest.mock('../src/email/email.service', () => ({ EmailService: class {} }));
 
 const DB_URL = process.env.DATABASE_URL_TEST;
@@ -44,6 +51,8 @@ const APP_ROLE_PASSWORD = 'encryption-test-only';
 
 const OWNER = 'enc_test_owner';
 const CONTACT = 'enc_test_contact';
+/** Has an account and a key, and an invitation they haven't answered. */
+const INVITEE = 'enc_test_invitee';
 
 class MutableCls {
   private store: Record<string, unknown> = {};
@@ -92,6 +101,7 @@ describeIfEnv('DEK copies integration', () => {
   let cls: MutableCls;
   let db: DbService;
   let encryption: EncryptionService;
+  let contacts: TrustedContactsService;
   let planId: string;
 
   /** Run `work` as the owner with RLS bypass on, in one transaction. */
@@ -106,10 +116,13 @@ describeIfEnv('DEK copies integration', () => {
   const deleteTestUsers = () =>
     asOwner((tx) => tx.delete(users).where(like(users.id, 'enc_test_%')));
 
-  /** The plan's copies as `type:recipient:keyVersion:blob`, sorted. */
-  const copiesOnServer = async (): Promise<string[]> => {
+  /**
+   * A plan's copies as `type:recipient:keyVersion:blob`, sorted.
+   * @param ofPlanId - defaults to the plan every test starts with
+   */
+  const copiesOnServer = async (ofPlanId = planId): Promise<string[]> => {
     const rows = await asOwner((tx) =>
-      tx.select().from(encryptedDeks).where(eq(encryptedDeks.planId, planId)),
+      tx.select().from(encryptedDeks).where(eq(encryptedDeks.planId, ofPlanId)),
     );
     return rows
       .map(
@@ -141,12 +154,22 @@ describeIfEnv('DEK copies integration', () => {
     cls = new MutableCls();
     const apiCls = cls as unknown as ApiClsService;
     db = new DbService(fakeConfig(appRoleUrl(DB_URL!)), apiCls);
-    // rotateDeks uses none of these three.
+    // Nothing under test uses these three.
     encryption = new EncryptionService(
       db,
       apiCls,
       {} as unknown as KmsService,
       {} as unknown as EmailService,
+      {} as unknown as PushNotificationsService,
+    );
+    // The real contacts service; revoke and delete send nothing.
+    contacts = new TrustedContactsService(
+      db,
+      {} as unknown as EmailService,
+      encryption,
+      {} as unknown as InvitationTokenService,
+      new ActivityLogService(apiCls),
+      fakeConfig(appRoleUrl(DB_URL!)),
       {} as unknown as PushNotificationsService,
     );
   });
@@ -315,5 +338,178 @@ describeIfEnv('DEK copies integration', () => {
     ).rejects.toThrow('Plan not found');
 
     expect(await copiesOnServer()).toHaveLength(5);
+  });
+
+  it("leaves the owner's other plan alone", async () => {
+    const otherPlanId = await asOwner(async (tx) => {
+      const [plan] = await tx
+        .insert(plans)
+        .values({ userId: OWNER })
+        .returning({ id: plans.id });
+      await tx.insert(encryptedDeks).values(
+        (['device', 'recovery'] as const).map((dekType) => ({
+          planId: plan.id,
+          ownerId: OWNER,
+          recipientId: OWNER,
+          dekType,
+          encryptedDek: `other-plan-${dekType}`,
+          keyVersion: 1,
+        })),
+      );
+      return plan.id;
+    });
+
+    await encryption.rotateDeks({
+      planId,
+      newDeks: [
+        {
+          recipientId: OWNER,
+          dekType: 'recovery',
+          encryptedDek: 'new-document',
+          keyVersion: 1,
+        },
+      ],
+    });
+
+    expect(await copiesOnServer(otherPlanId)).toEqual([
+      `device:${OWNER}:1:other-plan-device`,
+      `recovery:${OWNER}:1:other-plan-recovery`,
+    ]);
+  });
+
+  describe('an invitation nobody has answered yet', () => {
+    let invitationId: string;
+
+    // The owner invited someone who already has an account, and shared the
+    // plan's DEK with their key when sending the invitation. Until they
+    // accept, the invitation isn't linked to their account.
+    beforeEach(async () => {
+      invitationId = await asOwner(async (tx) => {
+        await tx
+          .insert(users)
+          .values({ id: INVITEE, email: `${INVITEE}@example.com` });
+        await tx.insert(userKeys).values({
+          userId: INVITEE,
+          publicKey: 'invitee-phone',
+          keyVersion: 1,
+          keyType: 'device',
+        });
+        const [invitation] = await tx
+          .insert(trustedContacts)
+          .values({
+            planId,
+            email: `${INVITEE}@example.com`,
+            firstName: 'Not',
+            lastName: 'Yet',
+            accessLevel: 'full_view',
+            accessTiming: 'immediate',
+            accessStatus: 'pending',
+          })
+          .returning({ id: trustedContacts.id });
+        await tx.insert(encryptedDeks).values({
+          planId,
+          ownerId: OWNER,
+          recipientId: INVITEE,
+          dekType: 'contact',
+          encryptedDek: 'for-invitee',
+          keyVersion: 1,
+        });
+        return invitation.id;
+      });
+    });
+
+    const withoutInviteeCopy = [
+      `contact:${CONTACT}:1:for-contact`,
+      `device:${OWNER}:1:for-phone`,
+      `device:${OWNER}:2:for-tablet`,
+      `escrow:${OWNER}:1:for-escrow`,
+      `recovery:${OWNER}:2:old-document`,
+    ];
+
+    it('loses its copy when the owner revokes it', async () => {
+      await contacts.revoke(invitationId, planId);
+
+      expect(await copiesOnServer()).toEqual(withoutInviteeCopy);
+    });
+
+    it('loses its copy when the owner deletes it', async () => {
+      await contacts.delete(invitationId, planId);
+
+      expect(await copiesOnServer()).toEqual(withoutInviteeCopy);
+    });
+  });
+
+  describe('a device key that is removed or reported lost', () => {
+    // The tablet (key 2) saved the recovery document, so that copy carries
+    // key version 2. It is wrapped with the document's words, not the
+    // tablet's key, and has to outlive the tablet.
+    const withoutTabletCopy = [
+      `contact:${CONTACT}:1:for-contact`,
+      `device:${OWNER}:1:for-phone`,
+      `escrow:${OWNER}:1:for-escrow`,
+      `recovery:${OWNER}:2:old-document`,
+    ];
+
+    it("deactivating the owner's device removes its copy and keeps the recovery document", async () => {
+      await encryption.deactivateKey(2);
+
+      expect(await copiesOnServer()).toEqual(withoutTabletCopy);
+    });
+
+    it("deleting the owner's device removes its copy and keeps the recovery document", async () => {
+      await encryption.deleteKey(2);
+
+      expect(await copiesOnServer()).toEqual(withoutTabletCopy);
+    });
+
+    describe("when it is a trusted contact's device", () => {
+      const withoutContactPhoneCopy = [
+        `contact:${CONTACT}:2:for-contact-tablet`,
+        `device:${OWNER}:1:for-phone`,
+        `device:${OWNER}:2:for-tablet`,
+        `escrow:${OWNER}:1:for-escrow`,
+        `recovery:${OWNER}:2:old-document`,
+      ];
+
+      // The contact has a second device, with its own copy of the plan's DEK.
+      beforeEach(async () => {
+        await asOwner(async (tx) => {
+          await tx.insert(userKeys).values({
+            userId: CONTACT,
+            publicKey: 'contact-tablet',
+            keyVersion: 2,
+            keyType: 'device',
+          });
+          await tx.insert(encryptedDeks).values({
+            planId,
+            ownerId: OWNER,
+            recipientId: CONTACT,
+            dekType: 'contact',
+            encryptedDek: 'for-contact-tablet',
+            keyVersion: 2,
+          });
+        });
+        cls.set('userId', CONTACT);
+      });
+
+      it('deactivating it removes the copy the owner shared with it', async () => {
+        await encryption.deactivateKey(1);
+
+        expect(await copiesOnServer()).toEqual(withoutContactPhoneCopy);
+      });
+
+      it('deleting it removes the copy the owner shared with it', async () => {
+        await encryption.deleteKey(1);
+
+        expect(await copiesOnServer()).toEqual(withoutContactPhoneCopy);
+        const keys = await asOwner((tx) =>
+          tx
+            .select({ keyVersion: userKeys.keyVersion })
+            .from(userKeys)
+            .where(and(eq(userKeys.userId, CONTACT))),
+        );
+        expect(keys).toEqual([{ keyVersion: 2 }]);
+      });
+    });
   });
 });

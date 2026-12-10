@@ -186,7 +186,7 @@ Each plan has its own DEK. Encrypted DEK copies are scoped to `(planId, ownerId,
 
 ### Key Deletion
 
-`DELETE /encryption/keys/:keyVersion` removes a **device** key and all associated encrypted DEK copies in a single transaction. Only `keyType: 'device'` keys can be deleted via this endpoint — recovery keys are managed through the DEK endpoints (`DELETE /encryption/deks`). Returns 404 if the key version does not exist or is not a device key.
+`DELETE /encryption/keys/:keyVersion` removes a **device** key and the DEK copies wrapped for it: the user's own `device` copies in the same transaction, then the `contact` copies other plan owners shared with that key. A recovery-document copy saved from that device is kept (it is wrapped with the document's words, not the device key). `PATCH /encryption/keys/:keyVersion/deactivate` removes the same copies and keeps the key row, marked inactive. Only `keyType: 'device'` keys can be deleted via this endpoint — recovery keys are managed through the DEK endpoints (`DELETE /encryption/deks`). Returns 404 if the key version does not exist or is not a device key.
 
 ### Key Rotation
 
@@ -269,6 +269,7 @@ The DEK architecture naturally supports multiple recipients. For each party who 
 When a plan owner revokes a trusted contact:
 
 - The server deletes all `contact`-type DEK copies for that recipient **scoped to the specific plan** (`trusted-contacts.service.ts` and `access-invitations.service.ts` both enforce `planId` in the WHERE clause)
+- This covers an invitation that is still pending: the owner may have shared a copy with the invitee's existing account when sending it, and that account is found by the invitation's email
 - The contact immediately loses the ability to decrypt any data for that plan
 - DEK copies for other plans (if any) are unaffected
 - DEK rotation on revocation is intentionally deferred as disproportionate to the risk at current scale
@@ -457,7 +458,7 @@ All endpoints are under the `/encryption` controller and require Clerk authentic
 |---|---|---|---|
 | `POST` | `/encryption/setup` | `{ publicKey, planId, encryptedDek, deviceLabel? }` | First-launch atomic setup. Creates first key (`keyVersion: 1`, `keyType: 'device'`) and owner DEK copy. 409 if keys exist. Rate-limited. |
 | `POST` | `/encryption/keys` | `{ publicKey, keyType, deviceLabel? }` | Register additional key. Requires existing keys. Server assigns next `keyVersion`. Rate-limited. |
-| `DELETE` | `/encryption/keys/:keyVersion` | | Delete a device key and all its DEK copies. Recovery keys cannot be deleted here. |
+| `DELETE` | `/encryption/keys/:keyVersion` | | Delete a device key and the `device` and `contact` DEK copies wrapped for it. A recovery-document copy saved from that device is kept. Recovery keys cannot be deleted here. |
 | `GET` | `/encryption/keys/me` | | Get all keys for current user. Returns array (empty if none). |
 | `GET` | `/encryption/keys/:userId` | | Get another user's public keys. Returns array with `keyType` and `deviceLabel`. |
 
@@ -466,7 +467,7 @@ All endpoints are under the `/encryption` controller and require Clerk authentic
 | Method | Path | Body / Query | Description |
 |---|---|---|---|
 | `POST` | `/encryption/deks` | `{ planId, recipientId, dekType, encryptedDek, keyVersion }` | Store/upsert a DEK copy. `dekType` must be `device`, `recovery`, or `contact`. |
-| `PUT` | `/encryption/deks` | `{ planId, newDeks: [{ recipientId, dekType, encryptedDek, keyVersion }] }` | Replaces the plan's DEK copies of the types sent, atomically: copies of each `dekType` in `newDeks` are deleted, then the new set is inserted. Copies of other types, and escrow copies, are kept. The app saves a recovery document this way, sending only the `recovery` copy. Rate-limited. |
+| `PUT` | `/encryption/deks` | `{ planId, newDeks: [{ recipientId, dekType, encryptedDek, keyVersion }] }` | Replaces the plan's DEK copies of the types sent, atomically: copies of each `dekType` in `newDeks` are deleted, then the new set is inserted. Copies of other types, and escrow copies, are kept. Every copy of a type sent is replaced, whatever its recipient or key version, so a caller that sends a type must send the full set for it. The app saves a recovery document this way, sending only the `recovery` copy. Rate-limited. |
 | `GET` | `/encryption/deks/mine/:ownerId` | `?planId=<uuid>` (required) | Get my DEK copies from a specific owner for a plan. Returns array. |
 | `GET` | `/encryption/deks` | `?planId=<uuid>` (optional) | List all DEK copies I own. Optional plan filter. |
 | `DELETE` | `/encryption/deks` | `?planId=<uuid>&dekType=<type>&recipientId=<string>&keyVersion=<int>` | Delete DEK copies by type and plan. `recipientId` and `keyVersion` optional. |

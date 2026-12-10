@@ -7,7 +7,7 @@ import {
 import { and, eq } from 'drizzle-orm';
 import { ActivityLogService } from '../activity-log/activity-log.service';
 import { ApiConfigService } from '../config/api-config.service';
-import { DbService } from '../db/db.service';
+import { DbService, DrizzleTransaction } from '../db/db.service';
 import { EmailService } from '../email/email.service';
 import { EncryptionService } from '../encryption/encryption.service';
 import { AccessLevel } from '../lib/types/cls';
@@ -312,13 +312,7 @@ export class TrustedContactsService {
         .where(eq(trustedContacts.id, id));
 
       // Delete the contact's encrypted DEK copy if they had one (atomic with revoke)
-      const dekCopyDeleted = trustedContact.clerkUserId
-        ? await this.encryptionService.deleteContactDekCopy(
-            planId,
-            trustedContact.clerkUserId,
-            tx,
-          )
-        : false;
+      const dekCopyDeleted = await this.deleteDekCopyFor(trustedContact, tx);
 
       await this.activityLog.log(tx, {
         planId,
@@ -330,6 +324,33 @@ export class TrustedContactsService {
 
       this.logger.log(`Revoked trusted contact ${id} from plan ${planId}`);
     });
+  }
+
+  /**
+   * Delete the plan DEK copy shared with a trusted contact, if there is one.
+   *
+   * A pending invitation has no `clerkUserId` yet, but the owner may already
+   * have shared a copy with the invitee's account (found by email), so the
+   * recipient is resolved the same way a decline does.
+   *
+   * @param tx - the owner's transaction, so the delete commits with the
+   *   revoke or delete
+   * @returns true when a copy was deleted
+   */
+  private async deleteDekCopyFor(
+    trustedContact: TrustedContact,
+    tx: DrizzleTransaction,
+  ): Promise<boolean> {
+    const recipientId =
+      trustedContact.clerkUserId ??
+      (await this.encryptionService.resolveUserIdByEmail(trustedContact.email));
+    if (!recipientId) return false;
+
+    return this.encryptionService.deleteContactDekCopy(
+      trustedContact.planId,
+      recipientId,
+      tx,
+    );
   }
 
   /**
@@ -349,13 +370,7 @@ export class TrustedContactsService {
       }
 
       // Delete the contact's encrypted DEK copy if they had one (atomic with delete)
-      const dekCopyDeleted = trustedContact.clerkUserId
-        ? await this.encryptionService.deleteContactDekCopy(
-            planId,
-            trustedContact.clerkUserId,
-            tx,
-          )
-        : false;
+      const dekCopyDeleted = await this.deleteDekCopyFor(trustedContact, tx);
 
       // Hard delete the trusted contact record
       await tx.delete(trustedContacts).where(eq(trustedContacts.id, id));

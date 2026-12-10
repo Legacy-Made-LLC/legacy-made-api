@@ -5,7 +5,7 @@ import {
   ConflictException,
   NotFoundException,
 } from '@nestjs/common';
-import { eq, and, sql, desc, inArray } from 'drizzle-orm';
+import { eq, and, sql, desc, inArray, ne } from 'drizzle-orm';
 import { DbService, DrizzleTransaction } from '../db/db.service';
 import { ApiClsService } from '../lib/api-cls.service';
 import { EmailService } from '../email/email.service';
@@ -153,12 +153,15 @@ export class EncryptionService {
    * Delete a device key by version for the current user.
    * Only device keys can be deleted — recovery keys must be deregistered
    * through the DEK management endpoints (DELETE /encryption/deks/by-type).
-   * Also deletes all encrypted DEK copies for this key version in the same transaction.
+   *
+   * Also deletes the DEK copies wrapped for this key: the user's own device
+   * copies in the same transaction, then the copies other plan owners shared
+   * with it. A recovery-document copy saved from this device stays.
    */
   async deleteKey(keyVersion: number) {
     const userId = this.cls.requireUserId();
 
-    return this.db.rls(async (tx) => {
+    const result = await this.db.rls(async (tx) => {
       const deleted = await tx
         .delete(userKeys)
         .where(
@@ -176,27 +179,27 @@ export class EncryptionService {
         );
       }
 
-      await tx
-        .delete(encryptedDeks)
-        .where(
-          and(
-            eq(encryptedDeks.recipientId, userId),
-            eq(encryptedDeks.keyVersion, keyVersion),
-          ),
-        );
+      await this.deleteOwnDeviceCopiesInTx(tx, userId, keyVersion);
 
       return { deleted: true, keyVersion };
     });
+
+    await this.deleteSharedCopiesForKey(userId, keyVersion);
+    return result;
   }
 
   /**
    * Deactivate a device key by version for the current user.
-   * Only device keys can be deactivated. Also deletes associated DEK copies.
+   * Only device keys can be deactivated.
+   *
+   * Also deletes the DEK copies wrapped for this key: the user's own device
+   * copies in the same transaction, then the copies other plan owners shared
+   * with it. A recovery-document copy saved from this device stays.
    */
   async deactivateKey(keyVersion: number) {
     const userId = this.cls.requireUserId();
 
-    return this.db.rls(async (tx) => {
+    const result = await this.db.rls(async (tx) => {
       const [key] = await tx
         .select()
         .from(userKeys)
@@ -224,16 +227,68 @@ export class EncryptionService {
         )
         .returning();
 
+      await this.deleteOwnDeviceCopiesInTx(tx, userId, keyVersion);
+
+      return updated;
+    });
+
+    await this.deleteSharedCopiesForKey(userId, keyVersion);
+    return result;
+  }
+
+  /**
+   * Delete the copies of the user's own plans' DEKs that are wrapped for one
+   * of their device keys.
+   *
+   * Only `device` copies. A recovery-document copy carries the key version of
+   * the device that saved it, but it is wrapped with the document's words,
+   * not the device key, so it stays when that device is removed.
+   *
+   * @param tx - the caller's RLS transaction (the delete policy is owner-only)
+   * @param keyVersion - the device key being removed or deactivated
+   */
+  private async deleteOwnDeviceCopiesInTx(
+    tx: DrizzleTransaction,
+    userId: string,
+    keyVersion: number,
+  ): Promise<void> {
+    await tx
+      .delete(encryptedDeks)
+      .where(
+        and(
+          eq(encryptedDeks.ownerId, userId),
+          eq(encryptedDeks.recipientId, userId),
+          eq(encryptedDeks.keyVersion, keyVersion),
+          eq(encryptedDeks.dekType, 'device'),
+        ),
+      );
+  }
+
+  /**
+   * Delete the copies other plan owners wrapped for one of this user's
+   * device keys (plans shared with them as a trusted contact).
+   *
+   * - Those rows belong to the plan owners, and the delete policy is
+   *   owner-only, so this runs with RLS bypassed. It is scoped to copies
+   *   addressed to this user at this key version, of type `contact`.
+   * - Runs after the key change has committed, in its own transaction.
+   *
+   * @param keyVersion - the device key that was removed or deactivated
+   */
+  private async deleteSharedCopiesForKey(
+    userId: string,
+    keyVersion: number,
+  ): Promise<void> {
+    await this.db.bypassRls(async (tx) => {
       await tx
         .delete(encryptedDeks)
         .where(
           and(
             eq(encryptedDeks.recipientId, userId),
             eq(encryptedDeks.keyVersion, keyVersion),
+            eq(encryptedDeks.dekType, 'contact'),
           ),
         );
-
-      return updated;
     });
   }
 
@@ -460,6 +515,10 @@ export class EncryptionService {
    *   set is inserted. The app saves a recovery document by sending just the
    *   recovery copy, and that must leave the plan's device and
    *   trusted-contact copies in place.
+   * - Every copy of a type sent is replaced, not only the ones for the same
+   *   recipient or key: one `device` entry removes the plan's other device
+   *   copies, and one `contact` entry removes every other contact's copy. A
+   *   caller that sends a type must send the full set for it.
    * - Escrow copies are never touched (they have their own endpoints).
    */
   async rotateDeks(dto: RotateDeksDto) {
@@ -533,15 +592,15 @@ export class EncryptionService {
 
       // Delete the plan's existing copies of the types being replaced
       const replacedTypes = [...new Set(dto.newDeks.map((d) => d.dekType))];
-      await tx
-        .delete(encryptedDeks)
-        .where(
-          and(
-            eq(encryptedDeks.ownerId, ownerId),
-            eq(encryptedDeks.planId, dto.planId),
-            inArray(encryptedDeks.dekType, replacedTypes),
-          ),
-        );
+      await tx.delete(encryptedDeks).where(
+        and(
+          eq(encryptedDeks.ownerId, ownerId),
+          eq(encryptedDeks.planId, dto.planId),
+          inArray(encryptedDeks.dekType, replacedTypes),
+          // The request schema can't name escrow; hold the rule here too.
+          ne(encryptedDeks.dekType, 'escrow'),
+        ),
+      );
 
       // Insert all new DEK copies
       const inserted = await tx
