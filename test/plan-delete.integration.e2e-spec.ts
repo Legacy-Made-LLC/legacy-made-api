@@ -1585,9 +1585,10 @@ describeIfEnv('Plan deletion integration', () => {
         encryptedDek: 'new-copy',
         keyVersion: 1,
       };
-      // The one write a deleted plan takes is the owner adding a copy for a
-      // key that has none (see "a deleted plan's key copies"). This key has
-      // one, and it is not replaced.
+      // A deleted plan takes two writes from its owner: a copy added for a
+      // key that has none, and its recovery copies replaced or removed (see
+      // "a deleted plan's key copies"). This key has a device copy, and it
+      // is not replaced.
       await expect(
         encryption.storeEncryptedDek({ planId: deleted.planId, ...newCopy }),
       ).rejects.toBeInstanceOf(ConflictException);
@@ -3338,7 +3339,7 @@ describeIfEnv('Plan deletion integration', () => {
       const contents = await fillPlan(await seedPlan(ownerId), ownerId);
       await deleteAndExpire(ownerId, contents.planId);
 
-      // Something else holds the owner's row: a key being registered, say.
+      // Something else holds the owner's row: a device key being deleted, say.
       let releaseOwnerRow!: () => void;
       const mayRelease = new Promise<void>((resolve) => {
         releaseOwnerRow = resolve;
@@ -3357,17 +3358,27 @@ describeIfEnv('Plan deletion integration', () => {
         await mayRelease;
       });
 
+      let purging: Promise<string> | undefined;
+      let stopWaiting: NodeJS.Timeout | undefined;
       try {
         await ownerRowHeld;
-        // Answers at once: the purge doesn't wait for the row.
-        await expect(purge.purgePlan(contents.planId)).resolves.toBe('skipped');
+        purging = purge.purgePlan(contents.planId);
+        // Answers at once: the purge doesn't wait for the row. The timer
+        // makes a purge that does wait fail here, not hang the suite.
+        const waitedTooLong = new Promise<string>((resolve) => {
+          stopWaiting = setTimeout(() => resolve('still waiting'), 3000);
+        });
+        expect(await Promise.race([purging, waitedTooLong])).toBe('skipped');
       } finally {
+        clearTimeout(stopWaiting);
         releaseOwnerRow();
         await holdingOwnerRow;
+        await purging?.catch(() => undefined);
       }
 
       // The stored objects are gone, the rows are all there.
-      expect((await census(contents)).plans).toBe(1);
+      const afterSkip = await census(contents);
+      expect(afterSkip).toMatchObject({ plans: 1, files: 4, storedObjects: 0 });
       await expect(purge.purgePlan(contents.planId)).resolves.toBe('purged');
       expect(await census(contents)).toEqual(NOTHING_LEFT);
     });
@@ -3644,6 +3655,293 @@ describeIfEnv('Plan deletion integration', () => {
           [
             'device copy',
             () => encryption.storeEncryptedDek(copyForNewDevice(ownerId)),
+          ],
+        ]);
+
+        expect(await storedCopies()).toEqual(before);
+      });
+    });
+
+    describe('recovery copies while the plan is deleted', () => {
+      let ownerId: string;
+      let contactId: string;
+      let planId: string;
+
+      /** The plan's copy for the recovery document the owner makes now. */
+      const copyForNewDocument = (ownerUserId: string) => ({
+        recipientId: ownerUserId,
+        dekType: 'recovery' as const,
+        encryptedDek: 'wrapped-for-the-new-document',
+        keyVersion: 2,
+      });
+
+      /** The plan's stored copies, as "type:keyVersion:ciphertext". */
+      const storedCopies = async () => {
+        const rows = await asOwner((tx) =>
+          tx
+            .select()
+            .from(encryptedDeks)
+            .where(eq(encryptedDeks.planId, planId)),
+        );
+        return rows
+          .map((row) => `${row.dekType}:${row.keyVersion}:${row.encryptedDek}`)
+          .sort();
+      };
+
+      /** The stored copies that aren't recovery copies. */
+      const otherCopies = async () =>
+        (await storedCopies()).filter((copy) => !copy.startsWith('recovery:'));
+
+      /** The event types of the owner's recovery events, oldest first. */
+      const recoveryEvents = async () => {
+        const rows = await asOwner((tx) =>
+          tx
+            .select({ eventType: keyRecoveryEvents.eventType })
+            .from(keyRecoveryEvents)
+            .where(eq(keyRecoveryEvents.userId, ownerId))
+            .orderBy(keyRecoveryEvents.createdAt, keyRecoveryEvents.eventType),
+        );
+        return rows.map((row) => row.eventType);
+      };
+
+      beforeEach(async () => {
+        ownerId = await seedUser('owner');
+        contactId = await seedUser('contact');
+        planId = await seedPlan(ownerId);
+        await fillPlan(planId, ownerId, { contactId });
+        // Key 1 is the device the plan was set up on, key 2 a device linked
+        // since.
+        await seedUserKey(ownerId, 1);
+        await seedUserKey(ownerId, 2);
+        actAs(ownerId);
+        // The recovery document the owner had when they deleted the plan.
+        await encryption.storeEncryptedDek({
+          planId,
+          recipientId: ownerId,
+          dekType: 'recovery',
+          encryptedDek: 'wrapped-for-the-old-document',
+          keyVersion: 1,
+        });
+        await plansService.remove(planId);
+      });
+
+      it('replaces the copy for a new recovery document, and the restored plan has only the new one', async () => {
+        const untouched = await otherCopies();
+        const eventsBefore = await recoveryEvents();
+
+        const replaced = await encryption.rotateDeks({
+          planId,
+          newDeks: [copyForNewDocument(ownerId)],
+        });
+
+        expect(replaced).toHaveLength(1);
+        expect(replaced[0]).toMatchObject({
+          planId,
+          ownerId,
+          recipientId: ownerId,
+          dekType: 'recovery',
+          keyVersion: 2,
+        });
+        // The device, contact and escrow copies are as they were.
+        expect(await otherCopies()).toEqual(untouched);
+        expect(untouched).toHaveLength(3);
+        // Still a deleted plan: no read returns its copies.
+        expect(await encryption.getEncryptedDeksForOwner(planId)).toEqual([]);
+        expect((await recoveryEvents()).slice(eventsBefore.length)).toEqual([
+          'recovery_key_deregistered',
+          'recovery_key_registered',
+        ]);
+
+        await plansService.restore(planId);
+
+        const listed = await encryption.getEncryptedDeksForOwner(planId);
+        expect(
+          listed
+            .filter((copy) => copy.dekType === 'recovery')
+            .map((copy) => `${copy.keyVersion}:${copy.encryptedDek}`),
+        ).toEqual(['2:wrapped-for-the-new-document']);
+      });
+
+      it('removes the copy when the owner removes their recovery document, and the restored plan has none', async () => {
+        const untouched = await otherCopies();
+        const eventsBefore = await recoveryEvents();
+
+        await expect(
+          encryption.deleteDeks(planId, 'recovery'),
+        ).resolves.toEqual({ deleted: true });
+
+        expect(await storedCopies()).toEqual(untouched);
+        expect((await recoveryEvents()).slice(eventsBefore.length)).toEqual([
+          'recovery_key_deregistered',
+        ]);
+
+        await plansService.restore(planId);
+
+        const listed = await encryption.getEncryptedDeksForOwner(planId);
+        expect(listed.map((copy) => copy.dekType).sort()).toEqual([
+          'contact',
+          'device',
+          'escrow',
+        ]);
+      });
+
+      it('replaces and removes nothing but recovery copies', async () => {
+        const before = await storedCopies();
+        const deviceCopy = {
+          ...copyForNewDocument(ownerId),
+          dekType: 'device' as const,
+        };
+
+        await expectAllRefused(NotFoundException, [
+          [
+            'rotate a device copy',
+            () => encryption.rotateDeks({ planId, newDeks: [deviceCopy] }),
+          ],
+          [
+            'rotate a device copy along with a recovery copy',
+            () =>
+              encryption.rotateDeks({
+                planId,
+                newDeks: [copyForNewDocument(ownerId), deviceCopy],
+              }),
+          ],
+          [
+            'rotate a contact copy',
+            () =>
+              encryption.rotateDeks({
+                planId,
+                newDeks: [
+                  {
+                    ...copyForNewDocument(ownerId),
+                    dekType: 'contact',
+                    recipientId: contactId,
+                  },
+                ],
+              }),
+          ],
+          [
+            'rotate a recovery copy in the contact’s name',
+            () =>
+              encryption.rotateDeks({
+                planId,
+                newDeks: [
+                  { ...copyForNewDocument(ownerId), recipientId: contactId },
+                ],
+              }),
+          ],
+          [
+            'delete device copies',
+            () => encryption.deleteDeks(planId, 'device'),
+          ],
+          [
+            'delete contact copies',
+            () => encryption.deleteDeks(planId, 'contact'),
+          ],
+          [
+            'delete escrow copies',
+            () => encryption.deleteDeks(planId, 'escrow'),
+          ],
+        ]);
+
+        expect(await storedCopies()).toEqual(before);
+        expect(before).toContain('recovery:1:wrapped-for-the-old-document');
+      });
+
+      it('takes a recovery copy only for one of the owner’s active device keys', async () => {
+        await seedUserKey(ownerId, 3, { isActive: false });
+        await seedUserKey(ownerId, 4, { keyType: 'recovery' });
+        // The contact has a key 6. The owner doesn't.
+        await seedUserKey(contactId, 6);
+        const before = await storedCopies();
+
+        const refusals: Array<[string, () => Promise<unknown>]> = [];
+        for (const [keyName, keyVersion] of [
+          ['a deactivated key', 3],
+          ['a key that is not a device key', 4],
+          ['a key version nobody has', 5],
+          ['someone else’s key', 6],
+        ] as const) {
+          refusals.push([
+            `recovery copy for ${keyName}`,
+            () =>
+              encryption.rotateDeks({
+                planId,
+                newDeks: [{ ...copyForNewDocument(ownerId), keyVersion }],
+              }),
+          ]);
+          refusals.push([
+            `recovery copy for ${keyName} along with one for a good key`,
+            () =>
+              encryption.rotateDeks({
+                planId,
+                newDeks: [
+                  copyForNewDocument(ownerId),
+                  { ...copyForNewDocument(ownerId), keyVersion },
+                ],
+              }),
+          ]);
+        }
+        await expectAllRefused(BadRequestException, refusals);
+
+        // A refused rotation removed nothing: the old document's copy stays.
+        expect(await storedCopies()).toEqual(before);
+      });
+
+      it('changes nothing for anyone but the owner', async () => {
+        const before = await storedCopies();
+        const strangerId = await seedUser('stranger');
+
+        for (const callerId of [contactId, strangerId]) {
+          await seedUserKey(callerId, 2);
+          actAs(callerId);
+          const outcomes: Record<string, string> = {};
+          for (const [name, targetPlanId] of [
+            ['deleted plan', planId],
+            ['unknown plan', randomUUID()],
+          ]) {
+            outcomes[name] = await encryption
+              .rotateDeks({
+                planId: targetPlanId,
+                newDeks: [copyForNewDocument(callerId)],
+              })
+              .then(
+                () => 'answered',
+                (error: unknown) =>
+                  error instanceof HttpException
+                    ? `${error.getStatus()} ${error.message}`
+                    : `threw ${String(error)}`,
+              );
+          }
+          expect(outcomes).toEqual({
+            'deleted plan': '404 Plan not found',
+            'unknown plan': '404 Plan not found',
+          });
+          // A delete answers as it does for any plan that isn't the
+          // caller's, and removes nothing.
+          await expect(
+            encryption.deleteDeks(planId, 'recovery'),
+          ).resolves.toEqual({ deleted: true });
+        }
+
+        expect(await storedCopies()).toEqual(before);
+      });
+
+      it('changes nothing once the recovery window has ended', async () => {
+        await setDeletedAgo(planId, WINDOW_MS + 60 * 1000);
+        const before = await storedCopies();
+
+        await expectAllRefused(NotFoundException, [
+          [
+            'rotate recovery copy',
+            () =>
+              encryption.rotateDeks({
+                planId,
+                newDeks: [copyForNewDocument(ownerId)],
+              }),
+          ],
+          [
+            'delete recovery copies',
+            () => encryption.deleteDeks(planId, 'recovery'),
           ],
         ]);
 

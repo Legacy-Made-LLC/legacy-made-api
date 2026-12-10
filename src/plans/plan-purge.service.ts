@@ -54,8 +54,10 @@ export interface PlanPurgeCounts {
  *   request must never hold a database transaction or a row lock.
  * - The owner's user row and the plan row are locked with `SKIP LOCKED`,
  *   so two instances never remove the same plan and the job never waits for
- *   a lock: a plan whose rows are held is left for the next run. Two
+ *   either row: a plan whose rows are held is left for the next run. Two
  *   instances may delete the same stored objects, which is harmless.
+ * - Deleting the plan row can still wait briefly on one of the plan's child
+ *   rows, when a key change or a contact's account deletion holds it.
  * - One plan failing doesn't stop the others.
  */
 @Injectable()

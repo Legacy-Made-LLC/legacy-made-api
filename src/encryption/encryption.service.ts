@@ -860,20 +860,27 @@ export class EncryptionService {
    *   copies, and one `contact` entry removes every other contact's copy. A
    *   caller that sends a type must send the full set for it.
    * - Escrow copies are never touched (they have their own endpoints).
+   * - A deleted plan in its recovery window: only the owner's `recovery`
+   *   copies can be replaced. See `assertRecoveryRotationOnDeletedPlanInTx`.
+   *
+   * @throws NotFoundException ('Plan not found') for a plan that isn't the
+   *   caller's, doesn't exist, or is deleted and the request isn't one a
+   *   deleted plan accepts
    */
   async rotateDeks(dto: RotateDeksDto) {
     const ownerId = this.cls.requireUserId();
 
     return this.db.rls(async (tx) => {
-      // Verify plan ownership before rotating DEKs. A deleted plan's copies
-      // can't be replaced.
+      // Verify plan ownership before rotating DEKs.
       const [plan] = await tx
         .select({ id: plans.id })
         .from(plans)
         .where(and(eq(plans.id, dto.planId), planIsLive()));
 
       if (!plan) {
-        throw new NotFoundException('Plan not found');
+        // Not a live plan of the caller's. The one rotation still allowed is
+        // replacing their recovery copies on a plan they deleted.
+        await this.assertRecoveryRotationOnDeletedPlanInTx(tx, ownerId, dto);
       }
 
       // Validate that all (recipientId, keyVersion) pairs reference active user keys
@@ -995,11 +1002,96 @@ export class EncryptionService {
   }
 
   /**
+   * Check that a rotation is one a deleted plan accepts: the owner replacing
+   * their own `recovery` copies while the plan's recovery window is open.
+   *
+   * Why this is allowed on a deleted plan: a recovery copy opens with one
+   * recovery document only. When the owner makes a new document during the
+   * window, the copy for the old one must not come back with a restore and
+   * read as "covered by your recovery document". Replacing it keeps what
+   * the server stores true to the document the owner holds.
+   *
+   * - Owner only, and only `recovery` entries with the owner as recipient.
+   *   Device, contact and escrow copies of a deleted plan stay as they were
+   *   (a device copy can still be added, never replaced).
+   * - Only for a key the owner has: each `keyVersion` must be one of their
+   *   active device keys, as for a copy added to a deleted plan.
+   * - Reads still leave a deleted plan's copies out.
+   *
+   * @param tx the caller's RLS transaction
+   * @param ownerId the caller
+   * @param dto the rotation asked for
+   * @throws NotFoundException ('Plan not found', the answer for an unknown
+   *   plan) when the request isn't the owner replacing their own recovery
+   *   copies on a plan in its window
+   * @throws BadRequestException when the owner has no active device key at
+   *   one of the key versions
+   */
+  private async assertRecoveryRotationOnDeletedPlanInTx(
+    tx: DrizzleTransaction,
+    ownerId: string,
+    dto: RotateDeksDto,
+  ): Promise<void> {
+    // Step 1: nothing but the owner's own recovery copies.
+    const onlyOwnRecoveryCopies = dto.newDeks.every(
+      (dek) => dek.dekType === 'recovery' && dek.recipientId === ownerId,
+    );
+    if (!onlyOwnRecoveryCopies) {
+      throw new NotFoundException('Plan not found');
+    }
+
+    // Step 2: the plan is the caller's, deleted, and still restorable.
+    const [deletedPlan] = await tx
+      .select({ id: plans.id })
+      .from(plans)
+      .where(
+        and(
+          eq(plans.id, dto.planId),
+          eq(plans.userId, ownerId),
+          planInRecoveryWindow(),
+        ),
+      );
+    if (!deletedPlan) {
+      throw new NotFoundException('Plan not found');
+    }
+
+    // Step 3: every copy is for one of the owner's active device keys. The
+    // caller is known to be the plan's owner by now, so the answer can say
+    // what is wrong.
+    const keyVersions = [...new Set(dto.newDeks.map((dek) => dek.keyVersion))];
+    for (const keyVersion of keyVersions) {
+      const [activeDeviceKey] = await tx
+        .select({ id: userKeys.id })
+        .from(userKeys)
+        .where(
+          and(
+            eq(userKeys.userId, ownerId),
+            eq(userKeys.keyVersion, keyVersion),
+            eq(userKeys.keyType, 'device'),
+            eq(userKeys.isActive, true),
+          ),
+        );
+      if (!activeDeviceKey) {
+        throw new BadRequestException(
+          'No active device key of yours has that key version',
+        );
+      }
+    }
+  }
+
+  /**
    * Delete encrypted DEK copies by type and plan, optionally filtered by key version.
    * Does not touch the user_keys table.
    *
-   * @throws NotFoundException for a deleted plan: its copies are kept as
-   *   they were, so a restore brings the plan back with the same keys
+   * A deleted plan keeps its copies as they were, so a restore brings it
+   * back with the same keys. The one exception is the owner's `recovery`
+   * copies while the plan's recovery window is open: removing the recovery
+   * document removes them, so a restore never brings back a copy for a
+   * document the owner threw away.
+   *
+   * @throws NotFoundException ('Plan not found') for the caller's own
+   *   deleted plan, unless the request removes `recovery` copies during the
+   *   plan's recovery window
    */
   async deleteDeks(
     planId: string,
@@ -1011,12 +1103,19 @@ export class EncryptionService {
 
     return this.db.rls(async (tx) => {
       // A plan the user doesn't own still answers { deleted: true } below
-      // (nothing matches); only a deleted plan of their own is refused.
+      // (nothing matches). A deleted plan of their own is refused, except
+      // for its recovery copies while it can still be restored.
       const [ownDeletedPlan] = await tx
-        .select({ id: plans.id })
+        .select({
+          id: plans.id,
+          isRestorable: sql<boolean>`${planInRecoveryWindow()}`,
+        })
         .from(plans)
         .where(and(eq(plans.id, planId), isNotNull(plans.deletedAt)));
-      if (ownDeletedPlan) {
+      if (
+        ownDeletedPlan &&
+        !(dekType === 'recovery' && ownDeletedPlan.isRestorable)
+      ) {
         throw new NotFoundException('Plan not found');
       }
 
