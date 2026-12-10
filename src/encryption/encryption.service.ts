@@ -604,7 +604,11 @@ export class EncryptionService {
           forLastName: plans.forLastName,
         })
         .from(plans)
-        .where(and(eq(plans.id, dto.planId), planIsLive()));
+        .where(and(eq(plans.id, dto.planId), planIsLive()))
+        // Held until the copy is written: the plan can't be deleted in
+        // between, which would leave a copy replaced or added on a deleted
+        // plan. A call that waited for a delete finds no live plan.
+        .for('share');
 
       if (!plan) {
         // Not a live plan of the caller's. The one thing still allowed is
@@ -737,7 +741,10 @@ export class EncryptionService {
           eq(plans.userId, ownerId),
           planInRecoveryWindow(),
         ),
-      );
+      )
+      // Held until the copy is written, so the purge can't remove the plan
+      // in between (it skips a plan that is locked).
+      .for('share');
     if (!deletedPlan) {
       throw new NotFoundException('Plan not found');
     }

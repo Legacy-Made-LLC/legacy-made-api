@@ -3543,6 +3543,27 @@ describeIfEnv('Plan deletion integration', () => {
         expect(await storedCopies()).toEqual(before);
       });
 
+      it('a new copy waits for the delete and then replaces no device copy', async () => {
+        const before = await storedCopies();
+
+        // The same key as the stored device copy: on a live plan this
+        // replaces it.
+        const outcome = await meetingADelete(() =>
+          encryption.storeEncryptedDek({
+            planId,
+            recipientId: ownerId,
+            dekType: 'device',
+            encryptedDek: 'a-different-device-copy',
+            keyVersion: 1,
+          }),
+        );
+
+        // Judged as a copy for a deleted plan, which never replaces one.
+        expect(outcome).toMatch(/^409 /);
+        expect(await storedCopies()).toEqual(before);
+        expect(before.some((copy) => copy.startsWith('device:1:'))).toBe(true);
+      });
+
       it('a removal waits for the delete and then removes no device copy', async () => {
         const before = await storedCopies();
 
@@ -3827,6 +3848,76 @@ describeIfEnv('Plan deletion integration', () => {
           keyVersion: 1,
         });
         await plansService.remove(planId);
+      });
+
+      it('holds the plan while it replaces a copy, so the purge skips the plan instead of meeting the change halfway', async () => {
+        // The window ends in a moment.
+        const leftMs = 1_500;
+        await setDeletedAgo(planId, WINDOW_MS - leftMs);
+        const windowEndsAt = Date.now() + leftMs;
+
+        // Another transaction holds the old recovery copy, so the rotation
+        // stops at removing it, with the plan's row already locked.
+        let release!: () => void;
+        const mayRelease = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        let markHeld!: () => void;
+        const held = new Promise<void>((resolve) => {
+          markHeld = resolve;
+        });
+        const holding = asOwner(async (tx) => {
+          await tx
+            .select({ id: encryptedDeks.id })
+            .from(encryptedDeks)
+            .where(
+              and(
+                eq(encryptedDeks.planId, planId),
+                eq(encryptedDeks.dekType, 'recovery'),
+              ),
+            )
+            .for('update');
+          markHeld();
+          await mayRelease;
+        });
+
+        let rotating: Promise<unknown> | undefined;
+        let purging: Promise<string> | undefined;
+        let stillWaiting: NodeJS.Timeout | undefined;
+        try {
+          await held;
+          rotating = encryption.rotateDeks({
+            planId,
+            newDeks: [copyForNewDocument(ownerId)],
+          });
+          await waitForLockWait('delete from "encrypted_deks"');
+          await new Promise((resolve) =>
+            setTimeout(resolve, Math.max(0, windowEndsAt - Date.now()) + 200),
+          );
+
+          // Due now, but held by the rotation: the purge leaves it for its
+          // next run. Without the hold it would start removing the plan and
+          // wait on the copy above.
+          purging = purge.purgePlan(planId);
+          const outcome = await Promise.race([
+            purging,
+            new Promise<string>((resolve) => {
+              stillWaiting = setTimeout(() => resolve('still waiting'), 3_000);
+            }),
+          ]);
+          expect(outcome).toBe('skipped');
+        } finally {
+          clearTimeout(stillWaiting);
+          release();
+          await holding;
+          await rotating?.catch(() => undefined);
+          await purging?.catch(() => undefined);
+        }
+
+        expect(await planRow(planId)).toBeDefined();
+        expect(
+          (await storedCopies()).filter((copy) => copy.startsWith('recovery:')),
+        ).toEqual(['recovery:2:wrapped-for-the-new-document']);
       });
 
       it('replaces the copy for a new recovery document, and the restored plan has only the new one', async () => {
