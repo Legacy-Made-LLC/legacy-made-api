@@ -17,8 +17,7 @@ describe('InvitationActionsService', () => {
   };
 
   const mockEncryptionService = {
-    resolveUserIdByEmail: jest.fn(),
-    deleteContactDekCopy: jest.fn(),
+    deleteDekCopyForContact: jest.fn(),
   };
 
   const mockPushNotificationsService = {
@@ -134,7 +133,7 @@ describe('InvitationActionsService', () => {
 
     service = module.get<InvitationActionsService>(InvitationActionsService);
     jest.clearAllMocks();
-    mockEncryptionService.resolveUserIdByEmail.mockResolvedValue(null);
+    mockEncryptionService.deleteDekCopyForContact.mockResolvedValue(false);
   });
 
   it('should be defined', () => {

@@ -358,13 +358,11 @@ export class TrustedContactsService {
         .where(eq(trustedContacts.id, id));
 
       // Delete the contact's encrypted DEK copy if they had one (atomic with revoke)
-      const dekCopyDeleted = trustedContact.clerkUserId
-        ? await this.encryptionService.deleteContactDekCopy(
-            planId,
-            trustedContact.clerkUserId,
-            tx,
-          )
-        : false;
+      const dekCopyDeleted =
+        await this.encryptionService.deleteDekCopyForContact(
+          trustedContact,
+          tx,
+        );
 
       await this.activityLog.log(tx, {
         planId,
@@ -395,13 +393,11 @@ export class TrustedContactsService {
       }
 
       // Delete the contact's encrypted DEK copy if they had one (atomic with delete)
-      const dekCopyDeleted = trustedContact.clerkUserId
-        ? await this.encryptionService.deleteContactDekCopy(
-            planId,
-            trustedContact.clerkUserId,
-            tx,
-          )
-        : false;
+      const dekCopyDeleted =
+        await this.encryptionService.deleteDekCopyForContact(
+          trustedContact,
+          tx,
+        );
 
       // Hard delete the trusted contact record
       await tx.delete(trustedContacts).where(eq(trustedContacts.id, id));
