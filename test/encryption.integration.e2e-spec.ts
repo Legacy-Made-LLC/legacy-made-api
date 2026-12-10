@@ -576,6 +576,57 @@ describeIfEnv('DEK copies integration', () => {
       expect(await copiesOnServer()).toEqual(withoutTabletCopy);
     });
 
+    describe('the version of a deleted key', () => {
+      // Device linking looks the new device's key up by its version, so a
+      // deleted key's version must never come back as another key.
+      const registerDevice = () =>
+        encryption.registerPublicKey({
+          publicKey: 'another-device',
+          keyType: 'device',
+        });
+
+      it('is not given to the next key when the newest key was deleted', async () => {
+        await encryption.deleteKey(2);
+
+        expect((await registerDevice()).keyVersion).toBe(3);
+      });
+
+      it('is not given to the next key when an older key was deleted', async () => {
+        await encryption.deleteKey(1);
+
+        expect((await registerDevice()).keyVersion).toBe(3);
+      });
+
+      it('is not given out after every key was deleted, newest first', async () => {
+        await encryption.deleteKey(2);
+        await encryption.deleteKey(1);
+
+        const setup = await encryption.setupEncryption({
+          publicKey: 'first-device-again',
+          planId,
+          encryptedDek: 'for-first-device-again',
+        });
+
+        expect(setup.keyVersion).toBe(3);
+      });
+
+      it('is not given out when the delete and a registration run together', async () => {
+        const [, registered] = await Promise.all([
+          encryption.deleteKey(2),
+          registerDevice(),
+        ]);
+
+        expect(registered.keyVersion).toBe(3);
+        expect((await registerDevice()).keyVersion).toBe(4);
+      });
+
+      it('is unaffected by a deactivation, which keeps the key row', async () => {
+        await encryption.deactivateKey(2);
+
+        expect((await registerDevice()).keyVersion).toBe(3);
+      });
+    });
+
     describe("when it is a trusted contact's device", () => {
       const withoutContactPhoneCopy = [
         `contact:${CONTACT}:2:for-contact-tablet`,

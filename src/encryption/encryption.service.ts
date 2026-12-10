@@ -4,6 +4,7 @@ import {
   BadRequestException,
   ConflictException,
   NotFoundException,
+  InternalServerErrorException,
 } from '@nestjs/common';
 import { eq, and, sql, desc, inArray, ne } from 'drizzle-orm';
 import { DbService, DrizzleTransaction } from '../db/db.service';
@@ -49,6 +50,9 @@ export class EncryptionService {
   /**
    * First-launch setup: register the first public key and store the initial
    * owner DEK copy atomically. Throws ConflictException if any keys exist.
+   *
+   * The key gets version 1, or the next unused version when the account
+   * deleted every key it had (see nextKeyVersionInTx).
    */
   async setupEncryption(dto: SetupEncryptionDto) {
     const userId = this.cls.requireUserId();
@@ -75,12 +79,14 @@ export class EncryptionService {
         );
       }
 
+      const keyVersion = await this.nextKeyVersionInTx(tx, userId, 0);
+
       const [key] = await tx
         .insert(userKeys)
         .values({
           userId,
           publicKey: dto.publicKey,
-          keyVersion: 1,
+          keyVersion,
           keyType: 'device',
           deviceLabel: dto.deviceLabel,
         })
@@ -94,7 +100,7 @@ export class EncryptionService {
           recipientId: userId,
           dekType: 'device',
           encryptedDek: dto.encryptedDek,
-          keyVersion: 1,
+          keyVersion,
         })
         .returning();
 
@@ -123,7 +129,7 @@ export class EncryptionService {
       }
 
       const maxVersion = rows.rows[0].key_version as number;
-      const nextVersion = maxVersion + 1;
+      const nextVersion = await this.nextKeyVersionInTx(tx, userId, maxVersion);
 
       const [key] = await tx
         .insert(userKeys)
@@ -151,9 +157,38 @@ export class EncryptionService {
   }
 
   /**
+   * The version for a user's next key: one more than the highest version the
+   * account has had since deleted versions were first recorded.
+   *
+   * Device linking names the new device by its key version, and the existing
+   * device wraps each plan's key for whatever public key the server lists at
+   * that version. If a deleted key's version were given out again, a
+   * signed-in session could delete the new device's key, register its own
+   * under the same version, and receive the plan keys.
+   *
+   * @param highestCurrentVersion the highest version among the keys the user
+   *   has now, 0 for none
+   * @returns the version to give the next key
+   */
+  private async nextKeyVersionInTx(
+    tx: DrizzleTransaction,
+    userId: string,
+    highestCurrentVersion: number,
+  ): Promise<number> {
+    const [user] = await tx
+      .select({ keyVersionFloor: users.keyVersionFloor })
+      .from(users)
+      .where(eq(users.id, userId));
+    return Math.max(highestCurrentVersion, user?.keyVersionFloor ?? 0) + 1;
+  }
+
+  /**
    * Delete a device key by version for the current user.
    * Only device keys can be deleted — recovery keys must be deregistered
    * through the DEK management endpoints (DELETE /encryption/deks).
+   *
+   * The key's version is retired: no later key of this user gets it (see
+   * nextKeyVersionInTx).
    *
    * Also deletes, in the same transaction, the DEK copies wrapped for this
    * key: the user's own device copies and the copies other plan owners
@@ -177,6 +212,23 @@ export class EncryptionService {
       if (deleted.length === 0) {
         throw new NotFoundException(
           'Device key not found. Only device keys can be deleted via this endpoint.',
+        );
+      }
+
+      // Retire the version in the same transaction as the delete. The key
+      // row is gone, so without this record the version could be reused.
+      const retired = await tx
+        .update(users)
+        .set({
+          keyVersionFloor: sql`GREATEST(${users.keyVersionFloor}, ${keyVersion})`,
+        })
+        .where(eq(users.id, userId))
+        .returning({ id: users.id });
+      if (retired.length === 0) {
+        // Rolls the delete back: a key must never go without its version
+        // being retired.
+        throw new InternalServerErrorException(
+          'Could not retire the deleted key version',
         );
       }
 

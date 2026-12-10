@@ -153,7 +153,7 @@ Each user has one or more ECDH key pairs (P-256 curve). Public keys are stored s
 
 ### Multi-Key Model
 
-Each user can register multiple public keys. Each key has a server-assigned `keyVersion` (monotonically increasing per user) and a `keyType`:
+Each user can register multiple public keys. Each key has a server-assigned `keyVersion` and a `keyType`. A deleted key's version is never given to another key: the next version is one more than the highest among the user's current keys and the versions they have deleted (`users.key_version_floor` records the highest deleted version; deletes from before that column existed are not recorded). Device linking names the new device by its key version, so a reused version would let another session put its own key where a deleted device's key was.
 
 | Key Type | Purpose |
 |---|---|
@@ -174,19 +174,19 @@ Each plan has its own DEK. Encrypted DEK copies are scoped to `(planId, ownerId,
 
 1. Client calls `POST /encryption/setup` with `{ publicKey, planId, encryptedDek, deviceLabel? }`
 2. Server verifies zero existing keys (throws `409 Conflict` if any exist)
-3. Server atomically inserts the key (`keyVersion: 1`, `keyType: 'device'`) and the owner's DEK copy
+3. Server atomically inserts the key (`keyType: 'device'`; `keyVersion: 1`, or the next unused version when the account deleted every key it had) and the owner's DEK copy
 4. Client is walked through backup options (escrow, downloadable file, or recovery phrase)
 
 ### Adding Subsequent Keys
 
 1. Client calls `POST /encryption/keys` with `{ publicKey, keyType, deviceLabel? }`
 2. Server uses `SELECT ... FOR UPDATE` to lock the user's key rows and determine the next version
-3. Server inserts the new key with `keyVersion: maxExisting + 1`
+3. Server inserts the new key with the next `keyVersion` (see Multi-Key Model above; a deleted key's version is not reused)
 4. Client is responsible for re-encrypting DEK copies for the new key version
 
 ### Key Deletion
 
-`DELETE /encryption/keys/:keyVersion` removes a **device** key and the DEK copies wrapped for it: the user's own `device` copies in the same transaction, then the `contact` copies other plan owners shared with that key. A recovery-document copy saved from that device is kept (it is wrapped with the document's words, not the device key). `PATCH /encryption/keys/:keyVersion/deactivate` removes the same copies and keeps the key row, marked inactive. Only `keyType: 'device'` keys can be deleted via this endpoint — recovery keys are managed through the DEK endpoints (`DELETE /encryption/deks`). Returns 404 if the key version does not exist or is not a device key.
+`DELETE /encryption/keys/:keyVersion` removes a **device** key, retires its version (it raises `users.key_version_floor` in the same transaction) and removes the DEK copies wrapped for it: the user's own `device` copies in the same transaction, then the `contact` copies other plan owners shared with that key. A recovery-document copy saved from that device is kept (it is wrapped with the document's words, not the device key). `PATCH /encryption/keys/:keyVersion/deactivate` removes the same copies and keeps the key row, marked inactive. Only `keyType: 'device'` keys can be deleted via this endpoint — recovery keys are managed through the DEK endpoints (`DELETE /encryption/deks`). Returns 404 if the key version does not exist or is not a device key.
 
 ### Key Rotation
 
@@ -291,12 +291,19 @@ If the user has opted into Legacy Made recovery, the new device authenticates vi
 
 Device linking uses a server-side signaling channel. No key material passes through the server.
 
-1. Existing device creates a session: `POST /encryption/device-link/session` — returns a `sessionCode` (random 16-byte base64url, expires in 5 minutes)
-2. New device scans QR code containing the session code
-3. Existing device deposits an encrypted payload: `POST /encryption/device-link/deposit`
-4. New device claims the payload: `POST /encryption/device-link/claim`
+1. New device registers its public key (`POST /encryption/keys`), or reuses the key the server already lists for it, and knows its `keyVersion`
+2. New device creates a session: `POST /encryption/device-link/session` — returns a `sessionCode` (random 16-byte base64url, expires in 5 minutes)
+3. New device deposits its identity (`userId` and `keyVersion`, not secret) into the session: `POST /encryption/device-link/deposit`, and shows the code
+4. The user types or scans the code on the existing device, which claims the session: `POST /encryption/device-link/claim`
+5. Existing device looks up the public key at that `keyVersion`, wraps the plan's DEK for it and stores the copy with `POST /encryption/deks`
+6. New device polls `GET /encryption/deks` for a copy at its key version and unwraps it
 
-In the multi-key model, the payload typically contains device identifiers and public keys for the new device to register its own key pair. The existing device then re-encrypts DEK copies for the new key.
+What the code does and doesn't prove:
+
+- The code ties the existing device to a session of the same account and to a key version. It does not carry the new device's public key, so the existing device wraps for whatever key the server lists at that version.
+- Key versions are never reused, so deleting the new device's key and registering another can't put a different key at the version the code names. The existing device then finds no key and links nothing.
+- The new device accepts a `device` copy that appears at its key version. `POST /encryption/deks` lets any signed-in session of the account store one, under any key version, and the server doesn't record who did.
+- That last gap closes when devices confirm each other: the code or QR carries a fingerprint of the new device's public key, and copies are signed by the sending device. That is not built.
 
 Expired sessions are cleaned up by a scheduled cron job (hourly).
 
@@ -364,7 +371,7 @@ Stores ECDH P-256 public keys. Each user can have multiple keys (one per device 
 | `id` | UUID PK | Auto-generated |
 | `user_id` | TEXT FK → users | Not unique (multi-key) |
 | `public_key` | TEXT | Base64-encoded SPKI public key |
-| `key_version` | INTEGER | Server-assigned, monotonically increasing per user |
+| `key_version` | INTEGER | Server-assigned. A deleted key's version is not given out again (`users.key_version_floor`) |
 | `key_type` | TEXT | `'device'` or `'recovery'` |
 | `device_label` | TEXT | Nullable. e.g. "iPhone 15" |
 | `created_at` | TIMESTAMPTZ | |
@@ -456,7 +463,7 @@ All endpoints are under the `/encryption` controller and require Clerk authentic
 
 | Method | Path | Body / Params | Description |
 |---|---|---|---|
-| `POST` | `/encryption/setup` | `{ publicKey, planId, encryptedDek, deviceLabel? }` | First-launch atomic setup. Creates first key (`keyVersion: 1`, `keyType: 'device'`) and owner DEK copy. 409 if keys exist. Rate-limited. |
+| `POST` | `/encryption/setup` | `{ publicKey, planId, encryptedDek, deviceLabel? }` | First-launch atomic setup. Creates first key (`keyType: 'device'`, `keyVersion: 1` or the next unused version) and owner DEK copy. 409 if keys exist. Rate-limited. |
 | `POST` | `/encryption/keys` | `{ publicKey, keyType, deviceLabel? }` | Register additional key. Requires existing keys. Server assigns next `keyVersion`. Rate-limited. |
 | `DELETE` | `/encryption/keys/:keyVersion` | | Delete a device key and the `device` and `contact` DEK copies wrapped for it. A recovery-document copy saved from that device is kept. Recovery keys cannot be deleted here. |
 | `GET` | `/encryption/keys/me` | | Get all keys for current user. Returns array (empty if none). |

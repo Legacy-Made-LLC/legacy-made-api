@@ -144,6 +144,10 @@ export const users = pgTable(
     firstName: text('first_name'),
     lastName: text('last_name'),
     avatarUrl: text('avatar_url'),
+    // The highest key version of any device key this user has deleted. A new
+    // key always gets a higher version, so a deleted key's version is never
+    // given out again (see EncryptionService.nextKeyVersionInTx).
+    keyVersionFloor: integer('key_version_floor').default(0).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true })
       .defaultNow()
       .notNull(),

@@ -3,6 +3,7 @@ import {
   NotFoundException,
   BadRequestException,
   ConflictException,
+  InternalServerErrorException,
 } from '@nestjs/common';
 import { EncryptionService } from './encryption.service';
 import { DbService } from '../db/db.service';
@@ -429,10 +430,12 @@ describe('EncryptionService', () => {
         const tx = {
           // Call 1: plan ownership check → found
           // Call 2: existing key check → not found
+          // Call 3: the user's key version floor → no key was ever deleted
           select: jest
             .fn()
             .mockReturnValueOnce(mockSelectChain([{ id: 'plan-123' }]))
-            .mockReturnValueOnce(mockSelectChain([])),
+            .mockReturnValueOnce(mockSelectChain([]))
+            .mockReturnValueOnce(mockSelectChain([{ keyVersionFloor: 0 }])),
           insert: jest.fn().mockReturnValue({
             values: jest.fn().mockReturnValue({
               returning: jest.fn().mockResolvedValue([mockKey]),
@@ -460,6 +463,36 @@ describe('EncryptionService', () => {
 
       const result = await service.setupEncryption(dto);
       expect(result).toEqual({ keyVersion: 1, dekId: 'dek-1' });
+    });
+
+    it('gives the key the next unused version when every earlier key was deleted', async () => {
+      const insertedValues: { keyVersion: number }[] = [];
+      mockDbService.rls.mockImplementation(async (cb) => {
+        const insertChain = (returned: unknown) => ({
+          values: jest.fn((values: { keyVersion: number }) => {
+            insertedValues.push(values);
+            return { returning: jest.fn().mockResolvedValue([returned]) };
+          }),
+        });
+        const tx = {
+          // Plan found, no key left, and keys up to version 4 were deleted
+          select: jest
+            .fn()
+            .mockReturnValueOnce(mockSelectChain([{ id: 'plan-123' }]))
+            .mockReturnValueOnce(mockSelectChain([]))
+            .mockReturnValueOnce(mockSelectChain([{ keyVersionFloor: 4 }])),
+          insert: jest
+            .fn()
+            .mockReturnValueOnce(insertChain({ keyVersion: 5 }))
+            .mockReturnValueOnce(insertChain({ id: 'dek-1' })),
+        };
+        return cb(tx);
+      });
+
+      await service.setupEncryption(dto);
+
+      // The key and its DEK copy carry the same new version
+      expect(insertedValues.map((values) => values.keyVersion)).toEqual([5, 5]);
     });
 
     it('should throw NotFoundException if plan not owned', async () => {
@@ -491,6 +524,128 @@ describe('EncryptionService', () => {
       await expect(service.setupEncryption(dto)).rejects.toThrow(
         ConflictException,
       );
+    });
+  });
+
+  // =========================================================================
+  // registerPublicKey and deleteKey: key versions are never reused
+  // =========================================================================
+
+  describe('registerPublicKey', () => {
+    it.each([
+      { case: 'no key was deleted', newest: 2, floor: 0, expected: 3 },
+      { case: 'the newest key was deleted', newest: 2, floor: 3, expected: 4 },
+      { case: 'an older key was deleted', newest: 5, floor: 3, expected: 6 },
+    ])(
+      'gives the next unused version when $case',
+      async ({ newest, floor, expected }) => {
+        let insertedKeyVersion: number | undefined;
+        mockDbService.rls.mockImplementation(async (cb) => {
+          const tx = {
+            // The user's keys, newest first, locked for the insert
+            execute: jest
+              .fn()
+              .mockResolvedValue({ rows: [{ key_version: newest }] }),
+            select: jest
+              .fn()
+              .mockReturnValue(mockSelectChain([{ keyVersionFloor: floor }])),
+            insert: jest.fn().mockReturnValue({
+              values: jest.fn((values: { keyVersion: number }) => {
+                insertedKeyVersion = values.keyVersion;
+                return { returning: jest.fn().mockResolvedValue([values]) };
+              }),
+            }),
+          };
+          return cb(tx);
+        });
+
+        await service.registerPublicKey({
+          publicKey: 'another-device',
+          keyType: 'device',
+        });
+
+        expect(insertedKeyVersion).toBe(expected);
+      },
+    );
+  });
+
+  describe('deleteKey', () => {
+    /**
+     * A transaction for deleteKey.
+     * @param deletedKeys the rows the key delete returns
+     * @param retiredUsers the rows the floor update on `users` returns
+     */
+    const txForDeleteKey = (
+      deletedKeys: unknown[],
+      retiredUsers: unknown[] = [{ id: 'user-123' }],
+    ) => {
+      const steps: string[] = [];
+      const setFloor = jest.fn().mockReturnValue({
+        where: jest.fn().mockReturnValue({
+          returning: jest.fn().mockResolvedValue(retiredUsers),
+        }),
+      });
+      const tx = {
+        delete: jest.fn(() => {
+          steps.push('delete');
+          return {
+            // The key delete reads its rows back; the copy deletes don't.
+            where: jest.fn().mockReturnValue(
+              Object.assign(Promise.resolve([]), {
+                returning: jest.fn().mockResolvedValue(deletedKeys),
+              }),
+            ),
+          };
+        }),
+        update: jest.fn(() => {
+          steps.push('update');
+          return { set: setFloor };
+        }),
+        execute: jest.fn().mockResolvedValue({ rows: [] }),
+      };
+      return { tx, steps, setFloor };
+    };
+
+    it('retires the version of the key it deletes, then removes its copies', async () => {
+      const { tx, steps, setFloor } = txForDeleteKey([{ keyVersion: 2 }]);
+      mockDbService.rls.mockImplementation(async (cb) => cb(tx));
+
+      const result = await service.deleteKey(2);
+
+      expect(result).toEqual({ deleted: true, keyVersion: 2 });
+      // The key, the floor on the user row, the user's own device copies,
+      // then the copies other owners shared with the key
+      expect(steps).toEqual(['delete', 'update', 'delete', 'delete']);
+      // The floor only ever goes up: deleting an older key after a newer
+      // one must not bring the newer version back.
+      const [{ keyVersionFloor }] = setFloor.mock.calls[0] as [
+        { keyVersionFloor: { queryChunks: { value?: unknown }[] } },
+      ];
+      // The SQL text is in the chunks that hold string arrays; the others
+      // are the column and the parameter.
+      const floorSql = keyVersionFloor.queryChunks
+        .flatMap((chunk) => (Array.isArray(chunk.value) ? chunk.value : []))
+        .join('');
+      expect(floorSql).toContain('GREATEST');
+    });
+
+    it('fails, so the delete is rolled back, when the version could not be retired', async () => {
+      const { tx } = txForDeleteKey([{ keyVersion: 2 }], []);
+      mockDbService.rls.mockImplementation(async (cb) => cb(tx));
+
+      await expect(service.deleteKey(2)).rejects.toThrow(
+        InternalServerErrorException,
+      );
+      // Only the key delete ran; no copies were touched
+      expect(tx.delete).toHaveBeenCalledTimes(1);
+    });
+
+    it('retires nothing when there is no such device key', async () => {
+      const { tx } = txForDeleteKey([]);
+      mockDbService.rls.mockImplementation(async (cb) => cb(tx));
+
+      await expect(service.deleteKey(9)).rejects.toThrow(NotFoundException);
+      expect(tx.update).not.toHaveBeenCalled();
     });
   });
 
