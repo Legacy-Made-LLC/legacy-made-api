@@ -20,7 +20,7 @@ const LIVE_SELF_PLAN_INDEX_DEFINITION =
   'CREATE UNIQUE INDEX plans_one_self_per_user_uniq ON public.plans USING ' +
   "btree (user_id) WHERE ((plan_type = 'self'::plan_type) AND (deleted_at IS NULL))";
 
-/** The definition from migration 0021, which also counts deleted plans. */
+/** The definition from migration 0022, which also counts deleted plans. */
 const OLD_SELF_PLAN_INDEX_DEFINITION =
   'CREATE UNIQUE INDEX plans_one_self_per_user_uniq ON public.plans USING ' +
   "btree (user_id) WHERE (plan_type = 'self'::plan_type)";

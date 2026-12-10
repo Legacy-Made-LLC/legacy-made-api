@@ -12,7 +12,7 @@ export type DrizzleTransaction = Parameters<
 
 /**
  * Partial unique index that allows one live self plan per user. Created by
- * migration 0021 and replaced by 0023, which made it ignore deleted plans.
+ * migration 0022 and replaced by 0023, which made it ignore deleted plans.
  */
 const SELF_PLAN_UNIQUE_INDEX = 'plans_one_self_per_user_uniq';
 
@@ -42,11 +42,11 @@ export class DbService implements OnModuleInit {
    * Logs an error when the one-self-plan-per-user unique index is missing or
    * still has its old definition.
    *
-   * - Migrations 0021 and 0023 skip the index, with only a Postgres warning,
+   * - Migrations 0022 and 0023 skip the index, with only a Postgres warning,
    *   when some user already has more than one self plan. That warning is easy
    *   to miss, so every boot repeats it here (`logger.error` also reports to
    *   Sentry).
-   * - An index created by hand from the 0021 statement after 0023 ran counts
+   * - An index created by hand from the 0022 statement after 0023 ran counts
    *   deleted plans. It would stop a user from starting a new own plan while
    *   the old one is in its recovery window, so that is reported too.
    * - Never throws: a failed check must not keep the API from starting.
@@ -68,7 +68,7 @@ export class DbService implements OnModuleInit {
 
       if (!indexDefinition) {
         this.logger.error(
-          `Unique index ${SELF_PLAN_UNIQUE_INDEX} is missing. Migrations 0021 ` +
+          `Unique index ${SELF_PLAN_UNIQUE_INDEX} is missing. Migrations 0022 ` +
             'and 0023 skipped it because at least one user owned more than ' +
             'one self plan. PlansService still enforces one self plan per ' +
             'user, but the database does not. Resolve the duplicate self ' +

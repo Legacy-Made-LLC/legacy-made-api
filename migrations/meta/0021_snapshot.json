@@ -1,5 +1,5 @@
 {
-  "id": "4c48938c-d65f-4b59-8de5-93a7e1b344fb",
+  "id": "59b1f9c8-e9ab-4242-9db0-94163e8092e1",
   "prevId": "561aeb5a-0c65-45a6-bd25-3cc564a83540",
   "version": "7",
   "dialect": "postgresql",
@@ -1514,12 +1514,6 @@
           "notNull": true,
           "default": "'My Legacy Plan'"
         },
-        "nickname": {
-          "name": "nickname",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
         "plan_type": {
           "name": "plan_type",
           "type": "text",
@@ -1529,30 +1523,6 @@
         },
         "for_name": {
           "name": "for_name",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "for_last_name": {
-          "name": "for_last_name",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "for_called_name": {
-          "name": "for_called_name",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "for_relationship": {
-          "name": "for_relationship",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "for_email": {
-          "name": "for_email",
           "type": "text",
           "primaryKey": false,
           "notNull": false
@@ -1591,22 +1561,6 @@
             }
           ],
           "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "plans_one_self_per_user_uniq": {
-          "name": "plans_one_self_per_user_uniq",
-          "columns": [
-            {
-              "expression": "user_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "\"plans\".\"plan_type\" = 'self'",
           "concurrently": false,
           "method": "btree",
           "with": {}
@@ -1677,12 +1631,7 @@
           "using": "\"plans\".\"user_id\" = current_setting('app.user_id', true)"
         }
       },
-      "checkConstraints": {
-        "plans_plan_type_check": {
-          "name": "plans_plan_type_check",
-          "value": "\"plans\".\"plan_type\" IN ('self', 'dependent')"
-        }
-      },
+      "checkConstraints": {},
       "isRLSEnabled": true
     },
     "public.processed_revenuecat_events": {
@@ -2865,11 +2814,12 @@
           "primaryKey": false,
           "notNull": false
         },
-        "signup_intent": {
-          "name": "signup_intent",
-          "type": "text",
+        "key_version_floor": {
+          "name": "key_version_floor",
+          "type": "integer",
           "primaryKey": false,
-          "notNull": false
+          "notNull": true,
+          "default": 0
         },
         "created_at": {
           "name": "created_at",
