@@ -33,7 +33,7 @@ export const TIER_CONFIG: Record<SubscriptionTier, TierConfig> = {
       entries: 5, // Up to 5 Important Information items
       wishes: 3, // Up to 3 wishes and guidance pages
       trusted_contacts: 1, // One person, counting pending invitations
-      family_profiles: 0, // No additional family profiles
+      family_profiles: 0, // One plan in total (own, or for someone else)
       legacy_messages: 2, // Up to 2 legacy messages
       storage_mb: 500, // Document & media uploads
     },
@@ -47,7 +47,7 @@ export const TIER_CONFIG: Record<SubscriptionTier, TierConfig> = {
       entries: -1, // Unlimited Important Information
       wishes: -1, // Unlimited wishes
       trusted_contacts: 3, // e.g. a spouse plus two adult children
-      family_profiles: 0, // No additional family profiles
+      family_profiles: 2, // 3 plans in total, e.g. own plus both parents
       legacy_messages: -1, // Unlimited legacy messages
       storage_mb: 10 * 1024, // 10 GB of document & media uploads
     },
@@ -61,7 +61,7 @@ export const TIER_CONFIG: Record<SubscriptionTier, TierConfig> = {
       entries: -1, // Unlimited Important Information
       wishes: -1, // Unlimited wishes
       trusted_contacts: -1, // Multiple trusted contacts
-      family_profiles: 4, // Up to 4 additional profiles (5 total people)
+      family_profiles: 4, // 5 plans in total
       legacy_messages: -1, // Unlimited legacy messages
       storage_mb: 10 * 1024, // At least as much as Individual
     },
@@ -75,7 +75,7 @@ export const TIER_CONFIG: Record<SubscriptionTier, TierConfig> = {
       entries: -1, // Unlimited Important Information
       wishes: -1, // Unlimited wishes
       trusted_contacts: -1, // Multiple trusted contacts
-      family_profiles: 4, // Up to 4 additional profiles (5 total people)
+      family_profiles: 4, // 5 plans in total
       legacy_messages: -1, // Unlimited legacy messages
       storage_mb: 10 * 1024, // At least as much as Individual
     },
@@ -95,7 +95,7 @@ export const QUOTA_DISPLAY_NAMES: Record<QuotaFeature, string> = {
   entries: 'important information items',
   wishes: 'wishes and guidance items',
   trusted_contacts: 'trusted contacts',
-  family_profiles: 'family profiles',
+  family_profiles: 'additional plans',
   legacy_messages: 'legacy messages',
   storage_mb: 'storage (MB)',
 };

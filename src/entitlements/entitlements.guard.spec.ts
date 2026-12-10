@@ -18,11 +18,25 @@ describe('EntitlementsGuard', () => {
     Pick<EntitlementsService, 'checkGuardEntitlements'>
   >;
 
-  const createMockExecutionContext = (): ExecutionContext =>
+  /**
+   * @param params - the request's route params; omit for a route with none
+   */
+  const createMockExecutionContext = (
+    params?: Record<string, string | string[]>,
+  ): ExecutionContext =>
     ({
       getHandler: jest.fn(),
       getClass: jest.fn(),
+      switchToHttp: () => ({ getRequest: () => ({ params }) }),
     }) as unknown as ExecutionContext;
+
+  /** The argument of the only checkGuardEntitlements call. */
+  const checkedParams = () => {
+    expect(
+      mockEntitlementsService.checkGuardEntitlements,
+    ).toHaveBeenCalledTimes(1);
+    return mockEntitlementsService.checkGuardEntitlements.mock.calls[0][0];
+  };
 
   beforeEach(async () => {
     mockReflector = {
@@ -66,6 +80,7 @@ describe('EntitlementsGuard', () => {
         pillar: undefined,
         viewPillar: undefined,
         quota: undefined,
+        planId: undefined,
       },
     );
   });
@@ -84,6 +99,7 @@ describe('EntitlementsGuard', () => {
         pillar: 'important_info',
         viewPillar: undefined,
         quota: undefined,
+        planId: undefined,
       },
     );
   });
@@ -102,6 +118,7 @@ describe('EntitlementsGuard', () => {
         pillar: undefined,
         viewPillar: 'messages',
         quota: undefined,
+        planId: undefined,
       },
     );
   });
@@ -120,6 +137,7 @@ describe('EntitlementsGuard', () => {
         pillar: undefined,
         viewPillar: undefined,
         quota: 'entries',
+        planId: undefined,
       },
     );
   });
@@ -140,8 +158,62 @@ describe('EntitlementsGuard', () => {
         pillar: 'important_info',
         viewPillar: 'messages',
         quota: 'entries',
+        planId: undefined,
       },
     );
+  });
+
+  describe('planId from the route', () => {
+    beforeEach(() => {
+      mockReflector.getAllAndOverride.mockImplementation((key) => {
+        if (key === REQUIRED_QUOTA) return 'trusted_contacts';
+        return undefined;
+      });
+    });
+
+    it('should pass the planId route param to checkGuardEntitlements', async () => {
+      const context = createMockExecutionContext({
+        planId: 'plan-1',
+        id: 'contact-1',
+      });
+
+      await expect(guard.canActivate(context)).resolves.toBe(true);
+
+      expect(checkedParams()).toEqual({
+        pillar: undefined,
+        viewPillar: undefined,
+        quota: 'trusted_contacts',
+        planId: 'plan-1',
+      });
+    });
+
+    it('should pass an undefined planId when the route has no planId param', async () => {
+      const context = createMockExecutionContext({ id: 'contact-1' });
+
+      await expect(guard.canActivate(context)).resolves.toBe(true);
+
+      const params = checkedParams();
+      expect(params.quota).toBe('trusted_contacts');
+      expect(params.planId).toBeUndefined();
+    });
+
+    it('should pass an undefined planId when the request has no route params', async () => {
+      const context = createMockExecutionContext();
+
+      await expect(guard.canActivate(context)).resolves.toBe(true);
+
+      expect(checkedParams().planId).toBeUndefined();
+    });
+
+    it('should pass the first value when the planId param is repeated', async () => {
+      const context = createMockExecutionContext({
+        planId: ['plan-1', 'plan-2'],
+      });
+
+      await guard.canActivate(context);
+
+      expect(checkedParams().planId).toBe('plan-1');
+    });
   });
 
   it('should propagate EntitlementException from service', async () => {

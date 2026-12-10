@@ -170,6 +170,15 @@ Each plan has its own DEK. Encrypted DEK copies are scoped to `(planId, ownerId,
 - Each device key version gets its own DEK copy per plan
 - A user with 3 devices and 2 plans will have 6 owner DEK copies (3 keys x 2 plans)
 
+### Plans After the First
+
+A user can own several plans: at most one of their own (`plan_type = 'self'`) and plans they manage for other people (`plan_type = 'dependent'`). Each has its own DEK.
+
+- `POST /plans` creates a plan. Once the user has device keys, the request must carry `deks`: the new plan's DEK wrapped for **each** active device key (`{ encryptedDek, keyVersion }`). The plan and its copies are inserted in one transaction and the plan starts with `e2ee_enabled = true`, so no plan exists that one of the owner's devices can't unlock.
+- A user with no keys yet (their first plan) sends no `deks`, then runs the First Launch Flow below for that plan.
+- Recovery-document and escrow copies for the new plan are added afterwards with `POST /encryption/deks` and `POST /encryption/escrow`. A recovery document made before the plan existed doesn't cover it.
+- `GET /plans/me` (app versions before multi-plan) always returns the user's **oldest** plan. Those versions keep one DEK per device, so the plan they see must not change when the user adds a plan from a newer app.
+
 ### First Launch Flow
 
 1. Client calls `POST /encryption/setup` with `{ publicKey, planId, encryptedDek, deviceLabel? }`

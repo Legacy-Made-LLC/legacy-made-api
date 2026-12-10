@@ -144,6 +144,9 @@ export const users = pgTable(
     firstName: text('first_name'),
     lastName: text('last_name'),
     avatarUrl: text('avatar_url'),
+    // Why the user signed up: 'self' (planning for themselves) or 'other'
+    // (helping someone else). Set once, from the type of their first plan.
+    signupIntent: text('signup_intent'),
     createdAt: timestamp('created_at', { withTimezone: true })
       .defaultNow()
       .notNull(),
@@ -219,14 +222,18 @@ export const subscriptions = pgTable(
 /**
  * Plans table - container for all user data
  *
- * Each user can have multiple plans:
- * - 'self' plan: for the account holder's own legacy
- * - 'dependent' plan: managed on behalf of someone else (e.g., parent, grandparent)
+ * A plan is about one person (its subject) and is controlled by one account
+ * (its owner, `user_id`):
+ * - 'self' plan: the owner is the subject. At most one per account.
+ * - 'dependent' plan: the owner manages it for someone else (a parent, a
+ *   grandparent). The `for_*` columns describe that person.
+ *
+ * How many plans an account may own comes from its tier's `family_profiles`
+ * quota (plans beyond the first). See src/entitlements/entitlements.config.ts.
  *
  * This indirection allows:
- * - Future sharing: multiple users can access one plan
+ * - Sharing: multiple users can access one plan
  * - Clean RLS: all data tables reference plan_id, not user_id
- * - Logical grouping: "my legacy plan" as a concept
  */
 export const plans = pgTable(
   'plans',
@@ -236,9 +243,25 @@ export const plans = pgTable(
       .notNull()
       .default(sql`current_setting('app.user_id', true)`)
       .references(() => users.id, { onDelete: 'cascade' }),
+    // Legacy column from the one-plan-per-user days. No client shows it; the
+    // display name is the nickname, or else built from the subject's name.
     name: text('name').default('My Legacy Plan').notNull(),
+    // Optional name the owner gave the plan ("Mom's Wishes"). Replaces the
+    // whole default name wherever the plan is listed.
+    nickname: text('nickname'),
     planType: text('plan_type').default('self').notNull(), // 'self' | 'dependent'
-    forName: text('for_name'), // Name of person this plan is for (if dependent)
+
+    // The subject of a dependent plan. All null on a self plan, where the
+    // subject is the owner and the name comes from the users table.
+    forName: text('for_name'), // First name, shown to every viewer and in emails
+    forLastName: text('for_last_name'),
+    // What the owner calls them ("Mom"). Used only in the owner's own wording.
+    forCalledName: text('for_called_name'),
+    forRelationship: text('for_relationship'), // PLAN_RELATIONSHIPS
+    // Unverified, typed by the owner. Never emailed unless the owner sends an
+    // invite, and never used to change the email owner's own experience.
+    forEmail: text('for_email'),
+
     e2eeEnabled: boolean('e2ee_enabled').notNull().default(false),
     createdAt: timestamp('created_at', { withTimezone: true })
       .defaultNow()
@@ -250,6 +273,15 @@ export const plans = pgTable(
   },
   (table) => [
     index('plans_user_id_idx').on(table.userId),
+    // One plan for yourself per account. The migration skips creating this
+    // index if duplicate self plans already exist; PlansService also checks.
+    uniqueIndex('plans_one_self_per_user_uniq')
+      .on(table.userId)
+      .where(sql`${table.planType} = 'self'`),
+    check(
+      'plans_plan_type_check',
+      sql`${table.planType} IN ('self', 'dependent')`,
+    ),
     shouldBypassRlsPolicy(),
     isCurrentUserPolicy(table.userId),
   ],

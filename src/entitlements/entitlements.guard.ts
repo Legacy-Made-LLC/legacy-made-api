@@ -5,6 +5,8 @@ import {
   SetMetadata,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
+import { Request } from 'express';
+import { firstOf } from 'src/common/utils/helpers';
 import { EntitlementsService } from './entitlements.service';
 import { Pillar, QuotaFeature } from './entitlements.types';
 
@@ -79,11 +81,16 @@ export class EntitlementsGuard implements CanActivate {
       QuotaFeature | undefined
     >(REQUIRED_QUOTA, [context.getHandler(), context.getClass()]);
 
+    // Per-plan quotas (trusted_contacts) count against the plan in the route.
+    const request = context.switchToHttp().getRequest<Request>();
+    const planId = firstOf(request.params?.planId);
+
     // All checks run in a single DB transaction inside the service
     await this.entitlementsService.checkGuardEntitlements({
       pillar: requiredPillar,
       viewPillar: requiredViewPillar,
       quota: requiredQuota,
+      planId,
     });
 
     return true;
