@@ -3689,6 +3689,8 @@ describeIfEnv('Plan deletion integration', () => {
         } finally {
           commitRestore();
           await restoring;
+          // Handled here too, for when the wait above gave up.
+          adding?.catch(() => undefined);
         }
 
         await expect(adding).resolves.toMatchObject({
@@ -3700,6 +3702,44 @@ describeIfEnv('Plan deletion integration', () => {
           'device:2:wrapped-for-the-new-device',
         );
         expect((await planRow(planId))?.deletedAt).toBeNull();
+      });
+
+      it('answers not-found for a copy sent as the plan is removed for good', async () => {
+        // Another transaction removes the plan's row, as the purge does at
+        // the end of the 30 days, and hasn't committed yet.
+        let commitRemoval!: () => void;
+        const mayCommit = new Promise<void>((resolve) => {
+          commitRemoval = resolve;
+        });
+        let markRemoved!: () => void;
+        const removed = new Promise<void>((resolve) => {
+          markRemoved = resolve;
+        });
+        const removing = asOwner(async (tx) => {
+          await tx.delete(plans).where(eq(plans.id, planId));
+          markRemoved();
+          await mayCommit;
+        });
+
+        let adding: Promise<string> | undefined;
+        try {
+          await removed;
+          adding = encryption.storeEncryptedDek(copyForNewDevice(ownerId)).then(
+            () => 'added',
+            (error: unknown) =>
+              error instanceof HttpException
+                ? `${error.getStatus()} ${error.message}`
+                : `threw ${String(error)}`,
+          );
+          // The copy still sees the plan and waits at its insert.
+          await waitForLockWait('insert into "encrypted_deks"');
+        } finally {
+          commitRemoval();
+          await removing;
+        }
+
+        expect(await adding).toBe('404 Plan not found');
+        expect(await planRow(planId)).toBeUndefined();
       });
 
       it('lets the owner add a recovery copy', async () => {

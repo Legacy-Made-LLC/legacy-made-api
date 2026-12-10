@@ -8,6 +8,7 @@ import {
 import { eq, and, sql, desc, inArray, ne } from 'drizzle-orm';
 import { DbService, DrizzleTransaction } from '../db/db.service';
 import { ApiClsService } from '../lib/api-cls.service';
+import { isForeignKeyViolation } from '../lib/pg-errors';
 import { waitForUserRow } from '../lib/wait-for-user';
 import { EmailService } from '../email/email.service';
 import { PlanAccessService } from '../plan-access/plan-access.service';
@@ -742,11 +743,13 @@ export class EncryptionService {
           planInRecoveryWindow(),
         ),
       );
-    // Read without a lock on the row, on purpose. A lock here would wait
-    // for a restore in progress and then find the plan live, turning a copy
-    // the restored plan needs into a 404. Without it the insert below waits
-    // for the restore (its foreign-key check) and adds the copy to the live
-    // plan.
+    // Read without a lock on the row, on purpose.
+    // - A lock here would wait for a restore in progress and then find the
+    //   plan live, turning a copy the restored plan needs into a 404.
+    // - Without it the insert in step 4 waits for the restore (its
+    //   foreign-key check) and adds the copy to the live plan.
+    // - The price: the purge can remove the plan before step 4, which then
+    //   answers not-found.
     if (!deletedPlan) {
       throw new NotFoundException('Plan not found');
     }
@@ -791,7 +794,15 @@ export class EncryptionService {
           encryptedDeks.dekType,
         ],
       })
-      .returning();
+      .returning()
+      .catch((error: unknown) => {
+        // The plan was removed for good after the check in step 2 (its 30
+        // days ended in between), so the copy has no plan to point at.
+        if (isForeignKeyViolation(error)) {
+          throw new NotFoundException('Plan not found');
+        }
+        throw error;
+      });
     if (!added) {
       throw new ConflictException(
         'This plan already has a key copy for that key',
