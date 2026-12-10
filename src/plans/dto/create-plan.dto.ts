@@ -221,8 +221,9 @@ export const planDekCopySchema = z.strictObject({
 });
 
 /**
- * Device copies sent with a new plan: one for each of the owner's active
- * device keys. An empty array means the same as leaving `deks` out.
+ * Device copies sent with a new plan: at least one when the account has an
+ * active device key (the creating device's own), each for a different
+ * active device key. An empty array means the same as leaving `deks` out.
  * Recovery-document and escrow copies are added afterwards through the
  * /encryption endpoints.
  */

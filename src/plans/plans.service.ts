@@ -298,7 +298,15 @@ export class PlansService {
    *
    * - No active device key: no copies may be sent, because there is no key
    *   for them to match. The error says what to do next.
-   * - Otherwise: exactly one copy for each active device key.
+   * - Otherwise: at least one copy, each for a different active device key.
+   *
+   * A copy for every device key is not required. A device wraps the new
+   * plan's DEK only for its own key: the list of an account's device keys is
+   * not proof that each one belongs to the owner (any signed-in session can
+   * register a key), so the app does not hand new plan keys to all of them.
+   * The owner's other devices get the plan's key by device linking or a
+   * recovery method. One copy is enough to guarantee the plan is never
+   * created with a key that exists nowhere on the server.
    *
    * @param deks - the copies sent with the request; an empty array is the
    *   same as none
@@ -333,10 +341,10 @@ export class PlansService {
     }
 
     const copies = deks ?? [];
-    const requiredVersions = new Set(deviceKeys.map((key) => key.keyVersion));
+    const activeVersions = new Set(deviceKeys.map((key) => key.keyVersion));
     const sentVersions = new Set<number>();
     for (const dek of copies) {
-      if (!requiredVersions.has(dek.keyVersion)) {
+      if (!activeVersions.has(dek.keyVersion)) {
         throw new BadRequestException(
           `deks: key version ${dek.keyVersion} is not one of your active device keys`,
         );
@@ -349,12 +357,9 @@ export class PlansService {
       sentVersions.add(dek.keyVersion);
     }
 
-    const missingVersions = [...requiredVersions].filter(
-      (keyVersion) => !sentVersions.has(keyVersion),
-    );
-    if (missingVersions.length > 0) {
+    if (sentVersions.size === 0) {
       throw new BadRequestException(
-        `deks must include a copy of the new plan key for each of your active device keys (missing key version ${missingVersions.join(', ')})`,
+        "deks must include a copy of the new plan key wrapped for this device's key",
       );
     }
   }

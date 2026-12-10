@@ -154,7 +154,7 @@ Each user has one or more ECDH key pairs (P-256 curve). Public keys are stored s
 
 ### Multi-Key Model
 
-Each user can register multiple public keys. Each key has a server-assigned `keyVersion` (monotonically increasing per user) and a `keyType`:
+Each user can register multiple public keys. Each key has a server-assigned `keyVersion` (the highest existing version plus one, so a version can be used again after the newest key is deleted) and a `keyType`:
 
 | Key Type   | Purpose                                                                   |
 | ---------- | ------------------------------------------------------------------------- |
@@ -175,7 +175,8 @@ Each plan has its own DEK. Encrypted DEK copies are scoped to `(planId, ownerId,
 
 A user can own several plans: at most one of their own (`plan_type = 'self'`) and plans they manage for other people (`plan_type = 'dependent'`). Each has its own DEK.
 
-- `POST /plans` creates a plan. When the account has active device keys, the request must carry `deks`: the new plan's DEK wrapped for **each** of them (`{ encryptedDek, keyVersion }`). The plan and its copies are inserted in one transaction and the plan starts with `e2ee_enabled = true`, so it has a copy for every device key that was active when it was created.
+- `POST /plans` creates a plan. When the account has active device keys, the request must carry `deks`: the new plan's DEK wrapped for at least one of them (`{ encryptedDek, keyVersion }`), in practice the creating device's own key. Each copy must be for a different active device key. The plan and its copies are inserted in one transaction and the plan starts with `e2ee_enabled = true`, so no plan exists whose key lives only on one device's local store.
+- The app sends a copy for the creating device only. The list of an account's device keys is not proof that each key belongs to the owner: any signed-in session can register one (device linking registers the new device's key before the code is confirmed). A device therefore wraps a plan's DEK only for its own key, and the owner's other devices get a new plan's key the way they get any plan's key: device linking confirmed with the code, Legacy Made recovery, or the recovery document. Recovery never depends on account sign-in alone.
 - When the account has no active device key, the request carries no `deks` (an empty array counts as none; sending copies is a `400`). The plan is created without a key and the client sets one up afterwards:
   - Run the First Launch Flow below for that plan. It works whether the account has no keys at all (the first plan) or keys but no active device key (for example only a recovery key, or every device key deactivated).
 - That is the whole guarantee: a plan created without `deks` has no key until the client adds one, and a device key registered later gets its copy through the usual `POST /encryption/deks` flow.
@@ -192,7 +193,7 @@ A user can own several plans: at most one of their own (`plan_type = 'self'`) an
 ### Adding Subsequent Keys
 
 1. Client calls `POST /encryption/keys` with `{ publicKey, keyType, deviceLabel? }`
-2. Server uses `SELECT ... FOR UPDATE` to lock the user's key rows and determine the next version
+2. Server takes a per-user advisory lock and determines the next version
 3. Server inserts the new key with `keyVersion: maxExisting + 1`
 4. Client is responsible for re-encrypting DEK copies for the new key version
 
@@ -269,12 +270,12 @@ The DEK architecture naturally supports multiple recipients. For each party who 
 
 ### DEK Types
 
-| `dekType`  | Description                                                                                                           |
-| ---------- | --------------------------------------------------------------------------------------------------------------------- |
-| `device`   | Plan DEK encrypted with one of the owner's device public keys. One per device key version.                            |
-| `recovery` | Plan DEK encrypted with the owner's recovery public key. One per recovery key version.                                |
-| `contact`  | Plan DEK encrypted with a trusted contact's public key. One per key version per contact.                              |
-| `escrow`   | Plan DEK encrypted with KMS. `keyVersion: 0`. One per plan (if opted in). Created only via `POST /encryption/escrow`. |
+| `dekType`  | Description                                                                                                                  |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `device`   | Plan DEK encrypted with one of the owner's device public keys. One per device key version.                                   |
+| `recovery` | Plan DEK wrapped with a key derived from the recovery document's words. Carries the key version of the device that saved it. |
+| `contact`  | Plan DEK encrypted with a trusted contact's public key. One per key version per contact.                                     |
+| `escrow`   | Plan DEK encrypted with KMS. `keyVersion: 0`. One per plan (if opted in). Created only via `POST /encryption/escrow`.        |
 
 > **Note:** The `POST /encryption/deks` endpoint accepts `device`, `recovery`, and `contact` types only. Escrow DEKs are exclusively managed through the `POST /encryption/escrow` endpoint to enforce KMS encryption.
 
@@ -290,7 +291,8 @@ The DEK architecture naturally supports multiple recipients. For each party who 
 
 When a plan owner revokes a trusted contact:
 
-- The server deletes all `contact`-type DEK copies for that recipient **scoped to the specific plan** (`trusted-contacts.service.ts` and `access-invitations.service.ts` both enforce `planId` in the WHERE clause)
+- The server deletes the `contact`-type DEK copies for that recipient **scoped to the specific plan** (`deleteDekCopyForContact` in `encryption.service.ts`, used by revoke, delete and decline)
+- The copy is kept when the same account still has accepted access to the plan through another invitation: the copy belongs to the account, not to one invitation
 - This covers an invitation that is still pending: the owner may have shared a copy with the invitee's existing account when sending it, and that account is found by the invitation's email
 - The contact immediately loses the ability to decrypt any data for that plan
 - DEK copies for other plans (if any) are unaffected
@@ -382,7 +384,7 @@ Stores ECDH P-256 public keys. Each user can have multiple keys (one per device 
 | `id`           | UUID PK         | Auto-generated                                     |
 | `user_id`      | TEXT FK → users | Not unique (multi-key)                             |
 | `public_key`   | TEXT            | Base64-encoded SPKI public key                     |
-| `key_version`  | INTEGER         | Server-assigned, monotonically increasing per user |
+| `key_version`  | INTEGER         | Server-assigned: highest existing version plus one |
 | `key_type`     | TEXT            | `'device'` or `'recovery'`                         |
 | `device_label` | TEXT            | Nullable. e.g. "iPhone 15"                         |
 | `created_at`   | TIMESTAMPTZ     |                                                    |
@@ -481,7 +483,7 @@ All endpoints are under the `/encryption` controller and require Clerk authentic
 | Method   | Path                           | Body / Params                                       | Description                                                                                                                                                                                                             |
 | -------- | ------------------------------ | --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `POST`   | `/encryption/setup`            | `{ publicKey, planId, encryptedDek, deviceLabel? }` | Atomic setup of a plan with no key. Stores the owner's DEK copy and registers the device key (or reuses it when already registered and active). 409 if the plan already has a DEK copy or `e2ee_enabled`. Rate-limited. |
-| `POST`   | `/encryption/keys`             | `{ publicKey, keyType, deviceLabel? }`              | Register additional key. Requires existing keys. Server assigns next `keyVersion`. Rate-limited.                                                                                                                        |
+| `POST`   | `/encryption/keys`             | `{ publicKey, keyType, deviceLabel? }`              | Register a key. A first key must be a `device` key (see A First Key Without a Plan). Server assigns next `keyVersion`. Rate-limited.                                                                                    |
 | `DELETE` | `/encryption/keys/:keyVersion` |                                                     | Delete a device key and the `device` and `contact` DEK copies wrapped for it. A recovery-document copy saved from that device is kept. Recovery keys cannot be deleted here.                                            |
 | `GET`    | `/encryption/keys/me`          |                                                     | Get all keys for current user. Returns array (empty if none).                                                                                                                                                           |
 | `GET`    | `/encryption/keys/:userId`     |                                                     | Get another user's public keys. Returns array with `keyType` and `deviceLabel`.                                                                                                                                         |

@@ -950,7 +950,7 @@ describeIfEnv('Multi-plan integration', () => {
       ).rejects.toBeInstanceOf(BadRequestException);
     });
 
-    it('requires a copy for every active device key', async () => {
+    it('requires at least one copy once the account has a device key', async () => {
       await seedUser('plan_test_dek_required', 'individual');
       await seedKey('plan_test_dek_required', 1, 'device');
       await seedKey('plan_test_dek_required', 2, 'device');
@@ -959,10 +959,30 @@ describeIfEnv('Multi-plan integration', () => {
       await expect(createFor('Linda')).rejects.toBeInstanceOf(
         BadRequestException,
       );
-      await expect(
-        createFor('Linda', { deks: [deviceCopy(1)] }),
-      ).rejects.toBeInstanceOf(BadRequestException);
+      await expect(createFor('Linda', { deks: [] })).rejects.toBeInstanceOf(
+        BadRequestException,
+      );
       expect(await plansService.findAll()).toEqual([]);
+    });
+
+    it("accepts the creating device's copy alone, with none for the account's other device keys", async () => {
+      await seedUser('plan_test_dek_own_only', 'individual');
+      await seedKey('plan_test_dek_own_only', 1, 'device');
+      // A second key on the account. A session alone can register one, so
+      // the app sends no copy for it.
+      await seedKey('plan_test_dek_own_only', 2, 'device');
+      actAs('plan_test_dek_own_only');
+
+      const plan = await createFor('Linda', { deks: [deviceCopy(1)] });
+
+      const copies = await asOwner((tx) =>
+        tx
+          .select({ keyVersion: encryptedDeks.keyVersion })
+          .from(encryptedDeks)
+          .where(eq(encryptedDeks.planId, plan.id)),
+      );
+      expect(copies).toEqual([{ keyVersion: 1 }]);
+      expect(plan.e2eeEnabled).toBe(true);
     });
 
     it('refuses a copy for a key that is unknown, inactive or not a device key', async () => {
