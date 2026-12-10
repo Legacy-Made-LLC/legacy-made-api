@@ -20,6 +20,7 @@ import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { and, eq, like, sql } from 'drizzle-orm';
 import { Pool } from 'pg';
+import { ConflictException } from '@nestjs/common';
 import { ApiConfigService } from '../src/config/api-config.service';
 import { DbService } from '../src/db/db.service';
 import { EmailService } from '../src/email/email.service';
@@ -625,6 +626,82 @@ describeIfEnv('DEK copies integration', () => {
 
         expect((await registerDevice()).keyVersion).toBe(3);
       });
+
+      const byNumber = (a: number, b: number) => a - b;
+
+      /** Run `deleteKey(keyVersion)` several times, a moment apart. */
+      const deleteRepeatedly = (keyVersion: number) =>
+        Array.from({ length: 6 }, async (_, attempt) => {
+          await new Promise((resolve) => setTimeout(resolve, attempt / 2));
+          return encryption.deleteKey(keyVersion);
+        });
+
+      // Two registrations and a delete of the version the first of them
+      // gets. Locking only the key rows let the second registration take
+      // that version again about half the time, so a few rounds catch it.
+      it('is not given out when two registrations race a delete of the first one', async () => {
+        const ROUNDS = 12;
+        for (let round = 0; round < ROUNDS; round++) {
+          // No version is reused, so each round uses the next two.
+          const nextVersion = 3 + round * 2;
+
+          const [first, second] = await Promise.all([
+            registerDevice(),
+            registerDevice(),
+            Promise.allSettled(deleteRepeatedly(nextVersion)),
+          ]);
+
+          expect([first.keyVersion, second.keyVersion].sort(byNumber)).toEqual([
+            nextVersion,
+            nextVersion + 1,
+          ]);
+        }
+      }, 30_000);
+
+      // The same race on an account that deleted every key: the first
+      // setup's key is deleted while a second setup is waiting.
+      it('is not given out when two setups race a delete of the first one', async () => {
+        const setUp = (publicKey: string) =>
+          encryption.setupEncryption({
+            publicKey,
+            planId,
+            encryptedDek: `for-${publicKey}`,
+          });
+        await encryption.deleteKey(2);
+        await encryption.deleteKey(1);
+
+        const ROUNDS = 12;
+        let nextVersion = 3;
+        for (let round = 0; round < ROUNDS; round++) {
+          const [first, second] = await Promise.allSettled([
+            setUp('first-device-again'),
+            setUp('another-device-again'),
+            Promise.allSettled(deleteRepeatedly(nextVersion)),
+          ]);
+
+          // One setup gets the next version. The other is refused while
+          // that key exists, or gets the version after it once it is gone.
+          const versions: number[] = [];
+          for (const setup of [first, second]) {
+            if (setup.status === 'fulfilled') {
+              versions.push(setup.value.keyVersion);
+            } else {
+              expect(setup.reason).toBeInstanceOf(ConflictException);
+            }
+          }
+          versions.sort(byNumber);
+          expect(versions[0]).toBe(nextVersion);
+          expect(versions.slice(1)).toEqual(
+            versions.length === 2 ? [nextVersion + 1] : [],
+          );
+
+          // Leave the account with no key for the next round.
+          for (const version of versions) {
+            await encryption.deleteKey(version).catch(() => undefined);
+          }
+          nextVersion += versions.length;
+        }
+      }, 30_000);
     });
 
     describe("when it is a trusted contact's device", () => {

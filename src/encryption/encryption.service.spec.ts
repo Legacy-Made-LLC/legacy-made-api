@@ -436,6 +436,8 @@ describe('EncryptionService', () => {
             .mockReturnValueOnce(mockSelectChain([{ id: 'plan-123' }]))
             .mockReturnValueOnce(mockSelectChain([]))
             .mockReturnValueOnce(mockSelectChain([{ keyVersionFloor: 0 }])),
+          // The user's key lock
+          execute: jest.fn().mockResolvedValue({ rows: [] }),
           insert: jest.fn().mockReturnValue({
             values: jest.fn().mockReturnValue({
               returning: jest.fn().mockResolvedValue([mockKey]),
@@ -467,6 +469,7 @@ describe('EncryptionService', () => {
 
     it('gives the key the next unused version when every earlier key was deleted', async () => {
       const insertedValues: { keyVersion: number }[] = [];
+      const steps: string[] = [];
       mockDbService.rls.mockImplementation(async (cb) => {
         const insertChain = (returned: unknown) => ({
           values: jest.fn((values: { keyVersion: number }) => {
@@ -481,11 +484,20 @@ describe('EncryptionService', () => {
             .mockReturnValueOnce(mockSelectChain([{ id: 'plan-123' }]))
             .mockReturnValueOnce(mockSelectChain([]))
             .mockReturnValueOnce(mockSelectChain([{ keyVersionFloor: 4 }])),
+          execute: jest.fn((query: unknown) => {
+            if (isUserKeyLock(query)) steps.push('lock');
+            return Promise.resolve({ rows: [] });
+          }),
           insert: jest
             .fn()
             .mockReturnValueOnce(insertChain({ keyVersion: 5 }))
             .mockReturnValueOnce(insertChain({ id: 'dek-1' })),
         };
+        const select = tx.select;
+        tx.select = jest.fn((...args: unknown[]) => {
+          steps.push('select');
+          return select(...args) as unknown;
+        });
         return cb(tx);
       });
 
@@ -493,6 +505,8 @@ describe('EncryptionService', () => {
 
       // The key and its DEK copy carry the same new version
       expect(insertedValues.map((values) => values.keyVersion)).toEqual([5, 5]);
+      // The lock is held before the account's keys and floor are read
+      expect(steps).toEqual(['select', 'lock', 'select', 'select']);
     });
 
     it('should throw NotFoundException if plan not owned', async () => {
@@ -517,6 +531,7 @@ describe('EncryptionService', () => {
             .fn()
             .mockReturnValueOnce(mockSelectChain([{ id: 'plan-123' }]))
             .mockReturnValueOnce(mockSelectChain([{ id: 'existing-key' }])),
+          execute: jest.fn().mockResolvedValue({ rows: [] }),
         };
         return cb(tx);
       });
@@ -531,6 +546,16 @@ describe('EncryptionService', () => {
   // registerPublicKey and deleteKey: key versions are never reused
   // =========================================================================
 
+  /** The literal SQL text of a `sql` template, without its parameters. */
+  const sqlText = (query: unknown): string =>
+    (query as { queryChunks: { value?: unknown }[] }).queryChunks
+      .flatMap((chunk) => (Array.isArray(chunk?.value) ? chunk.value : []))
+      .join('');
+
+  /** True for the statement that takes the user's key lock. */
+  const isUserKeyLock = (query: unknown): boolean =>
+    /FROM users WHERE id = .*FOR NO KEY UPDATE/.test(sqlText(query));
+
   describe('registerPublicKey', () => {
     it.each([
       { case: 'no key was deleted', newest: 2, floor: 0, expected: 3 },
@@ -540,12 +565,14 @@ describe('EncryptionService', () => {
       'gives the next unused version when $case',
       async ({ newest, floor, expected }) => {
         let insertedKeyVersion: number | undefined;
+        const statements: unknown[] = [];
         mockDbService.rls.mockImplementation(async (cb) => {
           const tx = {
-            // The user's keys, newest first, locked for the insert
-            execute: jest
-              .fn()
-              .mockResolvedValue({ rows: [{ key_version: newest }] }),
+            // The user's key lock, then the user's keys, newest first
+            execute: jest.fn((query: unknown) => {
+              statements.push(query);
+              return Promise.resolve({ rows: [{ key_version: newest }] });
+            }),
             select: jest
               .fn()
               .mockReturnValue(mockSelectChain([{ keyVersionFloor: floor }])),
@@ -565,6 +592,8 @@ describe('EncryptionService', () => {
         });
 
         expect(insertedKeyVersion).toBe(expected);
+        // The lock comes before anything is read
+        expect(statements.map(isUserKeyLock)).toEqual([true, false]);
       },
     );
   });
@@ -601,7 +630,10 @@ describe('EncryptionService', () => {
           steps.push('update');
           return { set: setFloor };
         }),
-        execute: jest.fn().mockResolvedValue({ rows: [] }),
+        execute: jest.fn((query: unknown) => {
+          if (isUserKeyLock(query)) steps.push('lock');
+          return Promise.resolve({ rows: [] });
+        }),
       };
       return { tx, steps, setFloor };
     };
@@ -613,20 +645,21 @@ describe('EncryptionService', () => {
       const result = await service.deleteKey(2);
 
       expect(result).toEqual({ deleted: true, keyVersion: 2 });
-      // The key, the floor on the user row, the user's own device copies,
-      // then the copies other owners shared with the key
-      expect(steps).toEqual(['delete', 'update', 'delete', 'delete']);
+      // The user's key lock, the key, the floor on the user row, the user's
+      // own device copies, then the copies other owners shared with the key
+      expect(steps).toEqual(['lock', 'delete', 'update', 'delete', 'delete']);
       // The floor only ever goes up: deleting an older key after a newer
-      // one must not bring the newer version back.
+      // one must not bring the newer version back. It is raised to the
+      // deleted version itself.
       const [{ keyVersionFloor }] = setFloor.mock.calls[0] as [
-        { keyVersionFloor: { queryChunks: { value?: unknown }[] } },
+        { keyVersionFloor: { queryChunks: unknown[] } },
       ];
-      // The SQL text is in the chunks that hold string arrays; the others
-      // are the column and the parameter.
-      const floorSql = keyVersionFloor.queryChunks
-        .flatMap((chunk) => (Array.isArray(chunk.value) ? chunk.value : []))
-        .join('');
-      expect(floorSql).toContain('GREATEST');
+      expect(sqlText(keyVersionFloor)).toBe('GREATEST(, )');
+      expect(
+        keyVersionFloor.queryChunks.filter(
+          (chunk) => typeof chunk === 'number',
+        ),
+      ).toEqual([2]);
     });
 
     it('fails, so the delete is rolled back, when the version could not be retired', async () => {
@@ -646,6 +679,14 @@ describe('EncryptionService', () => {
 
       await expect(service.deleteKey(9)).rejects.toThrow(NotFoundException);
       expect(tx.update).not.toHaveBeenCalled();
+    });
+
+    it('takes the lock before it looks for the key', async () => {
+      const { tx, steps } = txForDeleteKey([]);
+      mockDbService.rls.mockImplementation(async (cb) => cb(tx));
+
+      await expect(service.deleteKey(9)).rejects.toThrow(NotFoundException);
+      expect(steps).toEqual(['lock', 'delete']);
     });
   });
 

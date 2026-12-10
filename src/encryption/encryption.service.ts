@@ -68,6 +68,8 @@ export class EncryptionService {
         throw new NotFoundException('Plan not found');
       }
 
+      await this.lockUserKeysInTx(tx, userId);
+
       const [existing] = await tx
         .select({ id: userKeys.id })
         .from(userKeys)
@@ -111,13 +113,16 @@ export class EncryptionService {
   /**
    * Register an additional public key for the current user.
    * Requires at least one key to exist (use setupEncryption for the first key).
-   * Uses SELECT ... FOR UPDATE to prevent key_version race conditions.
+   * Holds the user's key lock, so two registrations can't pick the same
+   * version (see lockUserKeysInTx).
    */
   async registerPublicKey(dto: RegisterPublicKeyDto) {
     const userId = this.cls.requireUserId();
 
     return this.db.rls(async (tx) => {
-      // Lock rows and get max version to prevent race conditions
+      await this.lockUserKeysInTx(tx, userId);
+
+      // The user's keys, newest first
       const rows = await tx.execute(
         sql`SELECT key_version FROM user_keys WHERE user_id = ${userId} ORDER BY key_version DESC FOR UPDATE`,
       );
@@ -157,8 +162,35 @@ export class EncryptionService {
   }
 
   /**
+   * Make this transaction the only one adding or deleting this user's keys
+   * until it ends, by locking the user's row.
+   *
+   * - Every writer of `user_keys` calls it first: setup, registration and
+   *   key deletion.
+   * - Locking the key rows is not enough. A registration that waited behind
+   *   another one can't see, or lock, the key the other one added. That key
+   *   could then be deleted and its version given out again before the
+   *   waiting registration inserts.
+   * - `FOR NO KEY UPDATE` leaves inserts that reference the user (plans,
+   *   keys, key copies) unblocked.
+   *
+   * @param tx the caller's RLS transaction; the lock is released when it ends
+   */
+  private async lockUserKeysInTx(
+    tx: DrizzleTransaction,
+    userId: string,
+  ): Promise<void> {
+    await tx.execute(
+      sql`SELECT 1 FROM users WHERE id = ${userId} FOR NO KEY UPDATE`,
+    );
+  }
+
+  /**
    * The version for a user's next key: one more than the highest version the
    * account has had since deleted versions were first recorded.
+   *
+   * The caller holds the user's key lock (lockUserKeysInTx), so the floor
+   * read here can't change before the key is inserted.
    *
    * Device linking names the new device by its key version, and the existing
    * device wraps each plan's key for whatever public key the server lists at
@@ -198,6 +230,8 @@ export class EncryptionService {
     const userId = this.cls.requireUserId();
 
     return this.db.rls(async (tx) => {
+      await this.lockUserKeysInTx(tx, userId);
+
       const deleted = await tx
         .delete(userKeys)
         .where(
