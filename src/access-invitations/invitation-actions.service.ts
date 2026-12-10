@@ -6,7 +6,10 @@ import { EmailService } from '../email/email.service';
 import { EncryptionService } from '../encryption/encryption.service';
 import { PushNotificationsService } from '../push-notifications/push-notifications.service';
 import { AccessLevel } from '../lib/types/cls';
-import { getPlanDisplay } from '../plans/plan-display';
+import {
+  getPlanDisplay,
+  OWNER_FACING_PLAN_COLUMNS,
+} from '../plans/plan-display';
 import {
   plans,
   trustedContacts,
@@ -128,9 +131,7 @@ export class InvitationActionsService {
         id: users.id,
         email: users.email,
         firstName: users.firstName,
-        planType: plans.planType,
-        forName: plans.forName,
-        forCalledName: plans.forCalledName,
+        ...OWNER_FACING_PLAN_COLUMNS,
       })
       .from(plans)
       .innerJoin(users, eq(plans.userId, users.id))
@@ -191,7 +192,7 @@ export class InvitationActionsService {
         if (planSubjectName) {
           message = dekShared
             ? `${contactName} accepted your invitation and now has access to ${planSubjectName}'s plan.`
-            : `${contactName} accepted your invitation to ${planSubjectName}'s plan. Share your encryption key to grant access.`;
+            : `${contactName} accepted your invitation to access ${planSubjectName}'s plan. Share your encryption key to grant access.`;
         } else {
           message = dekShared
             ? `${contactName} accepted your invitation and now has access to your plan.`
@@ -213,7 +214,7 @@ export class InvitationActionsService {
           owner.id,
           'Invitation Declined',
           planSubjectName
-            ? `${contactName} declined your invitation to ${planSubjectName}'s plan.`
+            ? `${contactName} declined your invitation to access ${planSubjectName}'s plan.`
             : `${contactName} declined your invitation.`,
           { type: 'invitation_declined', planId: trustedContact.planId },
         );

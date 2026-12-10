@@ -8,9 +8,14 @@ import {
 import { eq, and, sql, desc } from 'drizzle-orm';
 import { DbService, DrizzleTransaction } from '../db/db.service';
 import { ApiClsService } from '../lib/api-cls.service';
+import { waitForUserRow } from '../lib/wait-for-user';
 import { EmailService } from '../email/email.service';
 import { PushNotificationsService } from '../push-notifications/push-notifications.service';
-import { getPlanDisplay } from '../plans/plan-display';
+import {
+  getPlanDisplay,
+  OWNER_FACING_PLAN_COLUMNS,
+  UNNAMED_OWNER,
+} from '../plans/plan-display';
 import { KmsService } from './kms.service';
 import {
   userKeys,
@@ -30,17 +35,6 @@ import {
   InitiateRecoveryDto,
   SetupEncryptionDto,
 } from './dto';
-
-/**
- * Plan columns needed to name a plan in a notification sent to its owner.
- * Includes the owner's private called name, so never use it for other readers.
- */
-const OWNER_FACING_PLAN_COLUMNS = {
-  planType: plans.planType,
-  forName: plans.forName,
-  forLastName: plans.forLastName,
-  forCalledName: plans.forCalledName,
-};
 
 type OwnerFacingPlanRow = Pick<
   Plan,
@@ -95,6 +89,9 @@ export class EncryptionService {
         throw new NotFoundException('Plan not found');
       }
 
+      // Serialized with a first key registered through registerPublicKey.
+      await this.lockUserKeys(tx, userId);
+
       const [existing] = await tx
         .select({ id: userKeys.id })
         .from(userKeys)
@@ -134,26 +131,48 @@ export class EncryptionService {
   }
 
   /**
-   * Register an additional public key for the current user.
-   * Requires at least one key to exist (use setupEncryption for the first key).
-   * Uses SELECT ... FOR UPDATE to prevent key_version race conditions.
+   * Register a public key for the current user.
+   *
+   * - An account that has keys gets one more, with the next key version
+   *   (SELECT ... FOR UPDATE prevents key_version races).
+   * - An account with no keys can register its first device key here, as
+   *   version 1. That is for a user who owns no plan (someone invited as a
+   *   trusted contact): a plan's owner needs the key to share the plan's DEK
+   *   with them. A user with a plan registers their first key together with
+   *   the plan's first DEK copy, through setupEncryption.
+   *
+   * @throws NotFoundException when a recovery key is sent as the first key
    */
   async registerPublicKey(dto: RegisterPublicKeyDto) {
     const userId = this.cls.requireUserId();
 
     return this.db.rls(async (tx) => {
       // Lock rows and get max version to prevent race conditions
-      const rows = await tx.execute(
+      let rows = await tx.execute(
         sql`SELECT key_version FROM user_keys WHERE user_id = ${userId} ORDER BY key_version DESC FOR UPDATE`,
       );
 
       if (!rows.rows.length) {
-        throw new NotFoundException(
-          'No keys registered. Use POST /encryption/setup first.',
+        if (dto.keyType !== 'device') {
+          throw new NotFoundException(
+            'No keys registered. Register a device key first.',
+          );
+        }
+
+        // First key. There are no rows to lock yet, so parallel first
+        // requests are serialized with an advisory lock, then the keys are
+        // read again. The user row is awaited first (it can lag sign-up),
+        // before the lock, so the wait doesn't hold up other requests.
+        await waitForUserRow(tx, userId);
+        await this.lockUserKeys(tx, userId);
+        rows = await tx.execute(
+          sql`SELECT key_version FROM user_keys WHERE user_id = ${userId} ORDER BY key_version DESC FOR UPDATE`,
         );
       }
 
-      const maxVersion = rows.rows[0].key_version as number;
+      const maxVersion = rows.rows.length
+        ? (rows.rows[0].key_version as number)
+        : 0;
       const nextVersion = maxVersion + 1;
 
       const [key] = await tx
@@ -179,6 +198,20 @@ export class EncryptionService {
 
       return key;
     });
+  }
+
+  /**
+   * Serialize the creation of a user's first key for the rest of the
+   * transaction. Namespaced like the other advisory locks ('plans:<userId>',
+   * 'trusted-contacts:<planId>').
+   */
+  private async lockUserKeys(
+    tx: DrizzleTransaction,
+    userId: string,
+  ): Promise<void> {
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtext(${'user-keys:' + userId}))`,
+    );
   }
 
   /**
@@ -1051,9 +1084,20 @@ export class EncryptionService {
   // Private helpers
   // =========================================================================
 
-  private async getUserForNotification(
-    userId: string,
-  ): Promise<{ email: string; firstName: string } | null> {
+  /**
+   * Load who a notification is to or about.
+   *
+   * @param userId the user to look up
+   * @returns null when the user has no email. Otherwise:
+   *   - `firstName`: for a greeting ("Hi Sam,"); "there" when they have none.
+   *   - `givenFirstName`: the stored first name, null when they have none.
+   *     For text that names the person, where "there" would read wrong.
+   */
+  private async getUserForNotification(userId: string): Promise<{
+    email: string;
+    firstName: string;
+    givenFirstName: string | null;
+  } | null> {
     const user = await this.db.bypassRls(async (tx) => {
       const [u] = await tx
         .select({
@@ -1071,7 +1115,11 @@ export class EncryptionService {
       return null;
     }
 
-    return { email: user.email, firstName: user.firstName ?? 'there' };
+    return {
+      email: user.email,
+      firstName: user.firstName ?? 'there',
+      givenFirstName: user.firstName,
+    };
   }
 
   /**
@@ -1109,18 +1157,23 @@ export class EncryptionService {
     plan: Pick<Plan, 'planType' | 'forName' | 'forLastName'>,
   ): Promise<void> {
     const owner = await this.getUserForNotification(ownerId);
-    const ownerName = owner?.firstName ?? 'Someone';
+    const display = getPlanDisplay({
+      ...plan,
+      ownerFirstName: owner?.givenFirstName,
+    });
+    // Only the first name was passed in, so this is the owner's first name.
+    const ownerName = display.ownerFullName || UNNAMED_OWNER;
 
-    // A dependent plan is named after the person it is about, not its owner
-    const display = getPlanDisplay(plan);
-    const planPersonName = display.isDependent
-      ? display.subjectFirstName
-      : ownerName;
+    // A dependent plan is named after the person it is about, and says who
+    // granted the access. A self plan is named after its owner.
+    const message = display.isDependent
+      ? `${ownerName} gave you access to ${display.subjectFirstName}'s plan.`
+      : `You now have access to ${ownerName}'s plan.`;
 
     await this.pushNotifications.sendToUser(
       recipientId,
       'Plan Access Granted',
-      `You now have access to ${planPersonName}'s plan.`,
+      message,
       { type: 'dek_shared', planId },
     );
   }

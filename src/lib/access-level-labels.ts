@@ -59,6 +59,10 @@ export function describeGrantedAccess(
 /**
  * What a contact is being invited to view, for invitation emails.
  *
+ * The dependent-plan clauses follow "<owner> manages a Legacy Made plan for
+ * <first name> and has invited you to", so the full-view one says "it" for
+ * the plan instead of naming the plan and its subject again.
+ *
  * @param accessLevel the view-only access level being offered
  * @param subjectFirstName dependent plans only: first name of the person the
  *   plan is about. Omit for a self plan.
@@ -74,7 +78,8 @@ export function describeInvitedAccess(
   }
 
   const descriptions: Record<Exclude<AccessLevel, 'full_edit'>, string> = {
-    full_view: `view all information in ${subjectFirstName}'s legacy plan, including important entries, wishes, and messages`,
+    full_view:
+      'view everything in it, including important entries, wishes, and messages',
     limited_view: `view ${subjectFirstName}'s wishes and personal messages`,
   };
   return descriptions[accessLevel];

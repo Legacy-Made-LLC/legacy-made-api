@@ -1,3 +1,22 @@
+import { plans } from '../schema';
+
+/**
+ * Plan columns to select when naming a plan in text sent to its owner. Pass
+ * the row (with the owner's name columns, when needed) to `getPlanDisplay`.
+ *
+ * Includes the owner's private called name, so never select these for text
+ * anyone else will read.
+ */
+export const OWNER_FACING_PLAN_COLUMNS = {
+  planType: plans.planType,
+  forName: plans.forName,
+  forLastName: plans.forLastName,
+  forCalledName: plans.forCalledName,
+};
+
+/** Used in place of a plan owner's name when their account has none. */
+export const UNNAMED_OWNER = 'Someone';
+
 /**
  * Plan and owner columns needed to name a plan in emails and notifications.
  * Every name part may be null, empty or padded with whitespace.
@@ -42,13 +61,18 @@ export interface PlanDisplay {
 }
 
 /**
- * Trims a name part.
+ * Tidies a name part so it prints as one line.
+ *
+ * Plan names are validated on the way in, but owner names come from Clerk and
+ * contact names from older rows, so this is the second line of defense.
  *
  * @param part a name column value
- * @returns the trimmed value, or '' for null, undefined and blank values
+ * @returns the value with every run of whitespace (spaces, tabs, line breaks)
+ *   collapsed to one space and the ends trimmed, or '' for null, undefined
+ *   and blank values
  */
-function clean(part: string | null | undefined): string {
-  return part?.trim() ?? '';
+export function cleanNamePart(part: string | null | undefined): string {
+  return part?.replace(/\s+/g, ' ').trim() ?? '';
 }
 
 /**
@@ -63,14 +87,14 @@ function clean(part: string | null | undefined): string {
  * @returns the names to use, all trimmed
  */
 export function getPlanDisplay(input: PlanDisplayInput): PlanDisplay {
-  const ownerFirstName = clean(input.ownerFirstName);
-  const ownerFullName = [ownerFirstName, clean(input.ownerLastName)]
+  const ownerFirstName = cleanNamePart(input.ownerFirstName);
+  const ownerFullName = [ownerFirstName, cleanNamePart(input.ownerLastName)]
     .filter(Boolean)
     .join(' ');
 
   const subjectNameParts = [
-    clean(input.forName),
-    clean(input.forLastName),
+    cleanNamePart(input.forName),
+    cleanNamePart(input.forLastName),
   ].filter(Boolean);
 
   if (input.planType !== 'dependent' || subjectNameParts.length === 0) {
@@ -91,7 +115,7 @@ export function getPlanDisplay(input: PlanDisplayInput): PlanDisplay {
     ownerFullName,
     subjectFullName: subjectNameParts.join(' '),
     subjectFirstName,
-    ownerFacingName: clean(input.forCalledName) || subjectFirstName,
+    ownerFacingName: cleanNamePart(input.forCalledName) || subjectFirstName,
   };
 }
 

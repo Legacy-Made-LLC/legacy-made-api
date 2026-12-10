@@ -3,6 +3,7 @@ import { ActivityLogService } from '../activity-log/activity-log.service';
 import { DbService } from '../db/db.service';
 import { EmailService } from '../email/email.service';
 import { ApiClsService } from '../lib/api-cls.service';
+import { OWNER_FACING_PLAN_COLUMNS } from '../plans/plan-display';
 import { InvitationTokenService } from '../trusted-contacts/invitation-token.service';
 import { AccessInvitationsService } from './access-invitations.service';
 import { InvitationActionsService } from './invitation-actions.service';
@@ -145,6 +146,97 @@ describe('AccessInvitationsService', () => {
       );
     });
 
+    it('says "Someone" when the owner has no name', async () => {
+      setupDetailsMock({
+        ...baseRow,
+        ownerFirstName: null,
+        ownerLastName: null,
+      });
+
+      const details = await service.getInvitationDetails('token');
+
+      expect(details.ownerName).toBe('Someone');
+    });
+
+    it.each([
+      [{ ownerFirstName: 'Sam', ownerLastName: null }, 'Sam'],
+      [{ ownerFirstName: null, ownerLastName: 'Rivera' }, 'Rivera'],
+      [{ ownerFirstName: ' Sam ', ownerLastName: ' Rivera\n' }, 'Sam Rivera'],
+    ])(
+      'builds the owner name from %j without printing "null"',
+      async (ownerNameColumns, expectedOwnerName) => {
+        setupDetailsMock({ ...baseRow, ...ownerNameColumns });
+
+        const details = await service.getInvitationDetails('token');
+
+        expect(details.ownerName).toBe(expectedOwnerName);
+      },
+    );
+
+    it('trims the name of the person a dependent plan is for', async () => {
+      setupDetailsMock({
+        ...baseRow,
+        planType: 'dependent',
+        forName: '  Linda ',
+        forLastName: '  ',
+      });
+
+      const details = await service.getInvitationDetails('token');
+
+      expect(details.forName).toBe('Linda');
+      expect(details.forLastName).toBeNull();
+    });
+
+    describe('naming the subject by invitation status', () => {
+      const dependentRow = {
+        ...baseRow,
+        planType: 'dependent',
+        forName: 'Linda',
+        forLastName: 'Rivera',
+      };
+
+      it.each(['pending', 'accepted'])(
+        'names the subject while the invitation is %s',
+        async (accessStatus) => {
+          setupDetailsMock({ ...dependentRow, accessStatus });
+
+          const details = await service.getInvitationDetails('token');
+
+          expect(details).toMatchObject({
+            accessStatus,
+            forName: 'Linda',
+            forLastName: 'Rivera',
+          });
+        },
+      );
+
+      // The endpoint is unauthenticated: an old link must not keep naming
+      // the person once the invitation is over.
+      it.each(['declined', 'revoked_by_owner', 'revoked_by_contact'])(
+        'returns null names, keeping the keys, once the invitation is %s',
+        async (accessStatus) => {
+          setupDetailsMock({ ...dependentRow, accessStatus });
+
+          const details = await service.getInvitationDetails('token');
+
+          expect(details).toEqual({
+            id: 'tc-1',
+            planId: 'plan-1',
+            ownerName: 'Sam Rivera',
+            planType: 'dependent',
+            forName: null,
+            forLastName: null,
+            accessLevel: 'full_view',
+            accessTiming: 'immediate',
+            accessStatus,
+            contactEmail: 'dana@test.com',
+            contactFirstName: 'Dana',
+            contactLastName: 'Okafor',
+          });
+        },
+      );
+    });
+
     it("never loads or returns the owner's private fields for the subject", async () => {
       const select = setupDetailsMock({
         ...baseRow,
@@ -176,23 +268,24 @@ describe('AccessInvitationsService', () => {
 
     /** Runs the revoke against a plan whose owner lookup returns `owner`. */
     function setupRevokeMock(owner: Record<string, unknown>) {
+      // Call 1: the caller's trusted contact. Call 2: the plan's owner.
+      const select = jest
+        .fn()
+        .mockReturnValueOnce({
+          from: jest.fn().mockReturnValue({
+            where: jest.fn().mockResolvedValue([acceptedContact]),
+          }),
+        })
+        .mockReturnValueOnce({
+          from: jest.fn().mockReturnValue({
+            innerJoin: jest.fn().mockReturnValue({
+              where: jest.fn().mockResolvedValue([owner]),
+            }),
+          }),
+        });
       mockDbService.bypassRls.mockImplementation(async (cb) => {
         const tx = {
-          // Call 1: the caller's trusted contact. Call 2: the plan's owner.
-          select: jest
-            .fn()
-            .mockReturnValueOnce({
-              from: jest.fn().mockReturnValue({
-                where: jest.fn().mockResolvedValue([acceptedContact]),
-              }),
-            })
-            .mockReturnValueOnce({
-              from: jest.fn().mockReturnValue({
-                innerJoin: jest.fn().mockReturnValue({
-                  where: jest.fn().mockResolvedValue([owner]),
-                }),
-              }),
-            }),
+          select,
           update: jest.fn().mockReturnValue({
             set: jest.fn().mockReturnValue({ where: jest.fn() }),
           }),
@@ -200,6 +293,7 @@ describe('AccessInvitationsService', () => {
         };
         return cb(tx);
       });
+      return select;
     }
 
     const selfPlanOwner = {
@@ -207,6 +301,7 @@ describe('AccessInvitationsService', () => {
       firstName: 'Sam',
       planType: 'self',
       forName: null,
+      forLastName: null,
       forCalledName: null,
     };
 
@@ -254,6 +349,26 @@ describe('AccessInvitationsService', () => {
 
       expect(mockEmailService.sendAccessRevokedByContact).toHaveBeenCalledWith(
         expect.objectContaining({ planSubjectName: 'Linda' }),
+      );
+    });
+
+    it('names a dependent plan that has only a last name', async () => {
+      const select = setupRevokeMock({
+        ...selfPlanOwner,
+        planType: 'dependent',
+        forName: null,
+        forLastName: 'Rivera',
+      });
+
+      await service.revokeOwnAccess('plan-1');
+
+      expect(mockEmailService.sendAccessRevokedByContact).toHaveBeenCalledWith(
+        expect.objectContaining({ planSubjectName: 'Rivera' }),
+      );
+      // Call 2 is the owner lookup; it loads the shared naming columns.
+      const [ownerColumns] = select.mock.calls[1] as [Record<string, unknown>];
+      expect(ownerColumns).toEqual(
+        expect.objectContaining(OWNER_FACING_PLAN_COLUMNS),
       );
     });
   });

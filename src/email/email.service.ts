@@ -37,6 +37,11 @@ interface OwnerPlanEmailData {
    * Dependent plans only: what the owner calls the person the plan is about
    * (the called name, else the first name). Omit for a self plan, where the
    * email says "your". Only ever sent to the owner.
+   *
+   * The security alerts (key recovery, recovery turned on or off) name the
+   * plan in the body only. Their subject lines are the same for every plan:
+   * the called name is text the owner can edit, and it doesn't belong in a
+   * security alert's subject.
    */
   planSubjectName?: string;
 }
@@ -141,7 +146,7 @@ export class EmailService {
           }),
         );
         subject = dependentSubject
-          ? `${ownerName} named you a trusted contact for ${dependentSubject.fullName}'s legacy plan`
+          ? `${ownerName} designated you as a trusted contact for ${dependentSubject.fullName}'s legacy plan`
           : `You've been designated as a trusted contact for ${ownerName}'s legacy plan`;
       } else if (data.accessLevel === 'full_edit') {
         // Immediate edit access
@@ -308,9 +313,8 @@ export class EmailService {
         from: this.fromUpdates,
         replyTo: this.supportEmail,
         to: data.to,
-        subject: data.planSubjectName
-          ? `Key recovery performed for ${data.planSubjectName}'s Legacy Made plan`
-          : 'Key recovery performed on your Legacy Made account',
+        // Static for every plan; see OwnerPlanEmailData.planSubjectName.
+        subject: 'Key recovery performed on your Legacy Made account',
         html: emailHtml,
       });
 
@@ -344,9 +348,8 @@ export class EmailService {
         from: this.fromUpdates,
         replyTo: this.supportEmail,
         to: data.to,
-        subject: data.planSubjectName
-          ? `Legacy Made recovery has been turned on for ${data.planSubjectName}'s plan`
-          : 'Legacy Made recovery has been turned on',
+        // Static for every plan; see OwnerPlanEmailData.planSubjectName.
+        subject: 'Legacy Made recovery has been turned on',
         html: emailHtml,
       });
 
@@ -380,9 +383,8 @@ export class EmailService {
         from: this.fromUpdates,
         replyTo: this.supportEmail,
         to: data.to,
-        subject: data.planSubjectName
-          ? `Legacy Made recovery has been turned off for ${data.planSubjectName}'s plan`
-          : 'Legacy Made recovery has been turned off',
+        // Static for every plan; see OwnerPlanEmailData.planSubjectName.
+        subject: 'Legacy Made recovery has been turned off',
         html: emailHtml,
       });
 

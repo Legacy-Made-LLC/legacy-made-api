@@ -3,6 +3,7 @@ import { ActivityLogService } from '../activity-log/activity-log.service';
 import { DrizzleTransaction } from '../db/db.service';
 import { EmailService } from '../email/email.service';
 import { EncryptionService } from '../encryption/encryption.service';
+import { OWNER_FACING_PLAN_COLUMNS } from '../plans/plan-display';
 import { PushNotificationsService } from '../push-notifications/push-notifications.service';
 import { TrustedContact } from '../schema';
 import { InvitationActionsService } from './invitation-actions.service';
@@ -50,6 +51,7 @@ describe('InvitationActionsService', () => {
     firstName: 'Sam',
     planType: 'self',
     forName: null,
+    forLastName: null,
     forCalledName: null,
   };
 
@@ -59,6 +61,9 @@ describe('InvitationActionsService', () => {
     forName: 'Linda',
     forCalledName: 'Mom',
   };
+
+  /** `select` mock of the transaction buildTx made last. */
+  let lastSelect: jest.Mock;
 
   /**
    * Builds a transaction for one accept or decline.
@@ -93,6 +98,7 @@ describe('InvitationActionsService', () => {
     const select = jest.fn();
     if (opts.accepting) select.mockReturnValueOnce(dekLookup);
     select.mockReturnValueOnce(ownerLookup);
+    lastSelect = select;
 
     const tx = {
       select,
@@ -203,7 +209,7 @@ describe('InvitationActionsService', () => {
       expect(mockPushNotificationsService.sendToUser).toHaveBeenCalledWith(
         'owner-1',
         'Invitation Accepted',
-        "Dana Okafor accepted your invitation to Mom's plan. Share your encryption key to grant access.",
+        "Dana Okafor accepted your invitation to access Mom's plan. Share your encryption key to grant access.",
         { type: 'invitation_accepted', planId: 'plan-1', dekShared: false },
       );
     });
@@ -218,6 +224,51 @@ describe('InvitationActionsService', () => {
 
       expect(mockEmailService.sendAccessAccepted).toHaveBeenCalledWith(
         expect.objectContaining({ planSubjectName: 'Linda' }),
+      );
+    });
+  });
+
+  describe('plan columns loaded for the owner', () => {
+    const lastNameOnlyOwner = {
+      ...dependentPlanOwner,
+      forName: null,
+      forLastName: 'Rivera',
+      forCalledName: null,
+    };
+
+    it('loads the same naming columns as every other owner-facing text', async () => {
+      const tx = buildTx(dependentPlanOwner, { accepting: false });
+
+      await service.performDecline(tx, trustedContact);
+
+      const [selectedColumns] = lastSelect.mock.calls.at(-1) as [
+        Record<string, unknown>,
+      ];
+      expect(selectedColumns).toEqual(
+        expect.objectContaining(OWNER_FACING_PLAN_COLUMNS),
+      );
+    });
+
+    it('names a dependent plan that has only a last name when accepting', async () => {
+      const tx = buildTx(lastNameOnlyOwner, { accepting: true });
+
+      await service.performAccept(tx, trustedContact, 'user-1');
+
+      expect(mockEmailService.sendAccessAccepted).toHaveBeenCalledWith(
+        expect.objectContaining({ planSubjectName: 'Rivera' }),
+      );
+    });
+
+    it('names a dependent plan that has only a last name when declining', async () => {
+      const tx = buildTx(lastNameOnlyOwner, { accepting: false });
+
+      await service.performDecline(tx, trustedContact);
+
+      expect(mockPushNotificationsService.sendToUser).toHaveBeenCalledWith(
+        'owner-1',
+        'Invitation Declined',
+        "Dana Okafor declined your invitation to access Rivera's plan.",
+        { type: 'invitation_declined', planId: 'plan-1' },
       );
     });
   });
@@ -257,7 +308,7 @@ describe('InvitationActionsService', () => {
       expect(mockPushNotificationsService.sendToUser).toHaveBeenCalledWith(
         'owner-1',
         'Invitation Declined',
-        "Dana Okafor declined your invitation to Mom's plan.",
+        "Dana Okafor declined your invitation to access Mom's plan.",
         { type: 'invitation_declined', planId: 'plan-1' },
       );
     });

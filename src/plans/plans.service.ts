@@ -1,18 +1,18 @@
-import pRetry from '@n8n/p-retry';
 import {
   BadRequestException,
   ConflictException,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { and, asc, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { DbService, DrizzleTransaction } from '../db/db.service';
 import { EntitlementsService } from '../entitlements/entitlements.service';
 import { ApiClsService } from '../lib/api-cls.service';
+import { waitForUserRow } from '../lib/wait-for-user';
 import { encryptedDeks, Plan, plans, userKeys, users } from '../schema';
 import { CreatePlanDto, PlanDekCopyDto } from './dto/create-plan.dto';
 import { UpdatePlanDto } from './dto/update-plan.dto';
-import { SignupIntent } from './plans.constants';
+import { oldestPlanFirst, SignupIntent } from './plans.constants';
 
 /** Columns that describe the subject of a dependent plan. */
 const SUBJECT_FIELDS = [
@@ -36,7 +36,17 @@ export class PlansService {
    * @returns their own (self) plan first, then the rest oldest first
    */
   async findAll(): Promise<Plan[]> {
-    return this.db.rls((tx) => this.findOwnedInTx(tx));
+    const userId = this.cls.requireUserId();
+    return this.db.rls((tx) =>
+      tx
+        .select()
+        .from(plans)
+        .where(eq(plans.userId, userId))
+        .orderBy(
+          sql`CASE WHEN ${plans.planType} = 'self' THEN 0 ELSE 1 END`,
+          ...oldestPlanFirst(),
+        ),
+    );
   }
 
   /**
@@ -46,23 +56,32 @@ export class PlansService {
    * Always the user's oldest plan, never "their own plan first": those app
    * versions keep one plan key per device, so the answer must not move to
    * another plan when the user adds one from a newer app.
+   *
+   * Nearly every call finds a plan, so the per-user lock is only taken when
+   * the first read finds none.
    */
   async getOrCreate(): Promise<Plan> {
     return this.db.rls(async (tx) => {
-      await this.lockUserPlans(tx);
-
-      const [oldestPlan] = await tx
-        .select()
-        .from(plans)
-        .orderBy(asc(plans.createdAt))
-        .limit(1);
-      if (oldestPlan) {
-        return oldestPlan;
+      // Step 1: the usual case. The plan exists; no lock needed to read it.
+      const existingPlan = await this.findOldestPlanInTx(tx);
+      if (existingPlan) {
+        return existingPlan;
       }
 
+      // Step 2: no plan yet. Wait for the user row before taking the lock, so
+      // the wait doesn't hold up the user's other requests.
       await this.waitForUser(tx);
+      await this.lockUserPlans(tx);
 
-      // Create new plan for user (RLS validates userId matches current user)
+      // Step 3: read again under the lock. A concurrent first request may
+      // have created the plan while this one waited.
+      const planCreatedMeanwhile = await this.findOldestPlanInTx(tx);
+      if (planCreatedMeanwhile) {
+        return planCreatedMeanwhile;
+      }
+
+      // Step 4: create the user's own plan (user_id defaults to the current
+      // user, and RLS rejects any other).
       const [newPlan] = await tx.insert(plans).values({}).returning();
       await this.recordSignupIntent(tx, 'self');
 
@@ -77,10 +96,13 @@ export class PlansService {
    * - One self plan per account.
    * - The first plan is always allowed; more need a free `family_profiles`
    *   slot on the user's tier.
-   * - A user who already has device keys must send the new plan's DEK wrapped
-   *   for each of them, so a plan never exists that one of their devices
-   *   can't unlock. A user with no keys yet sends none and runs
-   *   POST /encryption/setup next.
+   * - A user with active device keys must send the new plan's DEK wrapped for
+   *   each of them, so the plan starts with a copy for every one of those
+   *   devices.
+   * - A user with no active device key sends none. The plan is created without
+   *   a key and the client sets one up afterwards: POST /encryption/setup for
+   *   an account with no keys at all, otherwise POST /encryption/keys for this
+   *   device and then POST /encryption/deks.
    *
    * @throws ConflictException when a second self plan is requested
    * @throws EntitlementException when the plan limit is reached
@@ -92,15 +114,17 @@ export class PlansService {
     const { deks, ...planFields } = dto;
 
     return this.db.rls(async (tx) => {
-      await this.lockUserPlans(tx);
+      // Wait for the user row before taking the lock, so the wait doesn't
+      // hold up the user's other requests.
       const user = await this.waitForUser(tx);
+      await this.lockUserPlans(tx);
 
       // Step 1: one self plan per account.
       if (planFields.planType === 'self') {
         const [selfPlan] = await tx
           .select({ id: plans.id })
           .from(plans)
-          .where(eq(plans.planType, 'self'));
+          .where(and(eq(plans.userId, userId), eq(plans.planType, 'self')));
         if (selfPlan) {
           throw new ConflictException('You already have your own plan');
         }
@@ -145,58 +169,79 @@ export class PlansService {
 
   /**
    * Update a plan's nickname or the details of who it's for. Owner only
-   * (enforced by RLS).
+   * (the queries filter by owner, and RLS enforces it too).
+   *
+   * On a self plan the subject fields are always empty: a value for one is
+   * refused, and a null for one (clearing what is already empty) is ignored.
    *
    * @throws NotFoundException when the user doesn't own the plan
-   * @throws BadRequestException when subject fields are sent for a self plan,
+   * @throws BadRequestException when a subject value is sent for a self plan,
    *   or forEmail is the user's own address
    */
   async update(planId: string, dto: UpdatePlanDto): Promise<Plan> {
+    const userId = this.cls.requireUserId();
+    const ownsPlan = and(eq(plans.id, planId), eq(plans.userId, userId));
+
     return this.db.rls(async (tx) => {
-      const [plan] = await tx.select().from(plans).where(eq(plans.id, planId));
+      const [plan] = await tx.select().from(plans).where(ownsPlan);
 
       if (!plan) {
         throw new NotFoundException('Plan not found');
       }
 
-      // Nothing to change: Drizzle rejects an empty SET.
-      if (Object.values(dto).every((value) => value === undefined)) {
+      // Step 1: on a self plan, refuse subject values and drop subject nulls.
+      const changes: UpdatePlanDto = { ...dto };
+      if (plan.planType === 'self') {
+        const setsSubject = SUBJECT_FIELDS.some((field) => dto[field] != null);
+        if (setsSubject) {
+          throw new BadRequestException(
+            "Your own plan can't have details for another person",
+          );
+        }
+        for (const field of SUBJECT_FIELDS) {
+          delete changes[field];
+        }
+      }
+
+      // Step 2: nothing to change. Drizzle rejects an empty SET.
+      if (Object.values(changes).every((value) => value === undefined)) {
         return plan;
       }
 
-      const changesSubject = SUBJECT_FIELDS.some(
-        (field) => dto[field] !== undefined,
-      );
-      if (changesSubject && plan.planType === 'self') {
-        throw new BadRequestException(
-          "Your own plan can't have details for another person",
-        );
-      }
-
-      if (dto.forEmail) {
-        const [user] = await tx.select({ email: users.email }).from(users);
-        this.assertNotOwnEmail(dto.forEmail, user?.email);
+      // Step 3: field checks that need the database.
+      if (changes.forEmail) {
+        const [user] = await tx
+          .select({ email: users.email })
+          .from(users)
+          .where(eq(users.id, userId));
+        this.assertNotOwnEmail(changes.forEmail, user?.email);
       }
 
       const [updated] = await tx
         .update(plans)
-        .set(dto)
-        .where(eq(plans.id, planId))
+        .set(changes)
+        .where(ownsPlan)
         .returning();
 
       return updated;
     });
   }
 
-  /** The current user's plans (RLS scopes the query), self plan first. */
-  private findOwnedInTx(tx: DrizzleTransaction): Promise<Plan[]> {
-    return tx
+  /**
+   * The current user's oldest plan: the one GET /plans/me returns.
+   * @returns the plan, or undefined when the user owns none
+   */
+  private async findOldestPlanInTx(
+    tx: DrizzleTransaction,
+  ): Promise<Plan | undefined> {
+    const userId = this.cls.requireUserId();
+    const [oldestPlan] = await tx
       .select()
       .from(plans)
-      .orderBy(
-        sql`CASE WHEN ${plans.planType} = 'self' THEN 0 ELSE 1 END`,
-        asc(plans.createdAt),
-      );
+      .where(eq(plans.userId, userId))
+      .orderBy(...oldestPlanFirst())
+      .limit(1);
+    return oldestPlan;
   }
 
   /**
@@ -215,27 +260,10 @@ export class PlansService {
    * yet, because the Clerk webhook that inserts it can lag the first request.
    * @returns the user's id and email
    */
-  private async waitForUser(
+  private waitForUser(
     tx: DrizzleTransaction,
   ): Promise<{ id: string; email: string | null }> {
-    const userCheck = async () => {
-      // RLS policy on users table only allows seeing own record
-      const [user] = await tx
-        .select({ id: users.id, email: users.email })
-        .from(users)
-        .limit(1);
-      if (!user) {
-        throw new Error('User not found');
-      }
-      return user;
-    };
-
-    return pRetry(userCheck, {
-      retries: 5,
-      factor: 2,
-      minTimeout: 1000,
-      maxTimeout: 10000,
-    });
+    return waitForUserRow(tx, this.cls.requireUserId());
   }
 
   /** Store why the user signed up, the first time they get a plan. */
@@ -268,30 +296,39 @@ export class PlansService {
   /**
    * Check the DEK copies sent with a new plan against the user's device keys.
    *
-   * - No active device key yet (first plan, before POST /encryption/setup):
-   *   no copies may be sent, because there is no key for them to match.
+   * - No active device key: no copies may be sent, because there is no key
+   *   for them to match. The error says what to do next, which depends on
+   *   whether the account has any key at all (POST /encryption/setup answers
+   *   409 once it does).
    * - Otherwise: exactly one copy for each active device key.
+   *
+   * @param deks - the copies sent with the request; an empty array is the
+   *   same as none
+   * @throws BadRequestException when the copies don't match the keys
    */
   private async assertDekCopiesMatchKeys(
     tx: DrizzleTransaction,
     userId: string,
     deks: PlanDekCopyDto[] | undefined,
   ): Promise<void> {
-    const deviceKeys = await tx
-      .select({ keyVersion: userKeys.keyVersion })
+    const accountKeys = await tx
+      .select({
+        keyVersion: userKeys.keyVersion,
+        keyType: userKeys.keyType,
+        isActive: userKeys.isActive,
+      })
       .from(userKeys)
-      .where(
-        and(
-          eq(userKeys.userId, userId),
-          eq(userKeys.isActive, true),
-          eq(userKeys.keyType, 'device'),
-        ),
-      );
+      .where(eq(userKeys.userId, userId));
+    const deviceKeys = accountKeys.filter(
+      (key) => key.isActive && key.keyType === 'device',
+    );
 
     if (deviceKeys.length === 0) {
       if (deks?.length) {
         throw new BadRequestException(
-          'Encryption is not set up yet. Create the plan without deks, then call POST /encryption/setup.',
+          accountKeys.length === 0
+            ? "deks: encryption isn't set up on this account yet. Create the plan without deks, then call POST /encryption/setup for it."
+            : "deks: this account has no active device key. Register this device's key with POST /encryption/keys first, or create the plan without deks.",
         );
       }
       return;

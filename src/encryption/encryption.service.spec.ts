@@ -397,6 +397,87 @@ describe('EncryptionService', () => {
   });
 
   // =========================================================================
+  // registerPublicKey
+  // =========================================================================
+
+  describe('registerPublicKey', () => {
+    /**
+     * A transaction whose `execute` answers in order: each entry is the rows
+     * of one statement (key-version reads and the advisory lock).
+     */
+    const txWithExecuteResults = (results: unknown[][]) => {
+      const execute = jest.fn();
+      for (const rows of results) {
+        execute.mockResolvedValueOnce({ rows });
+      }
+      const values = jest.fn().mockReturnValue({
+        returning: jest.fn().mockResolvedValue([{ keyVersion: 0 }]),
+      });
+      return {
+        execute,
+        values,
+        // The user row read by waitForUserRow
+        select: jest.fn().mockReturnValue({
+          from: jest.fn().mockReturnValue({
+            where: jest.fn().mockReturnValue({
+              limit: jest.fn().mockResolvedValue([{ id: 'user-1' }]),
+            }),
+          }),
+        }),
+        insert: jest.fn().mockReturnValue({ values }),
+      };
+    };
+
+    it('gives an account with keys the next key version', async () => {
+      const tx = txWithExecuteResults([[{ key_version: 2 }]]);
+      mockDbService.rls.mockImplementation(async (cb) => cb(tx));
+
+      await service.registerPublicKey({ publicKey: 'pk', keyType: 'device' });
+
+      expect(tx.values).toHaveBeenCalledWith(
+        expect.objectContaining({ keyVersion: 3, keyType: 'device' }),
+      );
+      // One read of the key versions, no advisory lock
+      expect(tx.execute).toHaveBeenCalledTimes(1);
+    });
+
+    it('registers a first device key as version 1, under the user lock', async () => {
+      // Read (no keys) → advisory lock → read again (still none)
+      const tx = txWithExecuteResults([[], [], []]);
+      mockDbService.rls.mockImplementation(async (cb) => cb(tx));
+
+      await service.registerPublicKey({ publicKey: 'pk', keyType: 'device' });
+
+      expect(tx.execute).toHaveBeenCalledTimes(3);
+      expect(tx.values).toHaveBeenCalledWith(
+        expect.objectContaining({ keyVersion: 1, keyType: 'device' }),
+      );
+    });
+
+    it('uses the next version when another first key won the race', async () => {
+      // Read (no keys) → advisory lock → read again (a key exists now)
+      const tx = txWithExecuteResults([[], [], [{ key_version: 1 }]]);
+      mockDbService.rls.mockImplementation(async (cb) => cb(tx));
+
+      await service.registerPublicKey({ publicKey: 'pk', keyType: 'device' });
+
+      expect(tx.values).toHaveBeenCalledWith(
+        expect.objectContaining({ keyVersion: 2 }),
+      );
+    });
+
+    it('refuses a recovery key as the first key', async () => {
+      const tx = txWithExecuteResults([[]]);
+      mockDbService.rls.mockImplementation(async (cb) => cb(tx));
+
+      await expect(
+        service.registerPublicKey({ publicKey: 'pk', keyType: 'recovery' }),
+      ).rejects.toThrow(NotFoundException);
+      expect(tx.insert).not.toHaveBeenCalled();
+    });
+  });
+
+  // =========================================================================
   // setupEncryption
   // =========================================================================
 
@@ -414,6 +495,8 @@ describe('EncryptionService', () => {
 
       mockDbService.rls.mockImplementation(async (cb) => {
         const tx = {
+          // The per-user lock taken before the key check
+          execute: jest.fn().mockResolvedValue({ rows: [] }),
           // Call 1: plan ownership check → found
           // Call 2: existing key check → not found
           select: jest
@@ -465,6 +548,8 @@ describe('EncryptionService', () => {
     it('should throw ConflictException if keys already exist', async () => {
       mockDbService.rls.mockImplementation(async (cb) => {
         const tx = {
+          // The per-user lock taken before the key check
+          execute: jest.fn().mockResolvedValue({ rows: [] }),
           // Call 1: plan ownership → found
           // Call 2: existing key check → already exists
           select: jest
@@ -838,14 +923,17 @@ describe('EncryptionService', () => {
       forCalledName: 'Mom',
     };
 
-    /** Makes the notification's user lookup return the plan's owner. */
-    function mockOwnerLookup() {
+    /**
+     * Makes the notification's user lookup return the plan's owner.
+     * @param firstName the owner's first name; null for an account with none
+     */
+    function mockOwnerLookup(firstName: string | null = 'Sam') {
       mockDbService.bypassRls.mockImplementation(async (cb) => {
         const tx = {
           select: jest
             .fn()
             .mockReturnValue(
-              mockSelectChain([{ email: 'sam@test.com', firstName: 'Sam' }]),
+              mockSelectChain([{ email: 'sam@test.com', firstName }]),
             ),
         };
         return cb(tx);
@@ -984,8 +1072,14 @@ describe('EncryptionService', () => {
         newPublicKey: 'new-public-key',
       };
 
-      /** Runs initiateRecovery; the plan lookup in the transaction returns `plan`. */
-      async function initiateRecoveryFor(plan: Record<string, unknown>) {
+      /**
+       * Runs initiateRecovery; the plan lookup in the transaction returns `plan`.
+       * @param ownerFirstName the owner's first name; null for none
+       */
+      async function initiateRecoveryFor(
+        plan: Record<string, unknown>,
+        ownerFirstName: string | null = 'Sam',
+      ) {
         mockKmsService.decryptDek.mockResolvedValue(Buffer.from('dek'));
         mockDbService.rls
           // 1st: log initiation, fetch the escrow DEK, then the plan's name
@@ -1004,7 +1098,7 @@ describe('EncryptionService', () => {
           .mockImplementationOnce(async (cb) =>
             cb({ insert: jest.fn().mockReturnValue({ values: jest.fn() }) }),
           );
-        mockOwnerLookup();
+        mockOwnerLookup(ownerFirstName);
 
         const result = await service.initiateRecovery(dto);
         await flushPromises();
@@ -1023,6 +1117,14 @@ describe('EncryptionService', () => {
             firstName: 'Sam',
             planSubjectName: undefined,
           }),
+        );
+      });
+
+      it('still greets an owner with no first name as "there"', async () => {
+        await initiateRecoveryFor(selfPlan, null);
+
+        expect(mockEmailService.sendRecoveryNotification).toHaveBeenCalledWith(
+          expect.objectContaining({ firstName: 'there' }),
         );
       });
 
@@ -1058,8 +1160,12 @@ describe('EncryptionService', () => {
       /**
        * Shares a contact DEK for `plan` and returns the columns the plan
        * lookup selected.
+       * @param ownerFirstName the owner's first name; null for none
        */
-      async function shareDekFor(plan: Record<string, unknown>) {
+      async function shareDekFor(
+        plan: Record<string, unknown>,
+        ownerFirstName: string | null = 'Sam',
+      ) {
         const select = jest
           .fn()
           // Call 1: plan ownership check. Call 2: trusted contact check.
@@ -1083,7 +1189,7 @@ describe('EncryptionService', () => {
             }),
           }),
         );
-        mockOwnerLookup();
+        mockOwnerLookup(ownerFirstName);
 
         await service.storeEncryptedDek(dto);
         await flushPromises();
@@ -1103,13 +1209,39 @@ describe('EncryptionService', () => {
         );
       });
 
-      it('names the person a dependent plan is for, not the owner', async () => {
+      it('says who gave access to a dependent plan, and whose plan it is', async () => {
         await shareDekFor(dependentPlan);
 
         expect(mockPushNotificationsService.sendToUser).toHaveBeenCalledWith(
           'contact-user',
           'Plan Access Granted',
-          "You now have access to Linda's plan.",
+          "Sam gave you access to Linda's plan.",
+          { type: 'dek_shared', planId: 'plan-123' },
+        );
+      });
+
+      it.each([[null], [''], ['  ']])(
+        'says "Someone" for a self plan whose owner has the first name %j',
+        async (ownerFirstName) => {
+          await shareDekFor(selfPlan, ownerFirstName);
+
+          // Never "there's plan": "there" is only for greetings.
+          expect(mockPushNotificationsService.sendToUser).toHaveBeenCalledWith(
+            'contact-user',
+            'Plan Access Granted',
+            "You now have access to Someone's plan.",
+            { type: 'dek_shared', planId: 'plan-123' },
+          );
+        },
+      );
+
+      it('says "Someone" for a dependent plan whose owner has no first name', async () => {
+        await shareDekFor(dependentPlan, null);
+
+        expect(mockPushNotificationsService.sendToUser).toHaveBeenCalledWith(
+          'contact-user',
+          'Plan Access Granted',
+          "Someone gave you access to Linda's plan.",
           { type: 'dek_shared', planId: 'plan-123' },
         );
       });

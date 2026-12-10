@@ -19,9 +19,8 @@ export const EscrowRevokedEmail = ({
   supportEmail,
   planSubjectName,
 }: EscrowRevokedEmailProps) => {
-  const scope = planSubjectName
-    ? `${planSubjectName}'s Legacy Made plan`
-    : 'your account';
+  // "Legacy Made" is already in "Legacy Made recovery" right before this.
+  const scope = planSubjectName ? `${planSubjectName}'s plan` : 'your account';
   const planPossessive = planSubjectName ? `${planSubjectName}'s` : 'your';
 
   return (

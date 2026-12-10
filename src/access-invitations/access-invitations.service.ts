@@ -9,8 +9,14 @@ import { and, eq } from 'drizzle-orm';
 import { ActivityLogService } from '../activity-log/activity-log.service';
 import { DbService, DrizzleTransaction } from '../db/db.service';
 import { EmailService } from '../email/email.service';
+import { ACTIVE_TRUSTED_CONTACT_STATUSES } from '../entitlements/entitlements.config';
 import { ApiClsService } from '../lib/api-cls.service';
-import { getPlanDisplay } from '../plans/plan-display';
+import {
+  cleanNamePart,
+  getPlanDisplay,
+  OWNER_FACING_PLAN_COLUMNS,
+  UNNAMED_OWNER,
+} from '../plans/plan-display';
 import {
   plans,
   trustedContacts,
@@ -27,12 +33,19 @@ import { InvitationActionsService } from './invitation-actions.service';
 export interface InvitationDetails {
   id: string;
   planId: string;
+  /** The owner's "First Last", or "Someone" when their account has no name. */
   ownerName: string;
   /** 'self' (the plan is about its owner) or 'dependent'. */
   planType: string;
-  /** Dependent plans: first name of the person the plan is about. Else null. */
+  /**
+   * Dependent plans: first name of the person the plan is about. Null for a
+   * self plan, and once the invitation is no longer pending or accepted.
+   */
   forName: string | null;
-  /** Dependent plans: that person's last name, when the owner gave one. */
+  /**
+   * Dependent plans: that person's last name, when the owner gave one. Null
+   * under the same conditions as `forName`.
+   */
   forLastName: string | null;
   accessLevel: string;
   accessTiming: string;
@@ -56,7 +69,14 @@ export class AccessInvitationsService {
   ) {}
 
   /**
-   * Get invitation details from token (public endpoint, no auth required)
+   * Get invitation details from token (public endpoint, no auth required).
+   *
+   * Anyone holding the link can call this, so it names the plan's subject
+   * only while the invitation is pending or accepted.
+   *
+   * @param token the signed invitation token from the link
+   * @throws NotFoundException when the invitation no longer exists
+   * @throws UnauthorizedException when the token doesn't match the invitation
    */
   async getInvitationDetails(token: string): Promise<InvitationDetails> {
     // Verify and decode the token
@@ -94,13 +114,24 @@ export class AccessInvitationsService {
         throw new UnauthorizedException('Invalid invitation token');
       }
 
+      // Step 1: the owner's name. Either part may be null.
+      const ownerName = getPlanDisplay(result).ownerFullName || UNNAMED_OWNER;
+
+      // Step 2: the subject's name, only while the invitation is live
+      // (pending or accepted). After a decline or a revoke the link stops
+      // naming them.
+      const liveStatuses: readonly string[] = ACTIVE_TRUSTED_CONTACT_STATUSES;
+      const namesSubject = liveStatuses.includes(result.accessStatus);
+
       return {
         id: result.id,
         planId: result.planId,
-        ownerName: `${result.ownerFirstName} ${result.ownerLastName}`.trim(),
+        ownerName,
         planType: result.planType,
-        forName: result.forName,
-        forLastName: result.forLastName,
+        forName: namesSubject ? cleanNamePart(result.forName) || null : null,
+        forLastName: namesSubject
+          ? cleanNamePart(result.forLastName) || null
+          : null,
         accessLevel: result.accessLevel,
         accessTiming: result.accessTiming,
         accessStatus: result.accessStatus,
@@ -220,9 +251,7 @@ export class AccessInvitationsService {
         .select({
           email: users.email,
           firstName: users.firstName,
-          planType: plans.planType,
-          forName: plans.forName,
-          forCalledName: plans.forCalledName,
+          ...OWNER_FACING_PLAN_COLUMNS,
         })
         .from(plans)
         .innerJoin(users, eq(plans.userId, users.id))

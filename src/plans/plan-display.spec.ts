@@ -140,6 +140,38 @@ describe('getPlanDisplay', () => {
       });
     });
 
+    it('collapses line breaks, tabs and repeated spaces to one space', () => {
+      expect(
+        getPlanDisplay({
+          planType: 'dependent',
+          forName: 'Mary\nAnn',
+          forLastName: 'Rivera\r\n\tLopez',
+          forCalledName: 'Mom \n ',
+          ownerFirstName: '\tSam   Lee',
+          ownerLastName: 'Rivera\n\nYour account is locked',
+        }),
+      ).toEqual({
+        isDependent: true,
+        ownerFullName: 'Sam Lee Rivera Your account is locked',
+        subjectFullName: 'Mary Ann Rivera Lopez',
+        subjectFirstName: 'Mary Ann',
+        ownerFacingName: 'Mom',
+      });
+    });
+
+    it('treats a name of only line breaks as missing', () => {
+      const display = getPlanDisplay({
+        planType: 'dependent',
+        forName: '\n\t ',
+        forLastName: '\r\n',
+        ownerFirstName: 'Sam',
+        ownerLastName: '\n',
+      });
+
+      expect(display.isDependent).toBe(false);
+      expect(display.ownerFullName).toBe('Sam');
+    });
+
     it('keeps the called name out of the names shown to other people', () => {
       const display = getPlanDisplay({
         planType: 'dependent',

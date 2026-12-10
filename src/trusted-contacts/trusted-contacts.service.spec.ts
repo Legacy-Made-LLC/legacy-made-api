@@ -1,9 +1,14 @@
+import { BadRequestException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
+import { SQL } from 'drizzle-orm';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import { ActivityLogService } from '../activity-log/activity-log.service';
 import { ApiConfigService } from '../config/api-config.service';
 import { DbService } from '../db/db.service';
 import { EmailService } from '../email/email.service';
 import { EncryptionService } from '../encryption/encryption.service';
+import { EntitlementException } from '../entitlements/entitlements.exception';
+import { EntitlementsService } from '../entitlements/entitlements.service';
 import { PushNotificationsService } from '../push-notifications/push-notifications.service';
 import { InvitationTokenService } from './invitation-token.service';
 import { TrustedContactsService } from './trusted-contacts.service';
@@ -35,6 +40,10 @@ describe('TrustedContactsService', () => {
 
   const mockPushNotificationsService = {
     sendToUser: jest.fn(),
+  };
+
+  const mockEntitlementsService = {
+    requireQuotaInTx: jest.fn(),
   };
 
   beforeEach(async () => {
@@ -73,11 +82,16 @@ describe('TrustedContactsService', () => {
           provide: ApiConfigService,
           useValue: { get: jest.fn(() => 'https://app.test.com') },
         },
+        { provide: EntitlementsService, useValue: mockEntitlementsService },
       ],
     }).compile();
 
     service = module.get<TrustedContactsService>(TrustedContactsService);
     jest.clearAllMocks();
+    // clearAllMocks keeps implementations; a test may have made this reject.
+    mockEntitlementsService.requireQuotaInTx
+      .mockReset()
+      .mockResolvedValue(undefined);
   });
 
   it('should be defined', () => {
@@ -118,8 +132,24 @@ describe('TrustedContactsService', () => {
       accessStatus: 'pending',
     };
 
+    /**
+     * The transaction mock of the last create() call, for assertions on what
+     * ran and in which order.
+     */
+    let createTx: {
+      execute: jest.Mock;
+      select: jest.Mock;
+      insert: jest.Mock;
+      update: jest.Mock;
+    };
+
+    /**
+     * @param opts.existing - a contact with this email is already on the plan
+     * @param opts.existingStatus - that contact's status (default: revoked)
+     */
     function setupCreateMock(opts?: {
       existing?: boolean;
+      existingStatus?: string;
       plan?: Record<string, unknown>;
       contact?: Record<string, unknown>;
     }) {
@@ -127,15 +157,19 @@ describe('TrustedContactsService', () => {
       const contact = { ...baseContact, ...opts?.contact };
 
       mockDbService.rls.mockImplementation(async (cb) => {
-        const insertWhere = jest
-          .fn()
-          .mockResolvedValue(
-            opts?.existing
-              ? [{ ...contact, accessStatus: 'revoked_by_owner' }]
-              : [],
-          );
+        const insertWhere = jest.fn().mockResolvedValue(
+          opts?.existing
+            ? [
+                {
+                  ...contact,
+                  accessStatus: opts.existingStatus ?? 'revoked_by_owner',
+                },
+              ]
+            : [],
+        );
 
         const tx = {
+          execute: jest.fn().mockResolvedValue(undefined),
           select: jest.fn().mockReturnValue({
             from: jest.fn().mockReturnValue({
               where: jest.fn().mockResolvedValue([]),
@@ -181,9 +215,107 @@ describe('TrustedContactsService', () => {
           };
         });
 
+        createTx = tx;
         return cb(tx);
       });
     }
+
+    describe('trusted-contact limit', () => {
+      const dto = {
+        email: 'contact@test.com',
+        firstName: 'Jane',
+        lastName: 'Smith',
+        accessLevel: 'full_view' as const,
+        accessTiming: 'immediate' as const,
+      };
+      const limitReached = new EntitlementException({
+        allowed: false,
+        reason: 'quota_exceeded',
+        message: 'You have reached the maximum number of trusted contacts',
+      });
+      const firstCallOrder = (mock: jest.Mock) =>
+        mock.mock.invocationCallOrder[0];
+
+      it('should take a per-plan lock before looking for an existing contact', async () => {
+        setupCreateMock();
+
+        await service.create('plan-1', dto);
+
+        expect(createTx.execute).toHaveBeenCalledTimes(1);
+        const lock = new PgDialect().sqlToQuery(
+          createTx.execute.mock.calls[0][0] as SQL,
+        );
+        expect(lock.sql).toBe('SELECT pg_advisory_xact_lock(hashtext($1))');
+        expect(lock.params).toEqual(['trusted-contacts:plan-1']);
+        expect(firstCallOrder(createTx.execute)).toBeLessThan(
+          firstCallOrder(createTx.select),
+        );
+      });
+
+      it('should re-check the limit in the transaction before inserting', async () => {
+        setupCreateMock();
+
+        await service.create('plan-1', dto);
+
+        expect(mockEntitlementsService.requireQuotaInTx).toHaveBeenCalledWith(
+          createTx,
+          'trusted_contacts',
+          'plan-1',
+        );
+        expect(
+          firstCallOrder(mockEntitlementsService.requireQuotaInTx),
+        ).toBeLessThan(firstCallOrder(createTx.insert));
+      });
+
+      it('should not insert when the plan is full', async () => {
+        setupCreateMock();
+        mockEntitlementsService.requireQuotaInTx.mockRejectedValueOnce(
+          limitReached,
+        );
+
+        await expect(service.create('plan-1', dto)).rejects.toBe(limitReached);
+
+        expect(createTx.insert).not.toHaveBeenCalled();
+        expect(mockEmailService.sendInvitation).not.toHaveBeenCalled();
+      });
+
+      it.each(['declined', 'revoked_by_owner', 'revoked_by_contact'])(
+        'should re-check the limit before re-inviting a %s contact',
+        async (existingStatus) => {
+          setupCreateMock({ existing: true, existingStatus });
+          mockEntitlementsService.requireQuotaInTx.mockRejectedValueOnce(
+            limitReached,
+          );
+
+          await expect(service.create('plan-1', dto)).rejects.toBe(
+            limitReached,
+          );
+
+          expect(createTx.update).not.toHaveBeenCalled();
+        },
+      );
+
+      it.each(['pending', 'accepted'])(
+        'should answer "already exists" for a %s contact, even on a full plan',
+        async (existingStatus) => {
+          setupCreateMock({ existing: true, existingStatus });
+          mockEntitlementsService.requireQuotaInTx.mockRejectedValue(
+            limitReached,
+          );
+
+          await expect(service.create('plan-1', dto)).rejects.toThrow(
+            new BadRequestException(
+              `A trusted contact with this email already exists (status: ${existingStatus})`,
+            ),
+          );
+
+          // They already hold their slot, so the limit isn't asked about.
+          expect(
+            mockEntitlementsService.requireQuotaInTx,
+          ).not.toHaveBeenCalled();
+        },
+      );
+    });
 
     it('should create a trusted contact with deks array', async () => {
       setupCreateMock();
@@ -290,6 +422,73 @@ describe('TrustedContactsService', () => {
           expect.objectContaining({
             dependentSubject: { fullName: 'Linda', firstName: 'Linda' },
           }),
+        );
+      });
+
+      it('says "Someone" when the owner has no name', async () => {
+        setupCreateMock({
+          plan: { ...selfPlan, ownerFirstName: null, ownerLastName: null },
+          contact,
+        });
+        mockInviteeHasAccount();
+
+        await service.create('plan-1', dto);
+
+        expect(mockEmailService.sendInvitation).toHaveBeenCalledWith(
+          expect.objectContaining({
+            ownerName: 'Someone',
+            dependentSubject: undefined,
+          }),
+        );
+        expect(mockPushNotificationsService.sendToUser).toHaveBeenCalledWith(
+          'invitee-1',
+          "You've Been Invited",
+          'Someone invited you as a trusted contact.',
+          { type: 'invitation_received', planId: 'plan-1' },
+        );
+      });
+
+      it('says "Someone" when the owner name is only whitespace, on a dependent plan', async () => {
+        setupCreateMock({
+          plan: { ...dependentPlan, ownerFirstName: ' ', ownerLastName: '' },
+          contact,
+        });
+        mockInviteeHasAccount();
+
+        await service.create('plan-1', dto);
+
+        expect(mockEmailService.sendInvitation).toHaveBeenCalledWith(
+          expect.objectContaining({
+            ownerName: 'Someone',
+            dependentSubject: { fullName: 'Linda Rivera', firstName: 'Linda' },
+          }),
+        );
+        expect(mockPushNotificationsService.sendToUser).toHaveBeenCalledWith(
+          'invitee-1',
+          "You've Been Invited",
+          "Someone invited you as a trusted contact for Linda Rivera's plan.",
+          { type: 'invitation_received', planId: 'plan-1' },
+        );
+      });
+
+      it('uses only the first name when the owner has no last name', async () => {
+        setupCreateMock({
+          plan: { ...selfPlan, ownerLastName: null },
+          contact,
+        });
+        mockInviteeHasAccount();
+
+        await service.create('plan-1', dto);
+
+        // "Sam", never "Sam null".
+        expect(mockEmailService.sendInvitation).toHaveBeenCalledWith(
+          expect.objectContaining({ ownerName: 'Sam' }),
+        );
+        expect(mockPushNotificationsService.sendToUser).toHaveBeenCalledWith(
+          'invitee-1',
+          "You've Been Invited",
+          'Sam invited you as a trusted contact.',
+          { type: 'invitation_received', planId: 'plan-1' },
         );
       });
 

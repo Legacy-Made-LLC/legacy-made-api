@@ -1,4 +1,4 @@
-import { Injectable, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
@@ -10,8 +10,12 @@ export type DrizzleTransaction = Parameters<
   Parameters<DrizzleInstance['transaction']>[0]
 >[0];
 
+/** Partial unique index that allows one self plan per user (migration 0021). */
+const SELF_PLAN_UNIQUE_INDEX = 'plans_one_self_per_user_uniq';
+
 @Injectable()
 export class DbService implements OnModuleInit {
+  private readonly logger = new Logger(DbService.name);
   public readonly drizzle: DrizzleInstance;
 
   constructor(
@@ -23,8 +27,47 @@ export class DbService implements OnModuleInit {
   }
 
   async onModuleInit() {
-    const migrationsDbUrl = this.config.get('DATABASE_URL_MIGRATIONS');
-    await migrate(drizzle(migrationsDbUrl), { migrationsFolder: 'migrations' });
+    const migrationsDb = drizzle(this.config.get('DATABASE_URL_MIGRATIONS'));
+    await migrate(migrationsDb, { migrationsFolder: 'migrations' });
+    await this.reportMissingSelfPlanIndex(migrationsDb);
+  }
+
+  /**
+   * Logs an error when the one-self-plan-per-user unique index is missing.
+   *
+   * - Migration 0021 skips the index, with only a Postgres warning, when some
+   *   user already has more than one self plan. That warning is easy to miss,
+   *   so every boot repeats it here (`logger.error` also reports to Sentry).
+   * - Never throws: a failed check must not keep the API from starting.
+   * - Remove this once the index exists in every environment.
+   *
+   * @param migrationsDb - connection that just ran the migrations
+   */
+  private async reportMissingSelfPlanIndex(
+    migrationsDb: DrizzleInstance,
+  ): Promise<void> {
+    try {
+      const result = await migrationsDb.execute<{ indexName: string | null }>(
+        sql`SELECT to_regclass(${`public.${SELF_PLAN_UNIQUE_INDEX}`})::text AS "indexName"`,
+      );
+      if (result.rows[0]?.indexName) {
+        return;
+      }
+
+      this.logger.error(
+        `Unique index ${SELF_PLAN_UNIQUE_INDEX} is missing. Migration 0021 ` +
+          'skipped it because at least one user owned more than one self ' +
+          'plan. PlansService still enforces one self plan per user, but the ' +
+          'database does not. Resolve the duplicate self plans, then create ' +
+          'the index by hand with the statement in migrations/0021_multi_plan.sql.',
+      );
+    } catch (error) {
+      this.logger.warn(
+        `Could not check for index ${SELF_PLAN_UNIQUE_INDEX}: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
   }
 
   /**

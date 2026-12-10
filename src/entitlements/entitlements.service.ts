@@ -1,7 +1,8 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { and, count, desc, eq, gt, inArray, ne, or, sum } from 'drizzle-orm';
+import { and, count, eq, gt, inArray, ne, or, sum } from 'drizzle-orm';
 import { DbService, DrizzleTransaction } from '../db/db.service';
 import { ApiClsService } from '../lib/api-cls.service';
+import { oldestPlanFirst } from '../plans/plans.constants';
 import {
   entries,
   files,
@@ -36,6 +37,10 @@ import {
  * abandoned.
  */
 export const PENDING_UPLOAD_RESERVATION_MS = 24 * 60 * 60 * 1000;
+
+/** Shown when an account already owns every plan its tier includes. */
+const PLAN_LIMIT_MESSAGE =
+  "You've reached the number of plans your subscription includes.";
 
 @Injectable()
 export class EntitlementsService {
@@ -164,7 +169,11 @@ export class EntitlementsService {
     return {
       allowed: false,
       reason: 'quota_exceeded',
-      message: `You have reached the maximum number of ${QUOTA_DISPLAY_NAMES[feature]} for your plan`,
+      // "additional plans for your plan" would use one word for two things.
+      message:
+        feature === 'family_profiles'
+          ? PLAN_LIMIT_MESSAGE
+          : `You have reached the maximum number of ${QUOTA_DISPLAY_NAMES[feature]} for your plan`,
       details: {
         feature,
         tier,
@@ -174,6 +183,55 @@ export class EntitlementsService {
         suggestedTier,
       },
     };
+  }
+
+  /**
+   * `family_profiles` usage for an account: plans owned beyond the first.
+   *
+   * @param ownedPlans - number of plans the account owns
+   * @returns 0 for an account with no plans or one plan
+   */
+  private planSlotsUsed(ownedPlans: number): number {
+    return Math.max(ownedPlans - 1, 0);
+  }
+
+  /**
+   * The plan-limit rule, in its one place: the first plan is always allowed;
+   * plans beyond the first count against `family_profiles`.
+   *
+   * Every plan-limit answer (canUseQuota, the guard check and
+   * requirePlanSlotInTx) comes from here, so they can't disagree.
+   *
+   * @param tier - the account's tier
+   * @param ownedPlans - number of plans the account owns now
+   * @returns whether the account may own one more plan
+   */
+  private evaluatePlanSlot(
+    tier: SubscriptionTier,
+    ownedPlans: number,
+  ): EntitlementResult {
+    if (ownedPlans === 0) return { allowed: true };
+    return this.evaluateQuota(
+      tier,
+      'family_profiles',
+      this.planSlotsUsed(ownedPlans),
+    );
+  }
+
+  /**
+   * Usage to show for a quota, given the real count.
+   *
+   * A trusted contact looking at an owner's plan is shown the owner's
+   * entitlements. How many plans the owner has is none of the contact's
+   * business, so `family_profiles` reads as 0 there.
+   *
+   * @param feature - the quota being reported
+   * @param current - the real usage
+   * @returns the usage to put in a response
+   */
+  private reportedUsage(feature: QuotaFeature, current: number): number {
+    if (feature === 'family_profiles' && this.isCheckingPlanOwner()) return 0;
+    return current;
   }
 
   // ---------------------------------------------------------------------------
@@ -198,31 +256,44 @@ export class EntitlementsService {
    * plan OWNER's tier via a separate bypassRls transaction.
    */
   async getTierInTx(tx: DrizzleTransaction): Promise<SubscriptionTier> {
-    return this.withEntitlementTx(tx, async (effectiveTx, userId) => {
-      const [subscription] = await effectiveTx
-        .select({
-          tier: subscriptions.tier,
-          currentPeriodEnd: subscriptions.currentPeriodEnd,
-          status: subscriptions.status,
-        })
-        .from(subscriptions)
-        .where(eq(subscriptions.userId, userId));
+    return this.withEntitlementTx(tx, (effectiveTx, userId) =>
+      this.tierOfUserInTx(effectiveTx, userId),
+    );
+  }
 
-      if (!subscription) {
-        return 'free';
-      }
+  /**
+   * Read one user's tier. An expired or missing subscription is 'free'.
+   *
+   * @param tx - a transaction that can see `userId`'s subscription row
+   * @param userId - the account to read
+   */
+  private async tierOfUserInTx(
+    tx: DrizzleTransaction,
+    userId: string,
+  ): Promise<SubscriptionTier> {
+    const [subscription] = await tx
+      .select({
+        tier: subscriptions.tier,
+        currentPeriodEnd: subscriptions.currentPeriodEnd,
+        status: subscriptions.status,
+      })
+      .from(subscriptions)
+      .where(eq(subscriptions.userId, userId));
 
-      const tier = subscription.tier as SubscriptionTier;
-      const status = subscription.status as SubscriptionStatus | null;
+    if (!subscription) {
+      return 'free';
+    }
 
-      if (
-        this.isSubscriptionExpired(tier, subscription.currentPeriodEnd, status)
-      ) {
-        return 'free';
-      }
+    const tier = subscription.tier as SubscriptionTier;
+    const status = subscription.status as SubscriptionStatus | null;
 
-      return tier;
-    });
+    if (
+      this.isSubscriptionExpired(tier, subscription.currentPeriodEnd, status)
+    ) {
+      return 'free';
+    }
+
+    return tier;
   }
 
   /**
@@ -350,15 +421,40 @@ export class EntitlementsService {
     planId?: string,
   ): Promise<EntitlementResult> {
     const tier = await this.getTierInTx(tx);
-    const config = TIER_CONFIG[tier];
-    const limit = config.quotas[feature];
+    return this.withEntitlementTx(tx, (effectiveTx, userId) =>
+      this.evaluateQuotaForUserInTx(effectiveTx, userId, tier, feature, planId),
+    );
+  }
+
+  /**
+   * Decide whether one user may use more of a quota, counting what they use
+   * now. Shared by canUseQuotaInTx and checkGuardEntitlements.
+   *
+   * @param tx - a transaction that can see `userId`'s data
+   * @param userId - the account whose usage counts
+   * @param tier - that account's tier, already resolved
+   * @param feature - the quota to check
+   * @param planId - the plan the request is for; only per-plan quotas use it
+   */
+  private async evaluateQuotaForUserInTx(
+    tx: DrizzleTransaction,
+    userId: string,
+    tier: SubscriptionTier,
+    feature: QuotaFeature,
+    planId?: string,
+  ): Promise<EntitlementResult> {
+    // The plan limit has its own rule: the first plan is always allowed.
+    if (feature === 'family_profiles') {
+      const ownedPlans = await this.countOwnedPlansInTx(tx, userId);
+      return this.evaluatePlanSlot(tier, ownedPlans);
+    }
 
     // -1 means unlimited
-    if (limit === -1) {
+    if (TIER_CONFIG[tier].quotas[feature] === -1) {
       return { allowed: true };
     }
 
-    const current = await this.getUsageInTx(tx, feature, planId);
+    const current = await this.countUsageInTx(tx, userId, feature, planId);
     return this.evaluateQuota(tier, feature, current);
   }
 
@@ -370,7 +466,7 @@ export class EntitlementsService {
    * - entries, wishes, legacy_messages, storage_mb: summed over every plan the
    *   user owns.
    * - trusted_contacts: per plan. With a planId, that plan's count; without
-   *   one, the count on the user's fullest plan.
+   *   one, the count on the user's oldest plan.
    * - family_profiles: plans the user owns beyond their first.
    *
    * @param planId - the plan the request is for, when there is one
@@ -424,25 +520,27 @@ export class EntitlementsService {
           return tcResult?.count ?? 0;
         }
 
-        // No plan in the request (GET /entitlements): report the fullest plan,
-        // which for a one-plan account is the same number as before.
-        const contactCount = count();
-        const [fullest] = await tx
-          .select({ count: contactCount })
-          .from(trustedContacts)
-          .innerJoin(plans, eq(trustedContacts.planId, plans.id))
-          .where(and(eq(plans.userId, userId), holdsSlot))
-          .groupBy(trustedContacts.planId)
-          .orderBy(desc(contactCount))
+        // No plan in the request (GET /entitlements). Only app versions from
+        // before multi-plan ask this way, and they only ever show the user's
+        // oldest plan (the one GET /plans/me returns), so report that plan.
+        const [oldestPlan] = await tx
+          .select({ id: plans.id })
+          .from(plans)
+          .where(eq(plans.userId, userId))
+          .orderBy(...oldestPlanFirst())
           .limit(1);
-        return fullest?.count ?? 0;
+        if (!oldestPlan) return 0;
+
+        const [oldestPlanResult] = await tx
+          .select({ count: count() })
+          .from(trustedContacts)
+          .where(and(eq(trustedContacts.planId, oldestPlan.id), holdsSlot));
+        return oldestPlanResult?.count ?? 0;
       }
 
       case 'family_profiles': {
-        // Plans beyond the first. The first plan is always allowed, so an
-        // account with no plans or one plan uses 0.
-        const owned = await this.countOwnedPlansInTx(tx, userId);
-        return Math.max(owned - 1, 0);
+        const ownedPlans = await this.countOwnedPlansInTx(tx, userId);
+        return this.planSlotsUsed(ownedPlans);
       }
 
       case 'legacy_messages': {
@@ -525,20 +623,23 @@ export class EntitlementsService {
   }
 
   /**
-   * Check that the current user may own one more plan, or throw.
+   * Check that the current user may own one more plan, or throw. The rule is
+   * in evaluatePlanSlot.
    *
-   * - The first plan is always allowed.
-   * - After that, plans beyond the first count against `family_profiles`.
+   * Both the plan count and the tier are the caller's own, never a plan
+   * owner's: a new plan always belongs to the person creating it.
    *
+   * @param tx - the caller's RLS transaction
    * @throws EntitlementException (quota_exceeded, feature 'family_profiles')
    */
   async requirePlanSlotInTx(tx: DrizzleTransaction): Promise<void> {
     const userId = this.cls.requireUserId();
-    const owned = await this.countOwnedPlansInTx(tx, userId);
-    if (owned === 0) return;
+    const ownedPlans = await this.countOwnedPlansInTx(tx, userId);
+    // The first plan needs no tier lookup.
+    if (ownedPlans === 0) return;
 
-    const tier = await this.getTierInTx(tx);
-    const result = this.evaluateQuota(tier, 'family_profiles', owned - 1);
+    const tier = await this.tierOfUserInTx(tx, userId);
+    const result = this.evaluatePlanSlot(tier, ownedPlans);
     if (!result.allowed) {
       throw new EntitlementException(result);
     }
@@ -606,13 +707,14 @@ export class EntitlementsService {
 
       // Check quota
       if (quota) {
-        const config = TIER_CONFIG[tier];
-        const limit = config.quotas[quota];
-        if (limit !== -1) {
-          const current = await this.countUsageInTx(tx, userId, quota, planId);
-          const result = this.evaluateQuota(tier, quota, current);
-          if (!result.allowed) throw new EntitlementException(result);
-        }
+        const result = await this.evaluateQuotaForUserInTx(
+          tx,
+          userId,
+          tier,
+          quota,
+          planId,
+        );
+        if (!result.allowed) throw new EntitlementException(result);
       }
     };
 
@@ -708,9 +810,12 @@ export class EntitlementsService {
    * returns the plan OWNER's entitlements via bypassRls. Otherwise returns
    * the current user's entitlements.
    *
+   * In trusted-contact context `family_profiles` usage reads as 0, so a
+   * contact can't learn how many plans the owner has (see reportedUsage).
+   *
    * @param planId - the plan the request is for. Per-plan quotas
    *   (trusted_contacts) report that plan's usage; without it they report the
-   *   user's fullest plan.
+   *   user's oldest plan, the one GET /plans/me returns.
    */
   async getEntitlementInfo(planId?: string): Promise<EntitlementInfo> {
     const userId = this.getEntitlementUserId();
@@ -757,7 +862,7 @@ export class EntitlementsService {
             feature,
             displayName: QUOTA_DISPLAY_NAMES[feature],
             limit,
-            current,
+            current: this.reportedUsage(feature, current),
             unlimited: limit === -1,
           };
         }),
@@ -848,7 +953,10 @@ export class EntitlementsService {
     const tier = await this.getTierInTx(tx);
     const config = TIER_CONFIG[tier];
     const limit = config.quotas[feature];
-    const current = await this.getUsageInTx(tx, feature);
+    const current = this.reportedUsage(
+      feature,
+      await this.getUsageInTx(tx, feature),
+    );
     const unlimited = limit === -1;
 
     return {

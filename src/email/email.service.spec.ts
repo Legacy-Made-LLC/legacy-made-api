@@ -219,8 +219,10 @@ describe('EmailService', () => {
           ),
         );
         expect(text).toContain(
-          "Sam Rivera manages a Legacy Made plan for Linda and has invited you to view all information in Linda's legacy plan, including important entries, wishes, and messages. This is a way of keeping you connected to what matters most to Linda.",
+          'Sam Rivera manages a Legacy Made plan for Linda and has invited you to view everything in it, including important entries, wishes, and messages. This is a way of keeping you connected to what matters most to Linda.',
         );
+        // One name for the product's plan, not "Legacy Made plan" and "legacy plan".
+        expect(text).not.toContain('legacy plan');
       });
 
       it('names the subject for limited view of a dependent plan', async () => {
@@ -271,7 +273,7 @@ describe('EmailService', () => {
 
         const { subject, preview, text } = sentEmail();
         expect(subject).toBe(
-          "Sam Rivera named you a trusted contact for Linda Rivera's legacy plan",
+          "Sam Rivera designated you as a trusted contact for Linda Rivera's legacy plan",
         );
         expect(preview).toBe(
           "Sam Rivera has chosen you as a trusted contact for Linda Rivera's plan",
@@ -303,7 +305,10 @@ describe('EmailService', () => {
       expect(subject).toBe(
         "Sam Rivera invited you to view Lois Hays's Legacy Made plan",
       );
-      expect(text).toContain("view all information in Lois's legacy plan");
+      expect(text).toContain(
+        'Sam Rivera manages a Legacy Made plan for Lois and has invited you to view everything in it',
+      );
+      expect(text).toContain('what matters most to Lois.');
     });
   });
 
@@ -455,14 +460,17 @@ describe('EmailService', () => {
       );
     });
 
-    it('names the plan for a dependent plan', async () => {
+    it('names a dependent plan in the body, never in the subject', async () => {
       await service.sendRecoveryNotification({
         ...recovery,
         planSubjectName: 'Mom',
       });
 
       const { subject, preview, text } = sentEmail();
-      expect(subject).toBe("Key recovery performed for Mom's Legacy Made plan");
+      // Same subject as a self plan: the called name is owner-editable text.
+      expect(subject).toBe(
+        'Key recovery performed on your Legacy Made account',
+      );
       expect(preview).toBe(
         "A key recovery was performed for Mom's Legacy Made plan",
       );
@@ -492,21 +500,20 @@ describe('EmailService', () => {
       );
     });
 
-    it('names the plan for a dependent plan', async () => {
+    it('names a dependent plan in the body, never in the subject', async () => {
       await service.sendEscrowEnabledNotification({
         ...enabled,
         planSubjectName: 'Mom',
       });
 
       const { subject, preview, text } = sentEmail();
-      expect(subject).toBe(
+      // Same subject as a self plan: the called name is owner-editable text.
+      expect(subject).toBe('Legacy Made recovery has been turned on');
+      expect(preview).toBe(
         "Legacy Made recovery has been turned on for Mom's plan",
       );
-      expect(preview).toBe(
-        "Legacy Made recovery has been turned on for Mom's Legacy Made plan",
-      );
       expect(text).toContain(
-        "Legacy Made recovery has been turned on for Mom's Legacy Made plan. This means that if you ever lose access to all of your devices, Legacy Made can help you recover your encrypted data.",
+        "Legacy Made recovery has been turned on for Mom's plan. This means that if you ever lose access to all of your devices, Legacy Made can help you recover your encrypted data.",
       );
     });
   });
@@ -531,21 +538,20 @@ describe('EmailService', () => {
       );
     });
 
-    it('names the plan for a dependent plan', async () => {
+    it('names a dependent plan in the body, never in the subject', async () => {
       await service.sendEscrowRevokedNotification({
         ...revoked,
         planSubjectName: 'Mom',
       });
 
       const { subject, preview, text } = sentEmail();
-      expect(subject).toBe(
+      // Same subject as a self plan: the called name is owner-editable text.
+      expect(subject).toBe('Legacy Made recovery has been turned off');
+      expect(preview).toBe(
         "Legacy Made recovery has been turned off for Mom's plan",
       );
-      expect(preview).toBe(
-        "Legacy Made recovery has been turned off for Mom's Legacy Made plan",
-      );
       expect(text).toContain(
-        "Legacy Made recovery has been turned off for Mom's Legacy Made plan. This means Mom's plan data is now fully private to you — Legacy Made has no way to access or read it.",
+        "Legacy Made recovery has been turned off for Mom's plan. This means Mom's plan data is now fully private to you — Legacy Made has no way to access or read it.",
       );
     });
   });

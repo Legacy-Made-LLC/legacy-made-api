@@ -3,8 +3,9 @@
  *
  * Covers owning several plans: creating plans for yourself and for someone
  * else, the one-self-plan rule, the plan limit per tier, trusted contacts
- * counted per plan, DEK copies stored with a new plan, and what GET /plans/me
- * returns for app versions that know only one plan.
+ * counted per plan (through EntitlementsGuard and TrustedContactsService, as
+ * POST /plans/:planId/trusted-contacts runs them), DEK copies stored with a new
+ * plan, and what GET /plans/me returns for app versions that know only one plan.
  *
  * - Runs migrations itself, then creates a non-superuser role for the app
  *   connection so RLS is actually enforced (a superuser bypasses it).
@@ -16,21 +17,36 @@
 import {
   BadRequestException,
   ConflictException,
+  ExecutionContext,
   NotFoundException,
 } from '@nestjs/common';
-import { eq, like, sql } from 'drizzle-orm';
+import { Reflector } from '@nestjs/core';
+import { and, eq, inArray, like, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { Pool } from 'pg';
+import { ActivityLogService } from '../src/activity-log/activity-log.service';
 import { ApiConfigService } from '../src/config/api-config.service';
 import { DbService } from '../src/db/db.service';
+import { EmailService } from '../src/email/email.service';
+import { EncryptionService } from '../src/encryption/encryption.service';
+import { ACTIVE_TRUSTED_CONTACT_STATUSES } from '../src/entitlements/entitlements.config';
 import { EntitlementException } from '../src/entitlements/entitlements.exception';
+import {
+  EntitlementsGuard,
+  RequiresPillar,
+  RequiresQuota,
+} from '../src/entitlements/entitlements.guard';
 import { EntitlementsService } from '../src/entitlements/entitlements.service';
-import { EntitlementResult } from '../src/entitlements/entitlements.types';
+import {
+  EntitlementResult,
+  QuotaFeature,
+} from '../src/entitlements/entitlements.types';
 import { ApiClsService } from '../src/lib/api-cls.service';
 import { createPlanSchema } from '../src/plans/dto/create-plan.dto';
 import { updatePlanSchema } from '../src/plans/dto/update-plan.dto';
 import { PlansService } from '../src/plans/plans.service';
+import { PushNotificationsService } from '../src/push-notifications/push-notifications.service';
 import {
   encryptedDeks,
   plans,
@@ -39,6 +55,13 @@ import {
   userKeys,
   users,
 } from '../src/schema';
+import { createTrustedContactSchema } from '../src/trusted-contacts/dto/create-trusted-contact.dto';
+import { InvitationTokenService } from '../src/trusted-contacts/invitation-token.service';
+import { TrustedContactsService } from '../src/trusted-contacts/trusted-contacts.service';
+
+// EmailService imports React Email templates (.tsx), which this Jest config
+// doesn't transform. No email is sent from here, so the module is replaced.
+jest.mock('../src/email/email.service', () => ({ EmailService: class {} }));
 
 const DB_URL = process.env.DATABASE_URL_TEST;
 const describeIfEnv = DB_URL ? describe : describe.skip;
@@ -76,9 +99,30 @@ function fakeConfig(appUrl: string): ApiConfigService {
   const values: Record<string, unknown> = {
     DATABASE_URL_APP: appUrl,
     DATABASE_URL_MIGRATIONS: DB_URL,
+    INVITATION_BASE_URL: 'https://app.example.com',
     NODE_ENV: 'test',
   };
   return { get: (key: string) => values[key] } as unknown as ApiConfigService;
+}
+
+/** Carries the same entitlement metadata as POST /plans/:planId/trusted-contacts. */
+class InviteRoute {
+  @RequiresPillar('family_access')
+  @RequiresQuota('trusted_contacts')
+  invite(): void {}
+}
+
+/**
+ * Build what EntitlementsGuard reads from a request to the invite route.
+ *
+ * @param planId - the raw `:planId` route segment, valid or not
+ */
+function inviteRequest(planId: string): ExecutionContext {
+  return {
+    getHandler: () => InviteRoute.prototype.invite,
+    getClass: () => InviteRoute,
+    switchToHttp: () => ({ getRequest: () => ({ params: { planId } }) }),
+  } as unknown as ExecutionContext;
 }
 
 describeIfEnv('Multi-plan integration', () => {
@@ -86,7 +130,10 @@ describeIfEnv('Multi-plan integration', () => {
   let owner: ReturnType<typeof drizzle>;
   let cls: MutableCls;
   let entitlements: EntitlementsService;
+  let entitlementsGuard: EntitlementsGuard;
   let plansService: PlansService;
+  let trustedContactsService: TrustedContactsService;
+  let encryptionService: EncryptionService;
 
   /** Run `work` as the owner with RLS bypass on, in one transaction. */
   const asOwner = <T>(work: (tx: typeof owner) => Promise<T>) =>
@@ -121,22 +168,66 @@ describeIfEnv('Multi-plan integration', () => {
     });
   }
 
-  /** Give a plan `count` trusted contacts that each hold a slot. */
-  async function seedContacts(planId: string, count: number): Promise<void> {
+  /**
+   * Give a plan `count` trusted contacts in one status.
+   *
+   * @param accessStatus - 'accepted' and 'pending' hold a slot; 'declined' and
+   *   'revoked' don't
+   */
+  async function seedContacts(
+    planId: string,
+    count: number,
+    accessStatus: 'accepted' | 'pending' | 'declined' | 'revoked' = 'accepted',
+  ): Promise<void> {
     await asOwner((tx) =>
       tx.insert(trustedContacts).values(
         Array.from({ length: count }, (_, i) => ({
           planId,
-          email: `${planId}_contact_${i}@example.com`,
+          email: `${planId}_${accessStatus}_${i}@example.com`,
           firstName: 'Contact',
           lastName: String(i),
           accessLevel: 'full_view',
           accessTiming: 'immediate',
-          accessStatus: 'accepted',
+          accessStatus,
         })),
       ),
     );
   }
+
+  /** Run EntitlementsGuard as it runs for POST /plans/:planId/trusted-contacts. */
+  const passInviteGuard = (planId: string) =>
+    entitlementsGuard.canActivate(inviteRequest(planId));
+
+  /** Invite a contact through the same validation the controller applies. */
+  const invite = (planId: string, email: string) =>
+    trustedContactsService.create(
+      planId,
+      createTrustedContactSchema.parse({
+        email,
+        firstName: 'Dana',
+        lastName: 'Rivera',
+        accessLevel: 'full_view',
+        accessTiming: 'immediate',
+      }),
+    );
+
+  /** How many of a plan's trusted contacts hold a slot. */
+  const slotsUsedOn = async (planId: string) => {
+    const rows = await asOwner((tx) =>
+      tx
+        .select({ id: trustedContacts.id })
+        .from(trustedContacts)
+        .where(
+          and(
+            eq(trustedContacts.planId, planId),
+            inArray(trustedContacts.accessStatus, [
+              ...ACTIVE_TRUSTED_CONTACT_STATUSES,
+            ]),
+          ),
+        ),
+    );
+    return rows.length;
+  };
 
   /** Register a key for a user, as POST /encryption/setup or /keys would. */
   async function seedKey(
@@ -173,8 +264,16 @@ describeIfEnv('Multi-plan integration', () => {
     return user.signupIntent;
   };
 
-  /** Expect the plan-limit refusal and return its details. */
-  async function expectPlanLimit(attempt: Promise<unknown>) {
+  /**
+   * Expect a quota refusal for one feature and return its details.
+   *
+   * @param attempt - the call that should be refused
+   * @param feature - the quota the refusal must name
+   */
+  async function expectQuotaRefusal(
+    attempt: Promise<unknown>,
+    feature: QuotaFeature,
+  ) {
     const error: unknown = await attempt.then(
       () => null,
       (caught: unknown) => caught,
@@ -185,9 +284,17 @@ describeIfEnv('Multi-plan integration', () => {
       details?: EntitlementResult['details'];
     };
     expect(body.code).toBe('QUOTA_EXCEEDED');
-    expect(body.details?.feature).toBe('family_profiles');
+    expect(body.details?.feature).toBe(feature);
     return body.details;
   }
+
+  /** Expect the plan-limit refusal and return its details. */
+  const expectPlanLimit = (attempt: Promise<unknown>) =>
+    expectQuotaRefusal(attempt, 'family_profiles');
+
+  /** Expect the per-plan trusted-contact refusal and return its details. */
+  const expectContactLimit = (attempt: Promise<unknown>) =>
+    expectQuotaRefusal(attempt, 'trusted_contacts');
 
   beforeAll(async () => {
     ownerPool = new Pool({ connectionString: DB_URL });
@@ -216,7 +323,33 @@ describeIfEnv('Multi-plan integration', () => {
     const apiCls = cls as unknown as ApiClsService;
     const db = new DbService(fakeConfig(appRoleUrl(DB_URL!)), apiCls);
     entitlements = new EntitlementsService(db, apiCls);
+    entitlementsGuard = new EntitlementsGuard(new Reflector(), entitlements);
     plansService = new PlansService(db, apiCls, entitlements);
+    // Only key registration is used here, which needs no KMS, email or push.
+    encryptionService = new EncryptionService(
+      db,
+      apiCls,
+      {} as unknown as ConstructorParameters<typeof EncryptionService>[2],
+      {} as unknown as EmailService,
+      {} as unknown as PushNotificationsService,
+    );
+
+    // The real service against the real database. Only the outside world is
+    // replaced: no email, no push, and a fixed invitation token.
+    trustedContactsService = new TrustedContactsService(
+      db,
+      { sendInvitation: () => Promise.resolve() } as unknown as EmailService,
+      {} as unknown as EncryptionService,
+      {
+        generateToken: () => 'test-token',
+      } as unknown as InvitationTokenService,
+      new ActivityLogService(apiCls),
+      fakeConfig(appRoleUrl(DB_URL!)),
+      {
+        sendToUser: () => Promise.resolve(),
+      } as unknown as PushNotificationsService,
+      entitlements,
+    );
   });
 
   afterAll(async () => {
@@ -262,6 +395,40 @@ describeIfEnv('Multi-plan integration', () => {
 
       expect(plan.id).toBe(momsPlan.id);
       expect(await plansService.findAll()).toHaveLength(1);
+    });
+
+    it("never hands a trusted contact someone else's plan", async () => {
+      await seedUser('plan_test_me_owner');
+      await seedUser('plan_test_me_contact');
+      actAs('plan_test_me_owner');
+      const sharedPlan = await createFor('Linda');
+      // An accepted contact can read the plan through RLS.
+      await asOwner((tx) =>
+        tx.insert(trustedContacts).values({
+          planId: sharedPlan.id,
+          email: 'plan_test_me_contact@example.com',
+          firstName: 'Dana',
+          lastName: 'Rivera',
+          accessLevel: 'full_edit',
+          accessTiming: 'immediate',
+          accessStatus: 'accepted',
+          clerkUserId: 'plan_test_me_contact',
+        }),
+      );
+
+      actAs('plan_test_me_contact');
+      const before = await plansService.findAll();
+      const own = await plansService.getOrCreate();
+
+      expect(before).toEqual([]);
+      expect(own.id).not.toBe(sharedPlan.id);
+      expect(own).toMatchObject({
+        userId: 'plan_test_me_contact',
+        planType: 'self',
+      });
+      expect((await plansService.findAll()).map((plan) => plan.id)).toEqual([
+        own.id,
+      ]);
     });
 
     it('keeps returning the oldest plan after the user adds their own', async () => {
@@ -409,6 +576,71 @@ describeIfEnv('Multi-plan integration', () => {
       await expectPlanLimit(createFor('Pearl'));
     });
 
+    it('admits one of several plans created at once at the limit', async () => {
+      await seedUser('plan_test_limit_race', 'individual');
+      actAs('plan_test_limit_race');
+      await createPlan({ planType: 'self' });
+      await createFor('Linda');
+
+      const attempts = await Promise.allSettled(
+        ['Frank', 'Rose', 'Walt', 'June', 'Pearl'].map((name) =>
+          createFor(name),
+        ),
+      );
+
+      const refused = attempts.filter(
+        (attempt) => attempt.status === 'rejected',
+      );
+      expect(attempts.length - refused.length).toBe(1);
+      for (const attempt of refused) {
+        await expectPlanLimit(Promise.reject(attempt.reason as Error));
+      }
+      expect(await plansService.findAll()).toHaveLength(3);
+    });
+
+    it('always allows a first plan, by every way of asking', async () => {
+      await seedUser('plan_test_limit_first');
+      actAs('plan_test_limit_first');
+
+      // No plans yet: Free has no extra plan slots, but the first plan is free.
+      expect((await entitlements.canUseQuota('family_profiles')).allowed).toBe(
+        true,
+      );
+      await expect(
+        entitlements.checkGuardEntitlements({ quota: 'family_profiles' }),
+      ).resolves.toBeUndefined();
+
+      await createFor('Linda');
+
+      expect((await entitlements.canUseQuota('family_profiles')).allowed).toBe(
+        false,
+      );
+      await expectPlanLimit(
+        entitlements.checkGuardEntitlements({ quota: 'family_profiles' }),
+      );
+    });
+
+    it("shows a trusted contact no plan count for the owner's account", async () => {
+      await seedUser('plan_test_limit_owner', 'individual');
+      await seedUser('plan_test_limit_contact');
+      actAs('plan_test_limit_owner');
+      await createPlan({ planType: 'self' });
+      await createFor('Linda');
+
+      const planUsage = async () =>
+        (await entitlements.getEntitlementInfo()).quotas.find(
+          (quota) => quota.feature === 'family_profiles',
+        )?.current;
+
+      expect(await planUsage()).toBe(1);
+
+      // A trusted contact's request is checked against the owner's account.
+      actAs('plan_test_limit_contact');
+      cls.set('planOwnerId', 'plan_test_limit_owner');
+
+      expect(await planUsage()).toBe(0);
+    });
+
     it('reports plans beyond the first as family_profiles usage', async () => {
       await seedUser('plan_test_limit_info', 'individual');
       actAs('plan_test_limit_info');
@@ -432,36 +664,110 @@ describeIfEnv('Multi-plan integration', () => {
       const frank = await createFor('Frank');
       await seedContacts(linda.id, 3);
 
-      const onLinda = await entitlements.canUseQuota(
-        'trusted_contacts',
-        linda.id,
-      );
-      const onFrank = await entitlements.canUseQuota(
-        'trusted_contacts',
-        frank.id,
-      );
+      // The guard, then the service, as the invite route runs them.
+      const guardDetails = await expectContactLimit(passInviteGuard(linda.id));
+      await expectContactLimit(invite(linda.id, 'dana@example.com'));
+      await expect(passInviteGuard(frank.id)).resolves.toBe(true);
+      const invited = await invite(frank.id, 'dana@example.com');
 
-      expect(onLinda.allowed).toBe(false);
-      expect(onLinda.details).toMatchObject({ limit: 3, current: 3 });
-      expect(onFrank.allowed).toBe(true);
+      expect(guardDetails).toMatchObject({ limit: 3, current: 3 });
+      expect(invited).toMatchObject({
+        planId: frank.id,
+        accessStatus: 'pending',
+      });
+      expect(await slotsUsedOn(linda.id)).toBe(3);
+      expect(await slotsUsedOn(frank.id)).toBe(1);
     });
 
-    it("reports the named plan's usage, or the fullest plan without one", async () => {
+    it("reports the named plan's usage, or the oldest plan's without one", async () => {
       await seedUser('plan_test_contacts_info', 'individual');
       actAs('plan_test_contacts_info');
+      // The oldest plan has fewer contacts than the newer one.
       const linda = await createFor('Linda');
       const frank = await createFor('Frank');
-      await seedContacts(linda.id, 2);
-      await seedContacts(frank.id, 1);
+      await seedContacts(linda.id, 1);
+      await seedContacts(frank.id, 2);
 
       const usage = async (planId?: string) =>
         (await entitlements.getEntitlementInfo(planId)).quotas.find(
           (quota) => quota.feature === 'trusted_contacts',
         )?.current;
 
-      expect(await usage(linda.id)).toBe(2);
-      expect(await usage(frank.id)).toBe(1);
-      expect(await usage()).toBe(2);
+      expect(await usage(linda.id)).toBe(1);
+      expect(await usage(frank.id)).toBe(2);
+      expect(await usage()).toBe(1);
+    });
+
+    it('counts pending invitations, but not declined or revoked ones', async () => {
+      await seedUser('plan_test_contacts_status', 'individual');
+      actAs('plan_test_contacts_status');
+      const linda = await createFor('Linda');
+      await seedContacts(linda.id, 2, 'pending');
+      await seedContacts(linda.id, 2, 'declined');
+      await seedContacts(linda.id, 1, 'revoked');
+
+      // Two of three slots are used: the third invitation goes through.
+      await expect(passInviteGuard(linda.id)).resolves.toBe(true);
+      await invite(linda.id, 'dana@example.com');
+
+      // Three pending invitations fill the plan.
+      const details = await expectContactLimit(passInviteGuard(linda.id));
+      expect(details).toMatchObject({ limit: 3, current: 3 });
+      await expectContactLimit(invite(linda.id, 'sam@example.com'));
+
+      // Inviting a declined contact again would take a slot too.
+      await expectContactLimit(
+        invite(linda.id, `${linda.id}_declined_0@example.com`),
+      );
+      // A duplicate of a pending invitation is still reported as a duplicate.
+      await expect(invite(linda.id, 'dana@example.com')).rejects.toBeInstanceOf(
+        BadRequestException,
+      );
+      expect(await slotsUsedOn(linda.id)).toBe(3);
+    });
+
+    it('admits one of several invitations sent at once for the last slot', async () => {
+      await seedUser('plan_test_contacts_race', 'individual');
+      actAs('plan_test_contacts_race');
+      const linda = await createFor('Linda');
+      await seedContacts(linda.id, 2);
+
+      // Every request passes the guard, which checks in its own transaction.
+      const guardResults = await Promise.all(
+        Array.from({ length: 5 }, () => passInviteGuard(linda.id)),
+      );
+      expect(guardResults).toEqual([true, true, true, true, true]);
+
+      const attempts = await Promise.allSettled(
+        Array.from({ length: 5 }, (_, i) =>
+          invite(linda.id, `race_${i}@example.com`),
+        ),
+      );
+
+      const refused = attempts.filter(
+        (attempt) => attempt.status === 'rejected',
+      );
+      expect(attempts.length - refused.length).toBe(1);
+      for (const attempt of refused) {
+        await expectContactLimit(Promise.reject(attempt.reason as Error));
+      }
+      expect(await slotsUsedOn(linda.id)).toBe(3);
+    });
+
+    it('checks the oldest plan when the plan id in the route is malformed', async () => {
+      await seedUser('plan_test_contacts_bad_id', 'individual');
+      actAs('plan_test_contacts_bad_id');
+      const linda = await createFor('Linda');
+
+      // No database error: the id never reaches Postgres as a uuid, and the
+      // route's ParseUUIDPipe answers 400 after the guard.
+      for (const planId of ['not-a-uuid', "'; DROP TABLE plans; --", '123']) {
+        await expect(passInviteGuard(planId)).resolves.toBe(true);
+      }
+
+      await seedContacts(linda.id, 3);
+
+      await expectContactLimit(passInviteGuard('not-a-uuid'));
     });
 
     it("doesn't count a plan the user doesn't own", async () => {
@@ -472,12 +778,14 @@ describeIfEnv('Multi-plan integration', () => {
       await seedContacts(linda.id, 3);
 
       actAs('plan_test_contacts_b');
-      const result = await entitlements.canUseQuota(
-        'trusted_contacts',
-        linda.id,
-      );
 
-      expect(result.allowed).toBe(true);
+      // The guard learns nothing about the other user's plan...
+      await expect(passInviteGuard(linda.id)).resolves.toBe(true);
+      // ...and RLS keeps the invitation itself from being stored.
+      await expect(invite(linda.id, 'dana@example.com')).rejects.toMatchObject({
+        cause: { message: expect.stringContaining('row-level security') },
+      });
+      expect(await slotsUsedOn(linda.id)).toBe(3);
     });
   });
 
@@ -578,6 +886,75 @@ describeIfEnv('Multi-plan integration', () => {
     });
   });
 
+  describe('a first device key for a user with no plan', () => {
+    const deviceKey = (label: string) => ({
+      publicKey: `public-key-${label}`,
+      keyType: 'device' as const,
+      deviceLabel: label,
+    });
+
+    it('registers the key, and a plan started later gets a copy for it', async () => {
+      // Someone invited as a trusted contact: an account, no plan, no keys.
+      await seedUser('plan_test_first_key');
+      actAs('plan_test_first_key');
+
+      const key = await encryptionService.registerPublicKey(deviceKey('phone'));
+      expect(key.keyVersion).toBe(1);
+      expect(await plansService.findAll()).toEqual([]);
+
+      // Their first plan must now carry a copy for that key.
+      await expect(createFor('Linda')).rejects.toBeInstanceOf(
+        BadRequestException,
+      );
+      const plan = await createFor('Linda', {
+        deks: [{ encryptedDek: 'wrapped-for-key-1', keyVersion: 1 }],
+      });
+      expect(plan.e2eeEnabled).toBe(true);
+    });
+
+    it('gives first keys registered at once different versions', async () => {
+      await seedUser('plan_test_first_key_race');
+      actAs('plan_test_first_key_race');
+
+      const keys = await Promise.all(
+        ['phone', 'tablet', 'laptop'].map((label) =>
+          encryptionService.registerPublicKey(deviceKey(label)),
+        ),
+      );
+
+      expect(keys.map((key) => key.keyVersion).sort()).toEqual([1, 2, 3]);
+    });
+
+    it('refuses a recovery key as the first key', async () => {
+      await seedUser('plan_test_first_key_recovery');
+      actAs('plan_test_first_key_recovery');
+
+      await expect(
+        encryptionService.registerPublicKey({
+          publicKey: 'public-key-recovery',
+          keyType: 'recovery',
+        }),
+      ).rejects.toBeInstanceOf(NotFoundException);
+    });
+
+    it('refuses first-launch setup once a key exists', async () => {
+      await seedUser('plan_test_first_key_setup', 'individual');
+      actAs('plan_test_first_key_setup');
+      await encryptionService.registerPublicKey(deviceKey('phone'));
+      const plan = await createFor('Linda', {
+        deks: [{ encryptedDek: 'wrapped-for-key-1', keyVersion: 1 }],
+      });
+
+      await expect(
+        encryptionService.setupEncryption({
+          planId: plan.id,
+          publicKey: 'public-key-other',
+          encryptedDek: 'wrapped',
+        }),
+      ).rejects.toBeInstanceOf(ConflictException);
+    });
+  });
+
   describe('editing a plan', () => {
     const update = (planId: string, body: unknown) =>
       plansService.update(planId, updatePlanSchema.parse(body));
@@ -617,6 +994,41 @@ describeIfEnv('Multi-plan integration', () => {
       await expect(
         update(plan.id, { forName: 'Linda' }),
       ).rejects.toBeInstanceOf(BadRequestException);
+    });
+
+    it("refuses the user's own email as the other person's email", async () => {
+      await seedUser('plan_test_edit_own_email');
+      actAs('plan_test_edit_own_email');
+      const plan = await createFor('Linda', {
+        forEmail: 'linda.rivera@example.com',
+      });
+
+      await expect(
+        update(plan.id, { forEmail: 'Plan_Test_Edit_Own_Email@Example.com' }),
+      ).rejects.toBeInstanceOf(BadRequestException);
+      expect((await update(plan.id, {})).forEmail).toBe(
+        'linda.rivera@example.com',
+      );
+    });
+
+    it("clears the other person's last name and email with null", async () => {
+      await seedUser('plan_test_edit_clear');
+      actAs('plan_test_edit_clear');
+      const plan = await createFor('Linda', {
+        forLastName: 'Rivera',
+        forEmail: 'linda.rivera@example.com',
+      });
+
+      const cleared = await update(plan.id, {
+        forLastName: null,
+        forEmail: null,
+      });
+
+      expect(cleared).toMatchObject({
+        forName: 'Linda',
+        forLastName: null,
+        forEmail: null,
+      });
     });
 
     it("can't change the plan type or clear the first name", () => {

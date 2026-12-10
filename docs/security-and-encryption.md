@@ -1,6 +1,6 @@
 # Legacy Made — Security & Encryption Reference
 
-*Internal Reference Document — Backend/API Focus*
+_Internal Reference Document — Backend/API Focus_
 
 ---
 
@@ -24,13 +24,13 @@ The decision to implement end-to-end encryption from the outset, rather than ret
 
 ## 2. Core Security Principles
 
-| Principle | Description |
-|---|---|
-| **Data belongs to the user** | Legacy Made's servers store encrypted ciphertext. Without the user's key, the data is meaningless — including to Legacy Made. |
-| **Encryption covers everything** | All personal data — text fields, images, documents, and video — is encrypted before it leaves the user's device. |
-| **Transparency over trust** | Where Legacy Made does hold keys (account recovery), users are given a clear, plain-language explanation before opting in. |
-| **No passwords stored** | Users are guided to record where and how to find passwords, not the passwords themselves. Legacy Made is not a password manager. |
-| **Architecture over promises** | Security guarantees are built into the system design, not asserted in marketing copy. |
+| Principle                        | Description                                                                                                                      |
+| -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| **Data belongs to the user**     | Legacy Made's servers store encrypted ciphertext. Without the user's key, the data is meaningless — including to Legacy Made.    |
+| **Encryption covers everything** | All personal data — text fields, images, documents, and video — is encrypted before it leaves the user's device.                 |
+| **Transparency over trust**      | Where Legacy Made does hold keys (account recovery), users are given a clear, plain-language explanation before opting in.       |
+| **No passwords stored**          | Users are guided to record where and how to find passwords, not the passwords themselves. Legacy Made is not a password manager. |
+| **Architecture over promises**   | Security guarantees are built into the system design, not asserted in marketing copy.                                            |
 
 ---
 
@@ -93,7 +93,7 @@ If a trusted contact's access is revoked, their server-side DEK copies for that 
 
 ---
 
-## 8. Access Upon Passing *(Future Feature)*
+## 8. Access Upon Passing _(Future Feature)_
 
 The ability to deliver a user's plan to designated contacts after the user has passed is a planned future capability. It is not included in the current release.
 
@@ -109,6 +109,7 @@ When this feature is introduced, it will require Legacy Made to hold an escrow k
 - Offer SOC 2 certification at this stage — this is a future milestone tied to enterprise expansion
 
 ---
+
 ---
 
 # PART TWO — Technical Implementation Reference
@@ -117,15 +118,15 @@ When this feature is introduced, it will require Legacy Made to hold an escrow k
 
 ## T1. Stack Context
 
-| Component | Detail |
-|---|---|
-| **Database** | Neon (PostgreSQL) with Drizzle ORM and Row Level Security |
-| **API** | NestJS — all key management and DEK operations handled here; encryption/decryption happens on-device |
-| **Auth** | Clerk — OTP-based, passwordless. No stable secret for key derivation. |
-| **Storage** | Cloudflare R2 — images, documents, video (MP4). Presigned URLs for access control. |
-| **Mobile** | Expo (React Native) — iOS Keychain / Android Keystore for secure enclave storage |
+| Component          | Detail                                                                                                                      |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------- |
+| **Database**       | Neon (PostgreSQL) with Drizzle ORM and Row Level Security                                                                   |
+| **API**            | NestJS — all key management and DEK operations handled here; encryption/decryption happens on-device                        |
+| **Auth**           | Clerk — OTP-based, passwordless. No stable secret for key derivation.                                                       |
+| **Storage**        | Cloudflare R2 — images, documents, video (MP4). Presigned URLs for access control.                                          |
+| **Mobile**         | Expo (React Native) — iOS Keychain / Android Keystore for secure enclave storage                                            |
 | **Key Management** | AWS KMS (RSA_4096 asymmetric key for escrow, symmetric CMK retained for other uses) — holds Legacy Made's recovery key only |
-| **Video** | No managed platform. MP4 stored in R2, played natively on device. |
+| **Video**          | No managed platform. MP4 stored in R2, played natively on device.                                                           |
 
 ---
 
@@ -155,9 +156,9 @@ Each user has one or more ECDH key pairs (P-256 curve). Public keys are stored s
 
 Each user can register multiple public keys. Each key has a server-assigned `keyVersion` (monotonically increasing per user) and a `keyType`:
 
-| Key Type | Purpose |
-|---|---|
-| `device` | Generated on a specific device, stored in that device's secure enclave |
+| Key Type   | Purpose                                                                   |
+| ---------- | ------------------------------------------------------------------------- |
+| `device`   | Generated on a specific device, stored in that device's secure enclave    |
 | `recovery` | Offline backup key (downloadable file, recovery phrase, password manager) |
 
 Keys also carry an optional `deviceLabel` (e.g. "iPhone 15") for user-facing identification.
@@ -174,8 +175,11 @@ Each plan has its own DEK. Encrypted DEK copies are scoped to `(planId, ownerId,
 
 A user can own several plans: at most one of their own (`plan_type = 'self'`) and plans they manage for other people (`plan_type = 'dependent'`). Each has its own DEK.
 
-- `POST /plans` creates a plan. Once the user has device keys, the request must carry `deks`: the new plan's DEK wrapped for **each** active device key (`{ encryptedDek, keyVersion }`). The plan and its copies are inserted in one transaction and the plan starts with `e2ee_enabled = true`, so no plan exists that one of the owner's devices can't unlock.
-- A user with no keys yet (their first plan) sends no `deks`, then runs the First Launch Flow below for that plan.
+- `POST /plans` creates a plan. When the account has active device keys, the request must carry `deks`: the new plan's DEK wrapped for **each** of them (`{ encryptedDek, keyVersion }`). The plan and its copies are inserted in one transaction and the plan starts with `e2ee_enabled = true`, so it has a copy for every device key that was active when it was created.
+- When the account has no active device key, the request carries no `deks` (an empty array counts as none; sending copies is a `400`). The plan is created without a key and the client sets one up afterwards:
+  - No keys at all (the first plan): run the First Launch Flow below for that plan.
+  - Keys, but no active device key (for example only a recovery key, or every device key deactivated): `POST /encryption/setup` answers `409` here. Register this device's key with `POST /encryption/keys`, then store the plan's DEK with `POST /encryption/deks`.
+- That is the whole guarantee: a plan created without `deks` has no key until the client adds one, and a device key registered later gets its copy through the usual `POST /encryption/deks` flow.
 - Recovery-document and escrow copies for the new plan are added afterwards with `POST /encryption/deks` and `POST /encryption/escrow`. A recovery document made before the plan existed doesn't cover it.
 - `GET /plans/me` (app versions before multi-plan) always returns the user's **oldest** plan. Those versions keep one DEK per device, so the plan they see must not change when the user adds a plan from a newer app.
 
@@ -192,6 +196,15 @@ A user can own several plans: at most one of their own (`plan_type = 'self'`) an
 2. Server uses `SELECT ... FOR UPDATE` to lock the user's key rows and determine the next version
 3. Server inserts the new key with `keyVersion: maxExisting + 1`
 4. Client is responsible for re-encrypting DEK copies for the new key version
+
+### A First Key Without a Plan
+
+A user can have an account and no plan: someone who was only invited as a trusted contact, or who deleted every plan. A plan's owner can only share the plan's DEK with a user who has a registered key, so such a user registers a device key on its own.
+
+1. Client calls `POST /encryption/keys` with `keyType: 'device'`
+2. Server finds no keys, waits for the user row (it can lag sign-up), takes a per-user advisory lock and inserts the key as `keyVersion: 1`
+3. A recovery key as the first key is refused (`404`)
+4. When that user later starts a plan, the account has an active device key, so `POST /plans` must carry `deks` (see Plans After the First). `POST /encryption/setup` answers `409` for them.
 
 ### Key Deletion
 
@@ -213,7 +226,7 @@ The client fetches the KMS RSA_4096 public key via `GET /encryption/escrow/publi
 
 **Disclosure shown to user at opt-in:**
 
-> *"Enabling Legacy Made account recovery allows us to decrypt and retrieve your plan data if you lose access to all your devices. Your data is protected by industry-standard security practices and our recovery key is stored in a dedicated hardware security system. This is optional — you can use a personal backup instead."*
+> _"Enabling Legacy Made account recovery allows us to decrypt and retrieve your plan data if you lose access to all your devices. Your data is protected by industry-standard security practices and our recovery key is stored in a dedicated hardware security system. This is optional — you can use a personal backup instead."_
 
 **Revocation:** Users can revoke escrow at any time via `DELETE /encryption/escrow?planId=<uuid>`. This deletes the escrow DEK copy and logs an `escrow_revoked` audit event. Once revoked, Legacy Made can no longer decrypt the user's data for that plan via KMS. The user is notified by email.
 
@@ -244,24 +257,24 @@ The DEK architecture naturally supports multiple recipients. For each party who 
 
 ### What Is Stored Server-Side
 
-| Data | Stored Server-Side? | Encrypted? |
-|---|---|---|
-| Content (text, files, video) | Yes — R2 / Neon | Yes — AES-256-GCM with plan DEK |
-| DEK (owner's copy, per key version) | Yes — Neon | Yes — with owner's public key |
-| DEK (trusted contact copy, per key version) | Yes — Neon | Yes — with contact's public key |
-| DEK (escrow copy) | Yes — Neon | Yes — with KMS recovery key |
-| User's public keys | Yes — Neon | No — intentionally public |
-| User's private keys | No | Device secure enclave only |
-| File `isEncrypted` flag | Yes — Neon | No — metadata needed for client rendering |
+| Data                                        | Stored Server-Side? | Encrypted?                                |
+| ------------------------------------------- | ------------------- | ----------------------------------------- |
+| Content (text, files, video)                | Yes — R2 / Neon     | Yes — AES-256-GCM with plan DEK           |
+| DEK (owner's copy, per key version)         | Yes — Neon          | Yes — with owner's public key             |
+| DEK (trusted contact copy, per key version) | Yes — Neon          | Yes — with contact's public key           |
+| DEK (escrow copy)                           | Yes — Neon          | Yes — with KMS recovery key               |
+| User's public keys                          | Yes — Neon          | No — intentionally public                 |
+| User's private keys                         | No                  | Device secure enclave only                |
+| File `isEncrypted` flag                     | Yes — Neon          | No — metadata needed for client rendering |
 
 ### DEK Types
 
-| `dekType` | Description |
-|---|---|
-| `device` | Plan DEK encrypted with one of the owner's device public keys. One per device key version. |
-| `recovery` | Plan DEK encrypted with the owner's recovery public key. One per recovery key version. |
-| `contact` | Plan DEK encrypted with a trusted contact's public key. One per key version per contact. |
-| `escrow` | Plan DEK encrypted with KMS. `keyVersion: 0`. One per plan (if opted in). Created only via `POST /encryption/escrow`. |
+| `dekType`  | Description                                                                                                           |
+| ---------- | --------------------------------------------------------------------------------------------------------------------- |
+| `device`   | Plan DEK encrypted with one of the owner's device public keys. One per device key version.                            |
+| `recovery` | Plan DEK encrypted with the owner's recovery public key. One per recovery key version.                                |
+| `contact`  | Plan DEK encrypted with a trusted contact's public key. One per key version per contact.                              |
+| `escrow`   | Plan DEK encrypted with KMS. `keyVersion: 0`. One per plan (if opted in). Created only via `POST /encryption/escrow`. |
 
 > **Note:** The `POST /encryption/deks` endpoint accepts `device`, `recovery`, and `contact` types only. Escrow DEKs are exclusively managed through the `POST /encryption/escrow` endpoint to enforce KMS encryption.
 
@@ -314,21 +327,21 @@ Expired sessions are cleaned up by a scheduled cron job (hourly).
 
 ### Asymmetric Key (Escrow — RSA_4096)
 
-| Setting | Value |
-|---|---|
-| **Key type** | Asymmetric RSA_4096, key usage ENCRYPT_DECRYPT |
-| **Algorithm** | RSAES_OAEP_SHA_256 |
-| **Region** | Configurable via `AWS_KMS_REGION` (default: `us-east-1`) |
+| Setting            | Value                                                                                                          |
+| ------------------ | -------------------------------------------------------------------------------------------------------------- |
+| **Key type**       | Asymmetric RSA_4096, key usage ENCRYPT_DECRYPT                                                                 |
+| **Algorithm**      | RSAES_OAEP_SHA_256                                                                                             |
+| **Region**         | Configurable via `AWS_KMS_REGION` (default: `us-east-1`)                                                       |
 | **Access control** | Dedicated IAM credentials scoped to the NestJS API only (`AWS_ACCESS_KEY_ID_KMS`, `AWS_SECRET_ACCESS_KEY_KMS`) |
-| **Audit logging** | All KMS operations logged to AWS CloudTrail |
+| **Audit logging**  | All KMS operations logged to AWS CloudTrail                                                                    |
 
 The public key is served to clients via `GET /encryption/escrow/public-key` (cached server-side for 24 hours). Clients encrypt DEKs locally with RSA-OAEP-SHA256. The private key never leaves KMS hardware — only used for recovery decryption.
 
 ### Symmetric Key (Retained)
 
-| Setting | Value |
-|---|---|
-| **Key type** | Symmetric AES-256 CMK |
+| Setting          | Value                            |
+| ---------------- | -------------------------------- |
+| **Key type**     | Symmetric AES-256 CMK            |
 | **Key rotation** | Enable automatic annual rotation |
 
 The symmetric key (`AWS_KMS_KEY_ARN`) is retained for potential future uses but is no longer used for escrow operations.
@@ -338,11 +351,7 @@ The symmetric key (`AWS_KMS_KEY_ARN`) is retained for potential future uses but 
 ```json
 {
   "Effect": "Allow",
-  "Action": [
-    "kms:Decrypt",
-    "kms:GetPublicKey",
-    "kms:DescribeKey"
-  ],
+  "Action": ["kms:Decrypt", "kms:GetPublicKey", "kms:DescribeKey"],
   "Resource": "<AWS_KMS_ASYMMETRIC_KEY_ARN>"
 }
 ```
@@ -367,22 +376,24 @@ The RSA private key never exists in application code or the Neon database. All d
 
 Stores ECDH P-256 public keys. Each user can have multiple keys (one per device + recovery keys).
 
-| Column | Type | Notes |
-|---|---|---|
-| `id` | UUID PK | Auto-generated |
-| `user_id` | TEXT FK → users | Not unique (multi-key) |
-| `public_key` | TEXT | Base64-encoded SPKI public key |
-| `key_version` | INTEGER | Server-assigned, monotonically increasing per user |
-| `key_type` | TEXT | `'device'` or `'recovery'` |
-| `device_label` | TEXT | Nullable. e.g. "iPhone 15" |
-| `created_at` | TIMESTAMPTZ | |
-| `updated_at` | TIMESTAMPTZ | |
+| Column         | Type            | Notes                                              |
+| -------------- | --------------- | -------------------------------------------------- |
+| `id`           | UUID PK         | Auto-generated                                     |
+| `user_id`      | TEXT FK → users | Not unique (multi-key)                             |
+| `public_key`   | TEXT            | Base64-encoded SPKI public key                     |
+| `key_version`  | INTEGER         | Server-assigned, monotonically increasing per user |
+| `key_type`     | TEXT            | `'device'` or `'recovery'`                         |
+| `device_label` | TEXT            | Nullable. e.g. "iPhone 15"                         |
+| `created_at`   | TIMESTAMPTZ     |                                                    |
+| `updated_at`   | TIMESTAMPTZ     |                                                    |
 
 **Indexes:**
+
 - `UNIQUE(user_id, key_version)`
 - `INDEX(user_id)`
 
 **RLS policies:**
+
 - Any authenticated user can SELECT (public keys are public by definition)
 - Only the key owner can INSERT/UPDATE/DELETE
 
@@ -390,25 +401,27 @@ Stores ECDH P-256 public keys. Each user can have multiple keys (one per device 
 
 Stores encrypted DEK copies. Per-plan isolation with multi-key support.
 
-| Column | Type | Notes |
-|---|---|---|
-| `id` | UUID PK | Auto-generated |
-| `plan_id` | UUID FK → plans | Cascade delete |
-| `owner_id` | TEXT FK → users | The plan owner |
-| `recipient_id` | TEXT FK → users | Who this copy is for |
-| `dek_type` | TEXT | `'device'`, `'recovery'`, `'contact'`, or `'escrow'` |
-| `encrypted_dek` | TEXT | Base64-encoded ciphertext |
-| `key_version` | INTEGER | Matches recipient's key version used to encrypt |
-| `created_at` | TIMESTAMPTZ | |
-| `updated_at` | TIMESTAMPTZ | |
+| Column          | Type            | Notes                                                |
+| --------------- | --------------- | ---------------------------------------------------- |
+| `id`            | UUID PK         | Auto-generated                                       |
+| `plan_id`       | UUID FK → plans | Cascade delete                                       |
+| `owner_id`      | TEXT FK → users | The plan owner                                       |
+| `recipient_id`  | TEXT FK → users | Who this copy is for                                 |
+| `dek_type`      | TEXT            | `'device'`, `'recovery'`, `'contact'`, or `'escrow'` |
+| `encrypted_dek` | TEXT            | Base64-encoded ciphertext                            |
+| `key_version`   | INTEGER         | Matches recipient's key version used to encrypt      |
+| `created_at`    | TIMESTAMPTZ     |                                                      |
+| `updated_at`    | TIMESTAMPTZ     |                                                      |
 
 **Indexes:**
+
 - `UNIQUE(plan_id, owner_id, recipient_id, key_version, dek_type)`
 - `INDEX(plan_id)`
 - `INDEX(owner_id)`
 - `INDEX(recipient_id)`
 
 **RLS policies:**
+
 - Owner can manage all DEK copies (full CRUD); INSERT requires plan ownership (`userOwnsPlan`) to prevent orphaned DEKs for non-owned plans
 - Recipients can SELECT their own copies
 
@@ -416,34 +429,36 @@ Stores encrypted DEK copies. Per-plan isolation with multi-key support.
 
 Audit trail for all KMS recovery operations.
 
-| Column | Type | Notes |
-|---|---|---|
-| `id` | UUID PK | |
-| `user_id` | TEXT FK → users | |
-| `event_type` | TEXT | `'recovery_key_registered'`, `'recovery_key_deregistered'`, `'escrow_recovery_initiated'`, `'escrow_recovery_completed'`, `'escrow_recovery_failed'`, `'escrow_revoked'` |
-| `ip_address` | TEXT | Nullable |
-| `user_agent` | TEXT | Nullable |
-| `details` | JSONB | Nullable — e.g. `{ newPublicKey }` or `{ error }` |
-| `created_at` | TIMESTAMPTZ | |
+| Column       | Type            | Notes                                                                                                                                                                    |
+| ------------ | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `id`         | UUID PK         |                                                                                                                                                                          |
+| `user_id`    | TEXT FK → users |                                                                                                                                                                          |
+| `event_type` | TEXT            | `'recovery_key_registered'`, `'recovery_key_deregistered'`, `'escrow_recovery_initiated'`, `'escrow_recovery_completed'`, `'escrow_recovery_failed'`, `'escrow_revoked'` |
+| `ip_address` | TEXT            | Nullable                                                                                                                                                                 |
+| `user_agent` | TEXT            | Nullable                                                                                                                                                                 |
+| `details`    | JSONB           | Nullable — e.g. `{ newPublicKey }` or `{ error }`                                                                                                                        |
+| `created_at` | TIMESTAMPTZ     |                                                                                                                                                                          |
 
 **RLS policies:**
+
 - Users can SELECT and INSERT their own events only
 
 ### `device_linking_sessions` Table
 
 Ephemeral sessions for QR-based device linking.
 
-| Column | Type | Notes |
-|---|---|---|
-| `id` | UUID PK | |
-| `user_id` | TEXT FK → users | |
-| `session_code` | TEXT UNIQUE | Random 16-byte base64url |
-| `payload` | TEXT | Nullable — encrypted payload deposited by source device |
-| `status` | TEXT | `'pending'` → `'claimed'` → `'completed'` / `'expired'` |
-| `expires_at` | TIMESTAMPTZ | 5 minutes from creation |
-| `created_at` | TIMESTAMPTZ | |
+| Column         | Type            | Notes                                                   |
+| -------------- | --------------- | ------------------------------------------------------- |
+| `id`           | UUID PK         |                                                         |
+| `user_id`      | TEXT FK → users |                                                         |
+| `session_code` | TEXT UNIQUE     | Random 16-byte base64url                                |
+| `payload`      | TEXT            | Nullable — encrypted payload deposited by source device |
+| `status`       | TEXT            | `'pending'` → `'claimed'` → `'completed'` / `'expired'` |
+| `expires_at`   | TIMESTAMPTZ     | 5 minutes from creation                                 |
+| `created_at`   | TIMESTAMPTZ     |                                                         |
 
 **RLS policies:**
+
 - Users can only access their own sessions
 
 ### `files` Table — E2EE Addition
@@ -462,58 +477,58 @@ All endpoints are under the `/encryption` controller and require Clerk authentic
 
 ### Setup & Keys
 
-| Method | Path | Body / Params | Description |
-|---|---|---|---|
-| `POST` | `/encryption/setup` | `{ publicKey, planId, encryptedDek, deviceLabel? }` | First-launch atomic setup. Creates first key (`keyVersion: 1`, `keyType: 'device'`) and owner DEK copy. 409 if keys exist. Rate-limited. |
-| `POST` | `/encryption/keys` | `{ publicKey, keyType, deviceLabel? }` | Register additional key. Requires existing keys. Server assigns next `keyVersion`. Rate-limited. |
-| `DELETE` | `/encryption/keys/:keyVersion` | | Delete a device key and all its DEK copies. Recovery keys cannot be deleted here. |
-| `GET` | `/encryption/keys/me` | | Get all keys for current user. Returns array (empty if none). |
-| `GET` | `/encryption/keys/:userId` | | Get another user's public keys. Returns array with `keyType` and `deviceLabel`. |
+| Method   | Path                           | Body / Params                                       | Description                                                                                                                              |
+| -------- | ------------------------------ | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST`   | `/encryption/setup`            | `{ publicKey, planId, encryptedDek, deviceLabel? }` | First-launch atomic setup. Creates first key (`keyVersion: 1`, `keyType: 'device'`) and owner DEK copy. 409 if keys exist. Rate-limited. |
+| `POST`   | `/encryption/keys`             | `{ publicKey, keyType, deviceLabel? }`              | Register additional key. Requires existing keys. Server assigns next `keyVersion`. Rate-limited.                                         |
+| `DELETE` | `/encryption/keys/:keyVersion` |                                                     | Delete a device key and all its DEK copies. Recovery keys cannot be deleted here.                                                        |
+| `GET`    | `/encryption/keys/me`          |                                                     | Get all keys for current user. Returns array (empty if none).                                                                            |
+| `GET`    | `/encryption/keys/:userId`     |                                                     | Get another user's public keys. Returns array with `keyType` and `deviceLabel`.                                                          |
 
 ### Encrypted DEKs
 
-| Method | Path | Body / Query | Description |
-|---|---|---|---|
-| `POST` | `/encryption/deks` | `{ planId, recipientId, dekType, encryptedDek, keyVersion }` | Store/upsert a DEK copy. `dekType` must be `device`, `recovery`, or `contact`. |
-| `PUT` | `/encryption/deks` | `{ planId, newDeks: [{ recipientId, dekType, encryptedDek, keyVersion }] }` | Atomic DEK rotation. Deletes all non-escrow DEK copies for the plan, inserts new set. Rate-limited. |
-| `GET` | `/encryption/deks/mine/:ownerId` | `?planId=<uuid>` (required) | Get my DEK copies from a specific owner for a plan. Returns array. |
-| `GET` | `/encryption/deks` | `?planId=<uuid>` (optional) | List all DEK copies I own. Optional plan filter. |
-| `DELETE` | `/encryption/deks` | `?planId=<uuid>&dekType=<type>&recipientId=<string>&keyVersion=<int>` | Delete DEK copies by type and plan. `recipientId` and `keyVersion` optional. |
-| `GET` | `/encryption/deks/status/:ownerId/:recipientId` | `?planId=<uuid>` (required) | Check DEK status. Returns `{ exists, deks: [{ dekType, keyVersion }] }`. |
+| Method   | Path                                            | Body / Query                                                                | Description                                                                                         |
+| -------- | ----------------------------------------------- | --------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `POST`   | `/encryption/deks`                              | `{ planId, recipientId, dekType, encryptedDek, keyVersion }`                | Store/upsert a DEK copy. `dekType` must be `device`, `recovery`, or `contact`.                      |
+| `PUT`    | `/encryption/deks`                              | `{ planId, newDeks: [{ recipientId, dekType, encryptedDek, keyVersion }] }` | Atomic DEK rotation. Deletes all non-escrow DEK copies for the plan, inserts new set. Rate-limited. |
+| `GET`    | `/encryption/deks/mine/:ownerId`                | `?planId=<uuid>` (required)                                                 | Get my DEK copies from a specific owner for a plan. Returns array.                                  |
+| `GET`    | `/encryption/deks`                              | `?planId=<uuid>` (optional)                                                 | List all DEK copies I own. Optional plan filter.                                                    |
+| `DELETE` | `/encryption/deks`                              | `?planId=<uuid>&dekType=<type>&recipientId=<string>&keyVersion=<int>`       | Delete DEK copies by type and plan. `recipientId` and `keyVersion` optional.                        |
+| `GET`    | `/encryption/deks/status/:ownerId/:recipientId` | `?planId=<uuid>` (required)                                                 | Check DEK status. Returns `{ exists, deks: [{ dekType, keyVersion }] }`.                            |
 
 ### Escrow & Recovery
 
-| Method | Path | Body | Description |
-|---|---|---|---|
-| `GET` | `/encryption/escrow/public-key` | | Get KMS RSA_4096 public key (base64 SPKI/DER). Client uses this to encrypt the DEK locally. Rate-limited. |
-| `POST` | `/encryption/escrow` | `{ planId, encryptedDek }` | Enable KMS escrow for a plan. Client sends RSA-OAEP ciphertext; server stores directly. Rate-limited. |
-| `DELETE` | `/encryption/escrow?planId=<uuid>` | | Revoke KMS escrow for a plan. Deletes escrow DEK copy. Logs event, sends email. Rate-limited. |
-| `POST` | `/encryption/recovery` | `{ planId, newPublicKey }` | Initiate recovery. Returns DEK plaintext. Logs event, sends email. Rate-limited. |
-| `GET` | `/encryption/recovery/events` | | Get recovery audit history. |
+| Method   | Path                               | Body                       | Description                                                                                               |
+| -------- | ---------------------------------- | -------------------------- | --------------------------------------------------------------------------------------------------------- |
+| `GET`    | `/encryption/escrow/public-key`    |                            | Get KMS RSA_4096 public key (base64 SPKI/DER). Client uses this to encrypt the DEK locally. Rate-limited. |
+| `POST`   | `/encryption/escrow`               | `{ planId, encryptedDek }` | Enable KMS escrow for a plan. Client sends RSA-OAEP ciphertext; server stores directly. Rate-limited.     |
+| `DELETE` | `/encryption/escrow?planId=<uuid>` |                            | Revoke KMS escrow for a plan. Deletes escrow DEK copy. Logs event, sends email. Rate-limited.             |
+| `POST`   | `/encryption/recovery`             | `{ planId, newPublicKey }` | Initiate recovery. Returns DEK plaintext. Logs event, sends email. Rate-limited.                          |
+| `GET`    | `/encryption/recovery/events`      |                            | Get recovery audit history.                                                                               |
 
 ### Device Linking
 
-| Method | Path | Body | Description |
-|---|---|---|---|
-| `POST` | `/encryption/device-link/session` | | Create linking session. Returns `{ sessionCode, expiresAt }`. Rate-limited. |
-| `POST` | `/encryption/device-link/deposit` | `{ sessionCode, encryptedPayload }` | Deposit payload into pending session. |
-| `POST` | `/encryption/device-link/claim` | `{ sessionCode }` | Claim session payload. Returns `{ payload }`. |
+| Method | Path                              | Body                                | Description                                                                 |
+| ------ | --------------------------------- | ----------------------------------- | --------------------------------------------------------------------------- |
+| `POST` | `/encryption/device-link/session` |                                     | Create linking session. Returns `{ sessionCode, expiresAt }`. Rate-limited. |
+| `POST` | `/encryption/device-link/deposit` | `{ sessionCode, encryptedPayload }` | Deposit payload into pending session.                                       |
+| `POST` | `/encryption/device-link/claim`   | `{ sessionCode }`                   | Claim session payload. Returns `{ payload }`.                               |
 
 ### Plan E2EE Status
 
-| Method | Path | Description |
-|---|---|---|
-| `POST` | `/encryption/plans/:planId/enable` | Enable E2EE for a plan. |
-| `GET` | `/encryption/plans/:planId/status` | Get E2EE status for a plan. |
+| Method | Path                               | Description                 |
+| ------ | ---------------------------------- | --------------------------- |
+| `POST` | `/encryption/plans/:planId/enable` | Enable E2EE for a plan.     |
+| `GET`  | `/encryption/plans/:planId/status` | Get E2EE status for a plan. |
 
 ### Rate Limits
 
-| Endpoint Group | Short (per second) | Medium (per minute) |
-|---|---|---|
-| Setup, key registration | 3 / 1s | 10 / 60s |
-| Escrow public key | 3 / 1s | 10 / 60s |
-| Escrow enable/revoke, recovery | 1 / 10s | 3 / 60s |
-| Device link session | 3 / 1s | 10 / 60s |
+| Endpoint Group                 | Short (per second) | Medium (per minute) |
+| ------------------------------ | ------------------ | ------------------- |
+| Setup, key registration        | 3 / 1s             | 10 / 60s            |
+| Escrow public key              | 3 / 1s             | 10 / 60s            |
+| Escrow enable/revoke, recovery | 1 / 10s            | 3 / 60s             |
+| Device link session            | 3 / 1s             | 10 / 60s            |
 
 ---
 
@@ -521,13 +536,13 @@ All endpoints are under the `/encryption` controller and require Clerk authentic
 
 Security is enforced at multiple independent layers. Bypassing one does not compromise the others.
 
-| Layer | Description |
-|---|---|
-| **Layer 1 — Clerk Auth** | All API requests require a valid Clerk JWT. No unauthenticated access to any endpoint. |
+| Layer                     | Description                                                                                                                                                                          |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Layer 1 — Clerk Auth**  | All API requests require a valid Clerk JWT. No unauthenticated access to any endpoint.                                                                                               |
 | **Layer 2 — RLS in Neon** | PostgreSQL Row Level Security restricts database reads to rows the authenticated user owns or has been granted access to. `app.user_id` is set via `SET LOCAL` in every transaction. |
-| **Layer 3 — Signed URLs** | R2 media is never publicly accessible. All reads require a time-limited presigned URL generated by the NestJS API after auth checks pass. |
-| **Layer 4 — E2EE** | Even if all prior layers were bypassed, all content is encrypted. Without the DEK, ciphertext is useless. |
-| **Layer 5 — KMS** | The recovery key is held in AWS KMS hardware. It cannot be extracted — only used via authenticated API calls, all of which are logged to CloudTrail. |
+| **Layer 3 — Signed URLs** | R2 media is never publicly accessible. All reads require a time-limited presigned URL generated by the NestJS API after auth checks pass.                                            |
+| **Layer 4 — E2EE**        | Even if all prior layers were bypassed, all content is encrypted. Without the DEK, ciphertext is useless.                                                                            |
+| **Layer 5 — KMS**         | The recovery key is held in AWS KMS hardware. It cannot be extracted — only used via authenticated API calls, all of which are logged to CloudTrail.                                 |
 
 ---
 
@@ -564,6 +579,7 @@ During recovery operations, DEK plaintext is transiently present in server memor
 With the asymmetric escrow model, the server never sees plaintext during escrow enrollment (the client encrypts locally). Plaintext exposure is limited to recovery operations only.
 
 This is a fundamental runtime limitation, not a code defect. The risk is mitigated by:
+
 - TLS transport encryption for all request/response data
 - Short-lived request contexts (strings are scoped to handler functions)
 - Key material is only transiently present during recovery operations (not enrollment)
@@ -577,10 +593,10 @@ When a previously revoked trusted contact is re-invited, their `clerkUserId` is 
 
 ## T13. Deliberately Deferred
 
-| Item | Notes |
-|---|---|
-| **SOC 2 Certification** | Deferred until product matures and enterprise expansion is prioritized. |
-| **Password Storage** | Not supported. Users guided to store location/hint only. |
-| **Access Upon Passing** | Future feature. Architecture supports it via per-plan escrow DEK. |
+| Item                       | Notes                                                                                                                         |
+| -------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| **SOC 2 Certification**    | Deferred until product matures and enterprise expansion is prioritized.                                                       |
+| **Password Storage**       | Not supported. Users guided to store location/hint only.                                                                      |
+| **Access Upon Passing**    | Future feature. Architecture supports it via per-plan escrow DEK.                                                             |
 | **DEK Rotation on Revoke** | Accepted limitation. Server-side DEK deletion is sufficient. Rotation adds significant complexity for marginal security gain. |
-| **Video DRM** | Not applicable — no managed video platform. MP4 in R2 with E2EE. |
+| **Video DRM**              | Not applicable — no managed video platform. MP4 in R2 with E2EE.                                                              |

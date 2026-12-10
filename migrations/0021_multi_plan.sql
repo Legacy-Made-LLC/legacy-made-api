@@ -1,3 +1,10 @@
+-- Hand-added. Migrations run at API boot, inside one transaction. The ALTERs
+-- below need a brief exclusive lock on "plans" and "users". If another session
+-- holds a lock on either table, fail this boot after 5 seconds instead of
+-- waiting: a waiting ALTER makes every other "plans" query queue behind it.
+-- The previous deploy keeps serving and the platform retries the boot.
+-- SET LOCAL lasts until the end of the migration transaction.
+SET LOCAL lock_timeout = '5s';--> statement-breakpoint
 ALTER TABLE "plans" ADD COLUMN "nickname" text;--> statement-breakpoint
 ALTER TABLE "plans" ADD COLUMN "for_last_name" text;--> statement-breakpoint
 ALTER TABLE "plans" ADD COLUMN "for_called_name" text;--> statement-breakpoint
