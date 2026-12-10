@@ -35,6 +35,13 @@ export function oldestPlanFirst() {
 export const PLAN_RECOVERY_WINDOW_DAYS = 30;
 
 /**
+ * Pause between two emails of one round of deleted/restored notices, in
+ * milliseconds, so a plan with many trusted contacts doesn't reach the email
+ * provider as a burst.
+ */
+export const PLAN_NOTICE_EMAIL_GAP_MS = 500;
+
+/**
  * The recovery window in seconds. A "day" here is exactly 24 hours, so the
  * SQL conditions below and `planPurgeAt` agree whatever the database
  * session's time zone is.

@@ -4,8 +4,11 @@ import { BaseEmail, paragraph } from './base';
 
 interface PlanRestoredContactEmailProps {
   contactFirstName: string;
-  /** The plan owner's full name, or a stand-in when they have none. */
-  ownerName: string;
+  /**
+   * The plan owner's full name. Omit when their account has none: the email
+   * then says "the plan's owner".
+   */
+  ownerName?: string;
   /**
    * How the contact's access was set up:
    * - 'immediate': the plan is back in their shared plans
@@ -31,12 +34,16 @@ export const PlanRestoredContactEmail = ({
 
   return (
     <BaseEmail
-      preview={`${ownerName} restored a Legacy Made plan they shared with you`}
-      heading="A plan shared with you is back"
+      preview={
+        ownerName
+          ? `${ownerName} restored a Legacy Made plan you're a trusted contact for`
+          : "A Legacy Made plan you're a trusted contact for was restored"
+      }
+      heading="A plan you're a trusted contact for is back"
     >
       <Text style={paragraph}>Hi {contactFirstName},</Text>
       <Text style={paragraph}>
-        {ownerName} has restored {restoredPlan}.
+        {ownerName ?? "The plan's owner"} has restored {restoredPlan}.
       </Text>
       {accessTiming === 'immediate' ? (
         <Text style={paragraph}>

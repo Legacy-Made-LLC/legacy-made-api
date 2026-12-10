@@ -4,12 +4,16 @@ import { BaseEmail, paragraph } from './base';
 
 interface PlanDeletedContactEmailProps {
   contactFirstName: string;
-  /** The plan owner's full name, or a stand-in when they have none. */
-  ownerName: string;
+  /**
+   * The plan owner's full name. Omit when their account has none: the email
+   * then says "the plan's owner".
+   */
+  ownerName?: string;
   /**
    * How the contact's access was set up:
    * - 'immediate': the plan was in their shared plans
-   * - 'upon_passing': they were named to get access later
+   * - 'upon_passing': they were named to get access later, and could not
+   *   open the plan yet
    */
   accessTiming: 'immediate' | 'upon_passing';
   /**
@@ -28,25 +32,34 @@ export const PlanDeletedContactEmail = ({
   const removedPlan = subjectFirstName
     ? `the Legacy Made plan they manage for ${subjectFirstName}`
     : 'their Legacy Made plan';
+  // How to name the owner at the start of a sentence, and inside one.
+  const ownerAtSentenceStart = ownerName ?? "The plan's owner";
+  const ownerMidSentence = ownerName ?? "the plan's owner";
 
   return (
     <BaseEmail
-      preview={`${ownerName} removed a Legacy Made plan they shared with you`}
-      heading="A plan shared with you was removed"
+      preview={
+        ownerName
+          ? `${ownerName} removed a Legacy Made plan you're a trusted contact for`
+          : "A Legacy Made plan you're a trusted contact for was removed"
+      }
+      heading="A plan you're a trusted contact for was removed"
     >
       <Text style={paragraph}>Hi {contactFirstName},</Text>
       <Text style={paragraph}>
-        {ownerName} has removed {removedPlan}.
+        {ownerAtSentenceStart} has removed {removedPlan}.
       </Text>
       {accessTiming === 'immediate' ? (
         <Text style={paragraph}>
-          The plan no longer appears in Legacy Made for you. If {ownerName}{' '}
-          restores it, your access will return as it was.
+          The whole plan was removed, so it no longer appears in Legacy Made for
+          you. If {ownerMidSentence} restores it, your access will return as it
+          was.
         </Text>
       ) : (
         <Text style={paragraph}>
-          You are no longer set up as a trusted contact for this plan. If{' '}
-          {ownerName} restores it, your role will return as it was.
+          The whole plan was removed, so your role as a trusted contact for it
+          has ended for now. If {ownerMidSentence} restores the plan, your role
+          will return as it was.
         </Text>
       )}
       <Text style={paragraph}>There is nothing you need to do.</Text>

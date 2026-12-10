@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
@@ -11,9 +12,13 @@ import { EmailService } from '../email/email.service';
 import { EntitlementException } from '../entitlements/entitlements.exception';
 import { EntitlementsService } from '../entitlements/entitlements.service';
 import { ApiClsService } from '../lib/api-cls.service';
+import { sleep } from '../lib/sleep';
 import { AppUpdateRequiredException } from './app-update-required.exception';
 import { OriginalPlanState, readOriginalPlanStateInTx } from './original-plan';
-import { PLAN_RECOVERY_WINDOW_DAYS } from './plans.constants';
+import {
+  PLAN_NOTICE_EMAIL_GAP_MS,
+  PLAN_RECOVERY_WINDOW_DAYS,
+} from './plans.constants';
 import { PlansService } from './plans.service';
 
 // The one-statement lookup of the account's oldest plan has its own spec
@@ -24,6 +29,11 @@ jest.mock('./original-plan', () => ({
   readOriginalPlanStateInTx: jest.fn(),
 }));
 const mockReadOriginalPlanState = jest.mocked(readOriginalPlanStateInTx);
+
+// The pause between two notice emails. Mocked so the tests don't wait, and
+// can see where the pauses fall.
+jest.mock('../lib/sleep', () => ({ sleep: jest.fn() }));
+const mockSleep = jest.mocked(sleep);
 
 // Real-database behavior (ordering, RLS, DEK copies, the plan limit end to
 // end) is covered by test/plans.integration.e2e-spec.ts. These tests pin the
@@ -175,6 +185,7 @@ describe('PlansService', () => {
     mockEmailService.sendPlanDeletedToOwner.mockResolvedValue(undefined);
     mockEmailService.sendPlanDeletedToContact.mockResolvedValue(undefined);
     mockEmailService.sendPlanRestoredToContact.mockResolvedValue(undefined);
+    mockSleep.mockResolvedValue(undefined);
     // Default: an account with no plan yet.
     setOriginalPlan(null);
 
@@ -708,16 +719,55 @@ describe('PlansService', () => {
     };
     const acceptedContacts = [
       {
+        id: 'contact-dana-id',
         email: 'dana@example.com',
         firstName: 'Dana',
         accessTiming: 'immediate',
       },
       {
+        id: 'contact-lee-id',
         email: 'lee@example.com',
         firstName: 'Lee',
         accessTiming: 'upon_passing',
       },
     ];
+
+    /**
+     * Make `db.rls` report when its transaction has ended.
+     *
+     * @returns a function that says whether the transaction has ended
+     */
+    const trackTransactionEnd = (): (() => boolean) => {
+      let transactionEnded = false;
+      mockDbService.rls.mockImplementationOnce(
+        async (callback: (tx: unknown) => unknown) => {
+          const result = await callback(mockTx);
+          transactionEnded = true;
+          return result;
+        },
+      );
+      return () => transactionEnded;
+    };
+
+    /** A promise to settle by hand, standing in for a send that is underway. */
+    const pendingSend = () => {
+      let finish: () => void = () => undefined;
+      const promise = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      return { promise, finish };
+    };
+
+    /** Everything the service logged at error level, as one string. */
+    const loggedErrorText = (errorLog: jest.SpyInstance): string =>
+      errorLog.mock.calls
+        .flat()
+        .map((logged: unknown) =>
+          logged instanceof Error
+            ? `${logged.message} ${logged.stack}`
+            : JSON.stringify(logged),
+        )
+        .join(' ');
 
     describe('remove', () => {
       it('should mark the plan deleted and answer it with purgeAt', async () => {
@@ -751,20 +801,24 @@ describe('PlansService', () => {
       it('should email the owner and each accepted contact, after the transaction', async () => {
         mockTx.queueUpdates([deletedDependentPlan]);
         mockTx.queueSelects([ownerRow], acceptedContacts);
-        let transactionEnded = false;
-        mockDbService.rls.mockImplementationOnce(
-          async (callback: (tx: unknown) => unknown) => {
-            const result = await callback(mockTx);
-            transactionEnded = true;
-            return result;
-          },
-        );
-        mockEmailService.sendPlanDeletedToOwner.mockImplementation(() => {
-          expect(transactionEnded).toBe(true);
+        const transactionEnded = trackTransactionEnd();
+        const endedWhenSent: boolean[] = [];
+        const noteTransactionState = () => {
+          endedWhenSent.push(transactionEnded());
           return Promise.resolve();
-        });
+        };
+        mockEmailService.sendPlanDeletedToOwner.mockImplementation(
+          noteTransactionState,
+        );
+        mockEmailService.sendPlanDeletedToContact.mockImplementation(
+          noteTransactionState,
+        );
 
         await service.remove(deletedDependentPlan.id);
+        await service.whenNoticesSent();
+
+        // All three were sent with the transaction over.
+        expect(endedWhenSent).toEqual([true, true, true]);
 
         // The owner's email uses their own name for the subject ("Mom").
         expect(mockEmailService.sendPlanDeletedToOwner).toHaveBeenCalledTimes(
@@ -800,7 +854,7 @@ describe('PlansService', () => {
         ]);
       });
 
-      it('should email only accepted contacts of this plan', async () => {
+      it('should email only accepted contacts of this plan who still have an account', async () => {
         mockTx.queueUpdates([deletedDependentPlan]);
         mockTx.queueSelects([ownerRow], []);
 
@@ -808,7 +862,151 @@ describe('PlansService', () => {
 
         // where() calls: the UPDATE, the owner lookup, the contact lookup.
         expect(mockTx.selectedTables).toEqual(['users', 'trusted_contacts']);
-        expect(whereParams(2)).toEqual([deletedDependentPlan.id, 'accepted']);
+        const { sql, params } = whereQuery(2);
+        expect(params).toEqual([deletedDependentPlan.id, 'accepted']);
+        expect(sql).toContain('"trusted_contacts"."plan_id" = $1');
+        expect(sql).toContain('"trusted_contacts"."access_status" = $2');
+        // A contact who deleted their account keeps an 'accepted' row with
+        // no user on it.
+        expect(sql).toContain('"trusted_contacts"."clerk_user_id" is not null');
+      });
+
+      it('should answer without waiting for the emails', async () => {
+        mockTx.queueUpdates([deletedDependentPlan]);
+        mockTx.queueSelects([ownerRow], acceptedContacts);
+        const ownerEmail = pendingSend();
+        mockEmailService.sendPlanDeletedToOwner.mockReturnValue(
+          ownerEmail.promise,
+        );
+
+        // Resolves while the first email is still being sent.
+        await expect(
+          service.remove(deletedDependentPlan.id),
+        ).resolves.toMatchObject({ id: deletedDependentPlan.id });
+        expect(mockEmailService.sendPlanDeletedToOwner).toHaveBeenCalledTimes(
+          1,
+        );
+        expect(
+          mockEmailService.sendPlanDeletedToContact,
+        ).not.toHaveBeenCalled();
+
+        ownerEmail.finish();
+        await service.whenNoticesSent();
+        expect(mockEmailService.sendPlanDeletedToContact).toHaveBeenCalledTimes(
+          2,
+        );
+      });
+
+      it('should send one email at a time, with a pause between two', async () => {
+        mockTx.queueUpdates([deletedDependentPlan]);
+        mockTx.queueSelects([ownerRow], acceptedContacts);
+        let sendsUnderway = 0;
+        let mostSendsAtOnce = 0;
+        const slowSend = async () => {
+          sendsUnderway += 1;
+          mostSendsAtOnce = Math.max(mostSendsAtOnce, sendsUnderway);
+          await new Promise((resolve) => setImmediate(resolve));
+          sendsUnderway -= 1;
+        };
+        mockEmailService.sendPlanDeletedToOwner.mockImplementation(slowSend);
+        mockEmailService.sendPlanDeletedToContact.mockImplementation(slowSend);
+
+        await service.remove(deletedDependentPlan.id);
+        await service.whenNoticesSent();
+
+        expect(mostSendsAtOnce).toBe(1);
+        // Owner, pause, first contact, pause, second contact.
+        expect(mockSleep.mock.calls).toEqual([
+          [PLAN_NOTICE_EMAIL_GAP_MS],
+          [PLAN_NOTICE_EMAIL_GAP_MS],
+        ]);
+        const [firstPause, secondPause] = mockSleep.mock.invocationCallOrder;
+        const [firstContact, secondContact] =
+          mockEmailService.sendPlanDeletedToContact.mock.invocationCallOrder;
+        expect(
+          firstCallOrder(mockEmailService.sendPlanDeletedToOwner),
+        ).toBeLessThan(firstPause);
+        expect(firstPause).toBeLessThan(firstContact);
+        expect(firstContact).toBeLessThan(secondPause);
+        expect(secondPause).toBeLessThan(secondContact);
+      });
+
+      it('should say "the owner has no name" by leaving the name out', async () => {
+        mockTx.queueUpdates([deletedDependentPlan]);
+        mockTx.queueSelects(
+          [{ ...ownerRow, firstName: null, lastName: ' ' }],
+          [acceptedContacts[0]],
+        );
+
+        await service.remove(deletedDependentPlan.id);
+        await service.whenNoticesSent();
+
+        // The template words it as "the plan's owner". No stand-in name.
+        expect(mockEmailService.sendPlanDeletedToContact).toHaveBeenCalledWith(
+          expect.objectContaining({ ownerName: undefined }),
+        );
+      });
+
+      it('should log a round that went out, by plan id', async () => {
+        mockTx.queueUpdates([deletedDependentPlan]);
+        mockTx.queueSelects([ownerRow], acceptedContacts);
+        const infoLog = jest
+          .spyOn(Logger.prototype, 'log')
+          .mockImplementation();
+
+        await service.remove(deletedDependentPlan.id);
+        await service.whenNoticesSent();
+
+        expect(infoLog).toHaveBeenCalledWith({
+          msg: 'plan_notice_emails_sent',
+          planId: deletedDependentPlan.id,
+          event: 'deleted',
+          sent: 3,
+        });
+        infoLog.mockRestore();
+      });
+
+      it('should log failed emails by plan and contact id, never by address', async () => {
+        mockTx.queueUpdates([deletedDependentPlan]);
+        mockTx.queueSelects([ownerRow], acceptedContacts);
+        const providerError = new Error(
+          'The email provider did not accept the email: rate_limit_exceeded (status 429): Too many requests',
+        );
+        mockEmailService.sendPlanDeletedToOwner.mockRejectedValue(
+          providerError,
+        );
+        mockEmailService.sendPlanDeletedToContact
+          .mockResolvedValueOnce(undefined)
+          .mockRejectedValueOnce(providerError);
+        const errorLog = jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation();
+        const infoLog = jest
+          .spyOn(Logger.prototype, 'log')
+          .mockImplementation();
+
+        await service.remove(deletedDependentPlan.id);
+        await service.whenNoticesSent();
+
+        expect(errorLog).toHaveBeenCalledTimes(1);
+        expect(errorLog).toHaveBeenCalledWith(
+          {
+            msg: 'plan_notice_emails_failed',
+            planId: deletedDependentPlan.id,
+            event: 'deleted',
+            failed: 2,
+            attempted: 3,
+            failedRecipients: ['owner', 'contact:contact-lee-id'],
+          },
+          providerError,
+        );
+        expect(loggedErrorText(errorLog)).not.toMatch(/@|example\.com/);
+        // A round with a failure is never also logged as sent.
+        expect(infoLog).not.toHaveBeenCalledWith(
+          expect.objectContaining({ msg: 'plan_notice_emails_sent' }),
+        );
+        errorLog.mockRestore();
+        infoLog.mockRestore();
       });
 
       it('should not name a subject for a self plan', async () => {
@@ -822,6 +1020,7 @@ describe('PlansService', () => {
         mockTx.queueSelects([ownerRow], [acceptedContacts[0]]);
 
         await service.remove(deletedSelfPlan.id);
+        await service.whenNoticesSent();
 
         expect(mockEmailService.sendPlanDeletedToOwner).toHaveBeenCalledWith(
           expect.objectContaining({ planSubjectName: undefined }),
@@ -846,6 +1045,7 @@ describe('PlansService', () => {
         const { sql, params } = whereQuery(1);
         expect(sql).toContain('clock_timestamp()');
         expect(params.slice(0, 2)).toEqual([deletedDependentPlan.id, USER_ID]);
+        await service.whenNoticesSent();
         expect(mockEmailService.sendPlanDeletedToOwner).not.toHaveBeenCalled();
         expect(
           mockEmailService.sendPlanDeletedToContact,
@@ -867,13 +1067,19 @@ describe('PlansService', () => {
         mockEmailService.sendPlanDeletedToOwner.mockRejectedValue(
           new Error('email provider down'),
         );
+        const errorLog = jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation();
 
         await expect(
           service.remove(deletedDependentPlan.id),
         ).resolves.toMatchObject({ id: deletedDependentPlan.id });
+        await service.whenNoticesSent();
+
         expect(mockEmailService.sendPlanDeletedToContact).toHaveBeenCalledTimes(
           2,
         );
+        errorLog.mockRestore();
       });
 
       it('should skip the owner email when the owner has no address', async () => {
@@ -884,6 +1090,7 @@ describe('PlansService', () => {
         );
 
         await service.remove(deletedDependentPlan.id);
+        await service.whenNoticesSent();
 
         expect(mockEmailService.sendPlanDeletedToOwner).not.toHaveBeenCalled();
         expect(mockEmailService.sendPlanDeletedToContact).toHaveBeenCalledTimes(
@@ -948,9 +1155,19 @@ describe('PlansService', () => {
 
       it('should email each accepted contact after the transaction, and not the owner', async () => {
         queueSuccessfulRestore();
+        const transactionEnded = trackTransactionEnd();
+        const endedWhenSent: boolean[] = [];
+        mockEmailService.sendPlanRestoredToContact.mockImplementation(() => {
+          endedWhenSent.push(transactionEnded());
+          return Promise.resolve();
+        });
 
         await service.restore(deletedDependentPlan.id);
+        await service.whenNoticesSent();
 
+        // Both were sent with the transaction over.
+        expect(endedWhenSent).toEqual([true, true]);
+        expect(mockSleep.mock.calls).toEqual([[PLAN_NOTICE_EMAIL_GAP_MS]]);
         expect(mockEmailService.sendPlanRestoredToContact.mock.calls).toEqual([
           [
             {
@@ -1075,15 +1292,58 @@ describe('PlansService', () => {
         ).not.toHaveBeenCalled();
       });
 
-      it('should still answer when an email fails', async () => {
+      it('should still answer when an email fails, and log it by contact id', async () => {
         queueSuccessfulRestore();
+        const providerError = new Error('email provider down');
         mockEmailService.sendPlanRestoredToContact.mockRejectedValue(
-          new Error('email provider down'),
+          providerError,
+        );
+        const errorLog = jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation();
+
+        await expect(
+          service.restore(deletedDependentPlan.id),
+        ).resolves.toMatchObject({ id: deletedDependentPlan.id });
+        await service.whenNoticesSent();
+
+        expect(errorLog).toHaveBeenCalledWith(
+          {
+            msg: 'plan_notice_emails_failed',
+            planId: deletedDependentPlan.id,
+            event: 'restored',
+            failed: 2,
+            attempted: 2,
+            failedRecipients: [
+              'contact:contact-dana-id',
+              'contact:contact-lee-id',
+            ],
+          },
+          providerError,
+        );
+        expect(loggedErrorText(errorLog)).not.toMatch(/@|example\.com/);
+        errorLog.mockRestore();
+      });
+
+      it('should answer without waiting for the emails', async () => {
+        queueSuccessfulRestore();
+        const firstEmail = pendingSend();
+        mockEmailService.sendPlanRestoredToContact.mockReturnValueOnce(
+          firstEmail.promise,
         );
 
         await expect(
           service.restore(deletedDependentPlan.id),
         ).resolves.toMatchObject({ id: deletedDependentPlan.id });
+        expect(
+          mockEmailService.sendPlanRestoredToContact,
+        ).toHaveBeenCalledTimes(1);
+
+        firstEmail.finish();
+        await service.whenNoticesSent();
+        expect(
+          mockEmailService.sendPlanRestoredToContact,
+        ).toHaveBeenCalledTimes(2);
       });
     });
   });

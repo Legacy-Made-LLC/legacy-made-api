@@ -164,8 +164,16 @@ Before rolling forward again:
 | Plan deleted  | Each accepted trusted contact | `plan-deleted-contact.tsx`                                                        |
 | Plan restored | Each accepted trusted contact | `plan-restored-contact.tsx`                                                       |
 
-- Sent after the change is committed. A failed email is logged and doesn't fail the request.
-- Pending, declined and revoked contacts get nothing.
+- Sent after the change is committed, and after the request has answered: the delete or restore doesn't wait for the email provider.
+  - One email at a time, with a short pause between two (`PLAN_NOTICE_EMAIL_GAP_MS`), so a plan with many contacts doesn't reach the provider as a burst.
+  - Each send gives up after `EMAIL_SEND_TIMEOUT_MS`.
+  - A failed email never changes the answer and never undoes the delete or restore. It is not retried.
+  - One log line per round: `plan_notice_emails_sent`, or `plan_notice_emails_failed` (an error, so it reaches Sentry) with the plan id, how many failed, and who they were for as `owner` or `contact:<trusted contact id>`. No log line holds an email address.
+  - The emails are sent from memory. A process that stops mid-round (a deploy, a crash) drops the ones not sent yet.
+- Contacts who get one: `access_status = 'accepted'` on that plan, with an account (`clerk_user_id` set).
+- Pending, declined and revoked contacts get nothing. Neither does a contact who accepted and later deleted their account: their row stays `accepted` with `clerk_user_id` null.
+- The contact emails are worded to be true for both kinds of contact: one who could open the plan (`immediate`) and one named to get access later (`upon_passing`). They say the whole plan was removed by its owner, never that the contact was removed from it.
+- An owner whose account has no name is "the plan's owner" in the contact emails.
 - A dependent plan's private name for its subject (`for_called_name`, such as "Mom") appears only in the email to the owner. Contacts see the subject's first name.
 - The restore-by date in the owner's email is in the owner's time zone (`user_preferences.timezone`, UTC when unset).
 - A repeated delete or restore sends nothing, so two requests at once produce one round of emails.

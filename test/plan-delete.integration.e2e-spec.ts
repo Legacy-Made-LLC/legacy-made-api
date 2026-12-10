@@ -88,6 +88,9 @@ import { WishesService } from '../src/wishes/wishes.service';
 // replaced. The emails' wording is covered by email.service.spec.ts.
 jest.mock('../src/email/email.service', () => ({ EmailService: class {} }));
 
+// The pause between two notice emails. The tests don't wait it out.
+jest.mock('../src/lib/sleep', () => ({ sleep: () => Promise.resolve() }));
+
 // Other suites sharing the machine can slow a database round trip well past
 // Jest's 5 second default.
 jest.setTimeout(30000);
@@ -231,8 +234,20 @@ describeIfEnv('Plan deletion integration', () => {
     sendEscrowRevokedNotification: jest.fn(),
     sendRecoveryNotification: jest.fn(),
   };
-  const allEmailSends = () =>
-    Object.values(email).flatMap((send) => send.mock.calls);
+  /**
+   * Every email sent so far in the test. Waits first for the notices that a
+   * delete or restore sends in the background, after it has answered.
+   */
+  const allEmailSends = async () => {
+    await plansService.whenNoticesSent();
+    return Object.values(email).flatMap((send) => send.mock.calls);
+  };
+
+  /** Forget the emails sent so far, background notices included. */
+  const forgetSentEmails = async () => {
+    await plansService.whenNoticesSent();
+    Object.values(email).forEach((send) => send.mockClear());
+  };
 
   let userCounter = 0;
 
@@ -798,6 +813,10 @@ describeIfEnv('Plan deletion integration', () => {
     await (appDb.drizzle as unknown as { $client: Pool }).$client.end();
   });
 
+  // A delete or restore sends its emails after it answers. Let them finish,
+  // so none lands in the next test.
+  afterEach(() => plansService.whenNoticesSent());
+
   beforeEach(async () => {
     await deleteTestUsers();
     storage.reset();
@@ -974,7 +993,7 @@ describeIfEnv('Plan deletion integration', () => {
         NotFoundException,
       );
       expect((await planRow(planId))?.deletedAt).toBeNull();
-      expect(allEmailSends()).toEqual([]);
+      expect(await allEmailSends()).toEqual([]);
     });
 
     it('is refused for a stranger', async () => {
@@ -1062,7 +1081,7 @@ describeIfEnv('Plan deletion integration', () => {
 
       expect(plan.id).toBe(planId);
       expect(plan.deletedAt).toBeNull();
-      expect(allEmailSends()).toEqual([]);
+      expect(await allEmailSends()).toEqual([]);
     });
 
     it('is refused for a trusted contact and for a stranger', async () => {
@@ -1073,7 +1092,7 @@ describeIfEnv('Plan deletion integration', () => {
       await fillPlan(planId, ownerId, { contactId });
       actAs(ownerId);
       await plansService.remove(planId);
-      email.sendPlanRestoredToContact.mockClear();
+      await forgetSentEmails();
 
       actAs(contactId);
       await expect(plansService.restore(planId)).rejects.toBeInstanceOf(
@@ -1173,14 +1192,14 @@ describeIfEnv('Plan deletion integration', () => {
 
       actAs(ownerId);
       await plansService.remove(deletedPlanId);
-      Object.values(email).forEach((send) => send.mockClear());
+      await forgetSentEmails();
     });
 
     afterEach(async () => {
       // Nothing a refused call did may have changed the plan.
       expect(await census(deleted)).toEqual(FULL_PLAN);
       expect(storage.deleteCalls).toEqual([]);
-      expect(allEmailSends()).toEqual([]);
+      expect(await allEmailSends()).toEqual([]);
     });
 
     it('is refused by the plan guard for its owner, like a plan that does not exist', async () => {
@@ -1635,7 +1654,7 @@ describeIfEnv('Plan deletion integration', () => {
     it('makes the invitation link work again once the plan is restored', async () => {
       actAs(ownerId);
       await plansService.restore(deleted.planId);
-      Object.values(email).forEach((send) => send.mockClear());
+      await forgetSentEmails();
 
       await expect(
         accessInvitations.getInvitationDetails(invitationToken),
@@ -2275,8 +2294,14 @@ describeIfEnv('Plan deletion integration', () => {
   describe('emails', () => {
     let ownerId: string;
     let planId: string;
+    let otherPlanId: string;
 
-    /** A plan for "Linda", called "Mom" by its owner, with four contacts. */
+    /**
+     * A plan for "Linda", called "Mom" by its owner, with a contact in every
+     * state, and a second plan of the same owner with a contact of its own.
+     *
+     * Only Dana and Alex should hear about the first plan.
+     */
     beforeEach(async () => {
       ownerId = await seedUser('owner', 'individual', {
         firstName: 'Sam',
@@ -2287,32 +2312,55 @@ describeIfEnv('Plan deletion integration', () => {
         forLastName: 'Rivers',
         forCalledName: 'Mom',
       });
-      const contact = (
+      otherPlanId = await seedPlan(ownerId, { forName: 'Pat' });
+
+      /**
+       * A trusted contact row. Contacts who accepted have an account, as the
+       * accept step requires one.
+       */
+      const contact = async (
         firstName: string,
         accessStatus: string,
-        accessTiming = 'immediate',
+        {
+          accessTiming = 'immediate',
+          onPlanId = planId,
+          hasAccount = accessStatus === 'accepted',
+        } = {},
       ) => ({
-        planId,
+        planId: onPlanId,
         email: `${firstName.toLowerCase()}@example.com`,
         firstName,
         lastName: 'Lopez',
         accessLevel: 'full_view',
         accessTiming,
         accessStatus,
+        clerkUserId: hasAccount
+          ? await seedUser(firstName.toLowerCase())
+          : null,
       });
+      const contacts = [
+        await contact('Dana', 'accepted'),
+        await contact('Alex', 'accepted', { accessTiming: 'upon_passing' }),
+        // Accepted, then deleted their account (below).
+        await contact('Lee', 'accepted'),
+        await contact('Pat', 'pending'),
+        await contact('Robin', 'revoked_by_owner', { hasAccount: true }),
+        await contact('Kit', 'revoked_by_contact', { hasAccount: true }),
+        await contact('Jo', 'declined'),
+        // Accepted, on the owner's other plan.
+        await contact('Morgan', 'accepted', { onPlanId: otherPlanId }),
+      ];
       await asOwner(async (tx) => {
         await tx
           .insert(userPreferences)
           .values({ userId: ownerId, timezone: 'America/Denver' });
-        await tx
-          .insert(trustedContacts)
-          .values([
-            contact('Dana', 'accepted'),
-            contact('Alex', 'accepted', 'upon_passing'),
-            contact('Pat', 'pending'),
-            contact('Robin', 'revoked_by_owner'),
-            contact('Jo', 'declined'),
-          ]);
+        await tx.insert(trustedContacts).values(contacts);
+        // Deleting the account leaves the contact row 'accepted' with no
+        // user on it.
+        const leeUserId = contacts[2].clerkUserId;
+        if (leeUserId) {
+          await tx.delete(users).where(eq(users.id, leeUserId));
+        }
       });
       actAs(ownerId);
     });
@@ -2322,8 +2370,23 @@ describeIfEnv('Plan deletion integration', () => {
         .map(([data]: [{ to: string }]) => data.to)
         .sort((left, right) => left.localeCompare(right));
 
+    it('seeds a contact whose account was deleted as accepted with no user', async () => {
+      const [lee] = await asOwner((tx) =>
+        tx
+          .select({
+            accessStatus: trustedContacts.accessStatus,
+            clerkUserId: trustedContacts.clerkUserId,
+          })
+          .from(trustedContacts)
+          .where(eq(trustedContacts.email, 'lee@example.com')),
+      );
+
+      expect(lee).toEqual({ accessStatus: 'accepted', clerkUserId: null });
+    });
+
     it('tells the owner once, with the date the plan can be restored until', async () => {
       const deleted = await plansService.remove(planId);
+      await plansService.whenNoticesSent();
 
       expect(email.sendPlanDeletedToOwner.mock.calls).toEqual([
         [
@@ -2338,9 +2401,12 @@ describeIfEnv('Plan deletion integration', () => {
       ]);
     });
 
-    it('tells each accepted contact, and nobody else', async () => {
+    it('tells each accepted contact of that plan who has an account, and nobody else', async () => {
       await plansService.remove(planId);
+      await plansService.whenNoticesSent();
 
+      // Not Lee (account deleted), Pat (pending), Robin and Kit (revoked),
+      // Jo (declined) or Morgan (the owner's other plan).
       expect(contactRecipients(email.sendPlanDeletedToContact)).toEqual([
         'alex@example.com',
         'dana@example.com',
@@ -2362,9 +2428,19 @@ describeIfEnv('Plan deletion integration', () => {
       expect(email.sendPlanRestoredToContact).not.toHaveBeenCalled();
     });
 
+    it('tells only the other plan’s contact when the other plan is deleted', async () => {
+      await plansService.remove(otherPlanId);
+      await plansService.whenNoticesSent();
+
+      expect(contactRecipients(email.sendPlanDeletedToContact)).toEqual([
+        'morgan@example.com',
+      ]);
+    });
+
     it('never gives a contact the owner’s private name for the person', async () => {
       await plansService.remove(planId);
       await plansService.restore(planId);
+      await plansService.whenNoticesSent();
 
       const toContacts = JSON.stringify([
         ...email.sendPlanDeletedToContact.mock.calls,
@@ -2378,6 +2454,7 @@ describeIfEnv('Plan deletion integration', () => {
       await plansService.remove(planId);
       await plansService.remove(planId);
       await plansService.remove(planId);
+      await plansService.whenNoticesSent();
 
       expect(email.sendPlanDeletedToOwner).toHaveBeenCalledTimes(1);
       expect(email.sendPlanDeletedToContact).toHaveBeenCalledTimes(2);
@@ -2388,6 +2465,7 @@ describeIfEnv('Plan deletion integration', () => {
         plansService.remove(planId),
         plansService.remove(planId),
       ]);
+      await plansService.whenNoticesSent();
 
       expect(second).toEqual(first);
       expect(email.sendPlanDeletedToOwner).toHaveBeenCalledTimes(1);
@@ -2396,11 +2474,12 @@ describeIfEnv('Plan deletion integration', () => {
 
     it('tells each accepted contact when the plan is restored, not the owner', async () => {
       await plansService.remove(planId);
-      Object.values(email).forEach((send) => send.mockClear());
+      await forgetSentEmails();
 
       await plansService.restore(planId);
       // A second restore finds the plan live: no emails.
       await plansService.restore(planId);
+      await plansService.whenNoticesSent();
 
       expect(contactRecipients(email.sendPlanRestoredToContact)).toEqual([
         'alex@example.com',
@@ -2419,19 +2498,22 @@ describeIfEnv('Plan deletion integration', () => {
 
     it('names no subject for the owner’s own plan', async () => {
       const selfPlanId = await seedPlan(ownerId, { planType: 'self' });
+      const contactUserId = await seedUser('riley');
       await asOwner((tx) =>
         tx.insert(trustedContacts).values({
           planId: selfPlanId,
-          email: 'dana@example.com',
-          firstName: 'Dana',
+          email: 'riley@example.com',
+          firstName: 'Riley',
           lastName: 'Lopez',
           accessLevel: 'full_view',
           accessTiming: 'immediate',
           accessStatus: 'accepted',
+          clerkUserId: contactUserId,
         }),
       );
 
       await plansService.remove(selfPlanId);
+      await plansService.whenNoticesSent();
 
       expect(email.sendPlanDeletedToOwner.mock.calls[0][0]).toMatchObject({
         planSubjectName: undefined,
@@ -2440,6 +2522,28 @@ describeIfEnv('Plan deletion integration', () => {
         ownerName: 'Sam Rivers',
         subjectFirstName: undefined,
       });
+    });
+
+    it('leaves the owner’s name out when their account has none', async () => {
+      await asOwner((tx) =>
+        tx
+          .update(users)
+          .set({ firstName: null, lastName: null })
+          .where(eq(users.id, ownerId)),
+      );
+
+      await plansService.remove(planId);
+      await plansService.restore(planId);
+      await plansService.whenNoticesSent();
+
+      // No stand-in name: the email says "the plan's owner".
+      for (const send of [
+        email.sendPlanDeletedToContact,
+        email.sendPlanRestoredToContact,
+      ]) {
+        expect(send).toHaveBeenCalledTimes(2);
+        expect(send.mock.calls[0][0]).toMatchObject({ ownerName: undefined });
+      }
     });
 
     it('still deletes the plan when an email fails, and sends the rest', async () => {
@@ -2451,6 +2555,7 @@ describeIfEnv('Plan deletion integration', () => {
       );
 
       const deleted = await plansService.remove(planId);
+      await plansService.whenNoticesSent();
 
       expect(deleted.id).toBe(planId);
       expect((await planRow(planId))?.deletedAt).toBeInstanceOf(Date);
@@ -2464,9 +2569,31 @@ describeIfEnv('Plan deletion integration', () => {
       );
 
       const restored = await plansService.restore(planId);
+      await plansService.whenNoticesSent();
 
       expect(restored.deletedAt).toBeNull();
       expect((await planRow(planId))?.deletedAt).toBeNull();
+      expect(email.sendPlanRestoredToContact).toHaveBeenCalledTimes(2);
+    });
+
+    it('answers a delete while its emails are still going out', async () => {
+      let finishOwnerEmail: () => void = () => undefined;
+      email.sendPlanDeletedToOwner.mockReturnValue(
+        new Promise<void>((resolve) => {
+          finishOwnerEmail = resolve;
+        }),
+      );
+
+      // The delete answers with the first email not yet accepted.
+      const deleted = await plansService.remove(planId);
+
+      expect(deleted.id).toBe(planId);
+      expect((await planRow(planId))?.deletedAt).toBeInstanceOf(Date);
+      expect(email.sendPlanDeletedToContact).not.toHaveBeenCalled();
+
+      finishOwnerEmail();
+      await plansService.whenNoticesSent();
+      expect(email.sendPlanDeletedToContact).toHaveBeenCalledTimes(2);
     });
 
     it('sends nothing when the delete is refused', async () => {
@@ -2477,17 +2604,17 @@ describeIfEnv('Plan deletion integration', () => {
         NotFoundException,
       );
 
-      expect(allEmailSends()).toEqual([]);
+      expect(await allEmailSends()).toEqual([]);
     });
 
     it('sends nothing when the plan is removed for good', async () => {
       await deleteAndExpire(ownerId, planId);
-      Object.values(email).forEach((send) => send.mockClear());
+      await forgetSentEmails();
 
       await purge.purgeDuePlans();
 
       expect(await planRow(planId)).toBeUndefined();
-      expect(allEmailSends()).toEqual([]);
+      expect(await allEmailSends()).toEqual([]);
     });
   });
 

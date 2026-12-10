@@ -5,11 +5,12 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { and, desc, eq, isNull, ne, sql } from 'drizzle-orm';
+import { and, desc, eq, isNotNull, isNull, ne, sql } from 'drizzle-orm';
 import { DbService, DrizzleTransaction } from '../db/db.service';
 import { EmailService } from '../email/email.service';
 import { EntitlementsService } from '../entitlements/entitlements.service';
 import { ApiClsService } from '../lib/api-cls.service';
+import { sleep } from '../lib/sleep';
 import { waitForUserRow } from '../lib/wait-for-user';
 import {
   encryptedDeks,
@@ -29,9 +30,10 @@ import {
   withOriginalPlanFlag,
   WithOriginalPlanFlag,
 } from './original-plan';
-import { getPlanDisplay, UNNAMED_OWNER } from './plan-display';
+import { getPlanDisplay } from './plan-display';
 import {
   oldestPlanFirst,
+  PLAN_NOTICE_EMAIL_GAP_MS,
   planInRecoveryWindow,
   planIsLive,
   planPurgeAt,
@@ -65,6 +67,8 @@ export type DeletedPlan = WithOriginalPlanFlag<
 
 /** An accepted trusted contact to email about a plan's deletion or restore. */
 interface PlanNoticeContact {
+  /** The trusted contact row's id. Used to name them in logs. */
+  id: string;
   /** The address their invitation was sent to. */
   email: string;
   firstName: string;
@@ -83,9 +87,22 @@ interface PlanNotice {
   contacts: PlanNoticeContact[];
 }
 
+/** One email of a round of notices about a plan. */
+interface PlanNoticeEmail {
+  /**
+   * Who it is for, in words safe to log: 'owner', or 'contact:<trusted
+   * contact id>'. Never an email address.
+   */
+  recipient: string;
+  send: () => Promise<void>;
+}
+
 @Injectable()
 export class PlansService {
   private readonly logger = new Logger(PlansService.name);
+
+  /** Rounds of notice emails that are still being sent. */
+  private readonly noticeRounds = new Set<Promise<void>>();
 
   constructor(
     private readonly db: DbService,
@@ -145,9 +162,10 @@ export class PlansService {
    *
    * - Nothing is removed: the plan is marked deleted and can be restored for
    *   PLAN_RECOVERY_WINDOW_DAYS. Every other route treats it as not there.
-   * - The owner and the plan's accepted trusted contacts are emailed, after
-   *   the change is committed. A failed email is logged and doesn't fail the
-   *   request.
+   * - The owner and the plan's accepted trusted contacts are emailed after
+   *   the change is committed. The request doesn't wait for the emails: they
+   *   go out one at a time after it answers. A failed email is logged, and
+   *   changes neither the answer nor the deletion.
    * - Deleting a plan that is already deleted answers the same body and sends
    *   no emails.
    *
@@ -197,7 +215,9 @@ export class PlansService {
     });
 
     if (notice) {
-      await this.sendPlanDeletedEmails(deletedPlan, notice);
+      this.sendInBackground(() =>
+        this.sendPlanDeletedEmails(deletedPlan, notice),
+      );
     }
     return deletedPlan;
   }
@@ -212,7 +232,9 @@ export class PlansService {
    * - Item, file and storage limits are not checked: everything in the plan
    *   comes back as it was.
    * - The plan's accepted trusted contacts are emailed after the change is
-   *   committed. A failed email is logged and doesn't fail the request.
+   *   committed. The request doesn't wait for the emails: they go out one at
+   *   a time after it answers. A failed email is logged, and changes neither
+   *   the answer nor the restore.
    * - Restoring a plan that isn't deleted answers the plan and sends no
    *   emails.
    *
@@ -303,7 +325,7 @@ export class PlansService {
     });
 
     if (notice) {
-      await this.sendPlanRestoredEmails(plan, notice);
+      this.sendInBackground(() => this.sendPlanRestoredEmails(plan, notice));
     }
     return plan;
   }
@@ -583,7 +605,8 @@ export class PlansService {
    *
    * @param tx - the owner's RLS transaction
    * @param plan - the plan that was just deleted or restored
-   * @returns the owner's details and the plan's accepted trusted contacts
+   * @returns the owner's details, and the plan's accepted trusted contacts
+   *   who still have an account
    */
   private async loadPlanNoticeInTx(
     tx: DrizzleTransaction,
@@ -600,10 +623,14 @@ export class PlansService {
       .leftJoin(userPreferences, eq(userPreferences.userId, users.id))
       .where(eq(users.id, plan.userId));
 
-    // Accepted contacts only: a pending, declined or revoked contact has no
-    // access to lose or get back.
+    // Who has access to lose or get back:
+    // - Accepted contacts only, not pending, declined or revoked ones.
+    // - With an account. Accepting sets `clerk_user_id`, and deleting the
+    //   account clears it while the row stays 'accepted'. Someone who left
+    //   Legacy Made is not emailed about it again.
     const contacts = await tx
       .select({
+        id: trustedContacts.id,
         email: trustedContacts.email,
         firstName: trustedContacts.firstName,
         accessTiming: trustedContacts.accessTiming,
@@ -613,6 +640,7 @@ export class PlansService {
         and(
           eq(trustedContacts.planId, plan.id),
           eq(trustedContacts.accessStatus, 'accepted'),
+          isNotNull(trustedContacts.clerkUserId),
         ),
       );
 
@@ -624,6 +652,7 @@ export class PlansService {
         timeZone: owner?.timeZone ?? 'UTC',
       },
       contacts: contacts.map((contact) => ({
+        id: contact.id,
         email: contact.email,
         firstName: contact.firstName,
         accessTiming:
@@ -651,33 +680,37 @@ export class PlansService {
     });
     const ownerEmail = notice.owner.email;
 
-    await this.sendEach(`plan ${plan.id} deleted`, [
+    await this.sendEach('deleted', plan.id, [
       // The owner: the only email that may use their private called name.
       ...(ownerEmail
         ? [
-            () =>
-              this.email.sendPlanDeletedToOwner({
-                to: ownerEmail,
-                firstName: notice.owner.firstName ?? 'there',
-                restoreUntil: plan.purgeAt,
-                timeZone: notice.owner.timeZone,
-                planSubjectName: display.ownerFacingName ?? undefined,
-              }),
+            {
+              recipient: 'owner',
+              send: () =>
+                this.email.sendPlanDeletedToOwner({
+                  to: ownerEmail,
+                  firstName: notice.owner.firstName ?? 'there',
+                  restoreUntil: plan.purgeAt,
+                  timeZone: notice.owner.timeZone,
+                  planSubjectName: display.ownerFacingName ?? undefined,
+                }),
+            },
           ]
         : []),
       // Each accepted contact: the subject's first name only.
-      ...notice.contacts.map(
-        (contact) => () =>
+      ...notice.contacts.map((contact) => ({
+        recipient: `contact:${contact.id}`,
+        send: () =>
           this.email.sendPlanDeletedToContact({
             to: contact.email,
             contactFirstName: contact.firstName,
-            ownerName: display.ownerFullName || UNNAMED_OWNER,
+            ownerName: display.ownerFullName || undefined,
             accessTiming: contact.accessTiming,
             subjectFirstName: display.isDependent
               ? display.subjectFirstName
               : undefined,
           }),
-      ),
+      })),
     ]);
   }
 
@@ -698,41 +731,112 @@ export class PlansService {
     });
 
     await this.sendEach(
-      `plan ${plan.id} restored`,
-      notice.contacts.map(
-        (contact) => () =>
+      'restored',
+      plan.id,
+      notice.contacts.map((contact) => ({
+        recipient: `contact:${contact.id}`,
+        send: () =>
           this.email.sendPlanRestoredToContact({
             to: contact.email,
             contactFirstName: contact.firstName,
-            ownerName: display.ownerFullName || UNNAMED_OWNER,
+            ownerName: display.ownerFullName || undefined,
             accessTiming: contact.accessTiming,
             subjectFirstName: display.isDependent
               ? display.subjectFirstName
               : undefined,
           }),
-      ),
+      })),
     );
   }
 
   /**
-   * Run every send, logging the ones that fail.
+   * Send one round of notice emails and log how it went. Never throws.
    *
-   * @param what - what the emails are about, for the log line
-   * @param sends - one function per email
+   * - One email at a time, with a short pause between two, so a plan with
+   *   many contacts doesn't reach the email provider as a burst.
+   * - A failed email doesn't stop the ones after it.
+   * - The log names the plan and the recipients by id, never by address.
+   *
+   * @param event - what happened to the plan
+   * @param planId - the plan the emails are about
+   * @param emails - the emails to send, in order
    */
   private async sendEach(
-    what: string,
-    sends: Array<() => Promise<void>>,
+    event: 'deleted' | 'restored',
+    planId: string,
+    emails: PlanNoticeEmail[],
   ): Promise<void> {
-    const results = await Promise.allSettled(sends.map((send) => send()));
-    const failures = results.filter((result) => result.status === 'rejected');
+    const failures: Array<{ recipient: string; error: unknown }> = [];
+
+    // Step 1: send them in order, remembering the ones that fail.
+    for (const [position, email] of emails.entries()) {
+      if (position > 0) {
+        await sleep(PLAN_NOTICE_EMAIL_GAP_MS);
+      }
+      try {
+        await email.send();
+      } catch (error) {
+        failures.push({ recipient: email.recipient, error });
+      }
+    }
+
+    // Step 2: one log line for the round.
     if (failures.length > 0) {
       this.logger.error(
-        `${failures.length} of ${results.length} emails failed for ${what}`,
-        failures[0].reason instanceof Error
-          ? failures[0].reason.stack
-          : String(failures[0].reason),
+        {
+          msg: 'plan_notice_emails_failed',
+          planId,
+          event,
+          failed: failures.length,
+          attempted: emails.length,
+          failedRecipients: failures.map((failure) => failure.recipient),
+        },
+        // The first failure stands for the rest: in practice they share a
+        // cause (the provider is down, or is limiting the rate).
+        failures[0].error instanceof Error
+          ? failures[0].error
+          : new Error(String(failures[0].error)),
       );
+    } else if (emails.length > 0) {
+      this.logger.log({
+        msg: 'plan_notice_emails_sent',
+        planId,
+        event,
+        sent: emails.length,
+      });
+    }
+  }
+
+  /**
+   * Start a round of notice emails without waiting for it, so the request
+   * that caused it answers right away.
+   *
+   * @param sendRound - sends the round; its own failures are already logged
+   */
+  private sendInBackground(sendRound: () => Promise<void>): void {
+    const round = sendRound()
+      .catch((error: unknown) => {
+        // Not expected (a round logs its own failed emails), but a rejection
+        // nobody handles would otherwise go unreported.
+        this.logger.error(
+          { msg: 'plan_notice_round_failed' },
+          error instanceof Error ? error : new Error(String(error)),
+        );
+      })
+      .finally(() => this.noticeRounds.delete(round));
+    this.noticeRounds.add(round);
+  }
+
+  /**
+   * Wait for the notice emails that are being sent in the background.
+   *
+   * For tests. Requests never call it.
+   *
+   * @returns once every round started so far has finished
+   */
+  async whenNoticesSent(): Promise<void> {
+    while (this.noticeRounds.size > 0) {
+      await Promise.all(this.noticeRounds);
     }
   }
 
