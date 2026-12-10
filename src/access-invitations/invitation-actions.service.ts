@@ -89,17 +89,9 @@ export class InvitationActionsService {
       })
       .where(eq(trustedContacts.id, trustedContact.id));
 
-    // Delete any pre-shared contact DEK
-    const recipientId =
-      trustedContact.clerkUserId ??
-      (await this.encryptionService.resolveUserIdByEmail(trustedContact.email));
-
-    if (recipientId) {
-      await this.encryptionService.deleteContactDekCopy(
-        trustedContact.planId,
-        recipientId,
-      );
-    }
+    // Delete any pre-shared contact DEK, unless the same account still has
+    // accepted access to the plan through another invitation.
+    await this.encryptionService.deleteDekCopyForContact(trustedContact, tx);
 
     await this.logAndNotifyOwner(tx, trustedContact, 'declined');
   }

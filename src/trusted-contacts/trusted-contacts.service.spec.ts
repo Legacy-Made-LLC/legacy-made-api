@@ -25,7 +25,7 @@ describe('TrustedContactsService', () => {
   };
 
   const mockEncryptionService = {
-    deleteContactDekCopy: jest.fn(),
+    deleteDekCopyForContact: jest.fn(),
     storeContactDekCopies: jest.fn(),
   };
 

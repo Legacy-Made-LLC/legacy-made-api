@@ -28,6 +28,7 @@ import { KmsService } from '../src/encryption/kms.service';
 import { ApiClsService } from '../src/lib/api-cls.service';
 import { PushNotificationsService } from '../src/push-notifications/push-notifications.service';
 import { ActivityLogService } from '../src/activity-log/activity-log.service';
+import { InvitationActionsService } from '../src/access-invitations/invitation-actions.service';
 import { InvitationTokenService } from '../src/trusted-contacts/invitation-token.service';
 import { TrustedContactsService } from '../src/trusted-contacts/trusted-contacts.service';
 import {
@@ -102,6 +103,7 @@ describeIfEnv('DEK copies integration', () => {
   let db: DbService;
   let encryption: EncryptionService;
   let contacts: TrustedContactsService;
+  let invitationActions: InvitationActionsService;
   let planId: string;
 
   /** Run `work` as the owner with RLS bypass on, in one transaction. */
@@ -171,6 +173,13 @@ describeIfEnv('DEK copies integration', () => {
       new ActivityLogService(apiCls),
       fakeConfig(appRoleUrl(DB_URL!)),
       {} as unknown as PushNotificationsService,
+    );
+    // Declining tells the owner by email and push; neither is under test.
+    invitationActions = new InvitationActionsService(
+      new ActivityLogService(apiCls),
+      { sendAccessDeclined: jest.fn() } as unknown as EmailService,
+      encryption,
+      { sendToUser: jest.fn() } as unknown as PushNotificationsService,
     );
   });
 
@@ -451,28 +460,96 @@ describeIfEnv('DEK copies integration', () => {
       expect(await copiesOnServer()).toEqual(withoutInviteeCopy);
     });
 
-    it('keeps the copy when the same account accepted another invitation to the plan', async () => {
-      // The invitee accepted an invitation sent to a different address, so
-      // their account is an accepted contact through that row. The one sent
-      // to their account's own email was never answered.
-      await asOwner((tx) =>
-        tx.insert(trustedContacts).values({
-          planId,
-          email: 'enc_test_other_address@example.com',
-          firstName: 'Same',
-          lastName: 'Person',
-          accessLevel: 'full_view',
-          accessTiming: 'immediate',
-          accessStatus: 'accepted',
-          clerkUserId: INVITEE,
-        }),
-      );
+    /** Decline the invitation the way both decline routes do. */
+    const decline = () =>
+      db.bypassRls(async (tx) => {
+        const [invitation] = await tx
+          .select()
+          .from(trustedContacts)
+          .where(eq(trustedContacts.id, invitationId));
+        await invitationActions.performDecline(tx, invitation);
+      });
 
-      await contacts.delete(invitationId, planId);
+    it('loses its copy when the invitee declines it', async () => {
+      await decline();
 
-      expect(await copiesOnServer()).toContain(
-        `contact:${INVITEE}:1:for-invitee`,
+      expect(await copiesOnServer()).toEqual(withoutInviteeCopy);
+    });
+
+    describe('when the same account has another contact row on the plan', () => {
+      /**
+       * A second row for the invitee's account, from an invitation sent to
+       * a different address. The one sent to their account's own email was
+       * never answered.
+       */
+      const addOtherRow = (accessStatus: 'accepted' | 'revoked_by_owner') =>
+        asOwner((tx) =>
+          tx.insert(trustedContacts).values({
+            planId,
+            email: 'enc_test_other_address@example.com',
+            firstName: 'Same',
+            lastName: 'Person',
+            accessLevel: 'full_view',
+            accessTiming: 'immediate',
+            accessStatus,
+            clerkUserId: INVITEE,
+          }),
+        );
+      const inviteeCopy = `contact:${INVITEE}:1:for-invitee`;
+
+      it('keeps the copy when that row is accepted and the owner deletes the invitation', async () => {
+        await addOtherRow('accepted');
+
+        await contacts.delete(invitationId, planId);
+
+        expect(await copiesOnServer()).toContain(inviteeCopy);
+      });
+
+      it('keeps the copy when that row is accepted and the invitee declines the invitation', async () => {
+        await addOtherRow('accepted');
+
+        await decline();
+
+        expect(await copiesOnServer()).toContain(inviteeCopy);
+      });
+
+      it('removes the copy when that row no longer has access', async () => {
+        await addOtherRow('revoked_by_owner');
+
+        await contacts.revoke(invitationId, planId);
+
+        expect(await copiesOnServer()).toEqual(withoutInviteeCopy);
+      });
+    });
+  });
+
+  describe('a contact who accepted', () => {
+    const withoutContactCopy = [
+      `device:${OWNER}:1:for-phone`,
+      `device:${OWNER}:2:for-tablet`,
+      `escrow:${OWNER}:1:for-escrow`,
+      `recovery:${OWNER}:2:old-document`,
+    ];
+    const acceptedContactId = async () => {
+      const [row] = await asOwner((tx) =>
+        tx
+          .select({ id: trustedContacts.id })
+          .from(trustedContacts)
+          .where(eq(trustedContacts.clerkUserId, CONTACT)),
       );
+      return row.id;
+    };
+
+    it('loses their copy when the owner revokes them', async () => {
+      await contacts.revoke(await acceptedContactId(), planId);
+
+      expect(await copiesOnServer()).toEqual(withoutContactCopy);
+    });
+
+    it('loses their copy when the owner deletes them', async () => {
+      await contacts.delete(await acceptedContactId(), planId);
+
+      expect(await copiesOnServer()).toEqual(withoutContactCopy);
     });
   });
 

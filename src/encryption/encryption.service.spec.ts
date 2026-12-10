@@ -129,7 +129,14 @@ describe('EncryptionService', () => {
       expect(result).toEqual(updatedKey);
       // Own device copies, then the copies other owners shared with the key
       expect(deactivateTx?.delete).toHaveBeenCalledTimes(2);
-      expect(deactivateTx?.execute).toHaveBeenCalledTimes(2);
+      // The bypass is on for that one delete only, then off again
+      const bypassSettings = (deactivateTx?.execute.mock.calls ?? []).map(
+        ([statement]: [{ queryChunks: unknown[] }]) =>
+          JSON.stringify(statement.queryChunks),
+      );
+      expect(bypassSettings).toHaveLength(2);
+      expect(bypassSettings[0]).toContain("'on'");
+      expect(bypassSettings[1]).toContain("'off'");
     });
 
     it('should throw NotFoundException if key not found', async () => {

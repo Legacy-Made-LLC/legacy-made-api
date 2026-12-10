@@ -19,6 +19,7 @@ import {
   users,
   trustedContacts,
   type KeyRecoveryEventType,
+  type TrustedContact,
 } from '../schema';
 import {
   RegisterPublicKeyDto,
@@ -977,10 +978,12 @@ export class EncryptionService {
    * Delete contact DEK copies for a given recipient on a plan.
    * Returns true if any rows were deleted.
    *
-   * When called with a transaction (e.g. from revoke/delete), the DEK deletion
-   * is atomic with the caller's operation. When called without a transaction
-   * (e.g. from performDecline where the declining user doesn't own the plan),
-   * uses bypassRls for its own connection.
+   * When called with a transaction, the DEK deletion is atomic with the
+   * caller's operation. When called without one, uses bypassRls for its own
+   * connection.
+   *
+   * Callers removing a contact's access go through deleteDekCopyForContact,
+   * which keeps a copy the same account still needs.
    */
   async deleteContactDekCopy(
     planId: string,
@@ -1013,6 +1016,53 @@ export class EncryptionService {
       : await this.db.bypassRls(execute);
 
     return deleted.length > 0;
+  }
+
+  /**
+   * Delete the plan DEK copy shared with a trusted contact, if there is one.
+   * Used when an invitation is revoked, deleted or declined.
+   *
+   * - A pending invitation has no `clerkUserId` yet, but the owner may
+   *   already have shared a copy with the invitee's account, so the
+   *   recipient is found by the invitation's email.
+   * - The copy is kept when the same account still has accepted access to
+   *   the plan through another contact row (an invitation can be accepted
+   *   from an account with a different email). The copy belongs to the
+   *   account, not to one invitation.
+   *
+   * @param trustedContact - the contact row being revoked, deleted or declined
+   * @param tx - the caller's transaction, so the delete commits with it. It
+   *   must be able to read the plan's contact rows (the owner's, or one
+   *   with RLS bypassed).
+   * @returns true when a copy was deleted
+   */
+  async deleteDekCopyForContact(
+    trustedContact: Pick<
+      TrustedContact,
+      'id' | 'planId' | 'email' | 'clerkUserId'
+    >,
+    tx: DrizzleTransaction,
+  ): Promise<boolean> {
+    const recipientId =
+      trustedContact.clerkUserId ??
+      (await this.resolveUserIdByEmail(trustedContact.email));
+    if (!recipientId) return false;
+
+    const [otherAcceptedRow] = await tx
+      .select({ id: trustedContacts.id })
+      .from(trustedContacts)
+      .where(
+        and(
+          eq(trustedContacts.planId, trustedContact.planId),
+          eq(trustedContacts.clerkUserId, recipientId),
+          eq(trustedContacts.accessStatus, 'accepted'),
+          ne(trustedContacts.id, trustedContact.id),
+        ),
+      )
+      .limit(1);
+    if (otherAcceptedRow) return false;
+
+    return this.deleteContactDekCopy(trustedContact.planId, recipientId, tx);
   }
 
   /**
