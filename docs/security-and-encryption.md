@@ -79,7 +79,7 @@ Users may access Legacy Made across multiple devices. Each device generates its 
 - **If account recovery is enabled** — the new device retrieves and decrypts the user's DEK via the KMS recovery mechanism. The process is seamless and requires no action from the user beyond authenticating.
 - **If account recovery is not enabled** — the user links devices via a QR code scan. The existing device and the new device exchange identifiers through a time-limited server-side session. The new device then generates its own key pair, registers it, and the existing device re-encrypts DEK copies for the new key.
 
-**A lost or stolen device.** From another device, the user can report a device lost. Legacy Made then signs the user's other devices out, the lost one included, and removes the copies of the plan keys it holds for the lost device. Only the device the report was sent from stays signed in.
+**A lost or stolen device.** From another device, the user can report a device lost. Legacy Made then removes the copies of the plan keys it holds for the lost device. When the app has told the user so and they agreed, it also signs the user's other devices out, the lost one included, so that only the device the report was sent from stays signed in.
 
 ---
 
@@ -196,24 +196,37 @@ There is no server-side "rotate" operation. Rotation is a client-side workflow: 
 
 ### Reporting a Device Lost
 
-`PATCH /encryption/keys/:keyVersion/deactivate` is what the app's "Report Lost" calls, from a device other than the lost one. It is rate-limited like key registration (3 per second, 10 per minute). `LostDeviceService.reportLost` runs three steps:
+`PATCH /encryption/keys/:keyVersion/deactivate` is what the app's "Report Lost" calls, from a device other than the lost one. It is rate-limited like key registration (3 per second, 10 per minute).
+
+The body decides how far it goes:
+
+| Body | What happens |
+|---|---|
+| `{}` or none (app versions before 1.5.0) | The key is deactivated and its DEK copies are removed. Nobody is signed out. |
+| `{ "signOutOtherDevices": true }` | The user's other devices are signed out first, then the same. |
+
+The app may send `signOutOtherDevices: true` only after it has told the user that their other devices will be signed out, and the user agreed. Anything but a boolean in that field is refused with a 400.
+
+With `signOutOtherDevices: true`, `LostDeviceService.reportLost` runs three steps:
 
 1. **Check the key.** It must be one of the caller's active device keys. Otherwise the request is refused (404, 400, or 409 for a key already deactivated) and nobody is signed out.
 2. **End the other sessions.** Every `active` or `pending` Clerk session of the user is revoked, except the one the request came from (the session token's `sid` claim, which `AuthGuard` puts in CLS as `sessionId`). If that session is itself no longer live, the request is refused with a 401 and nothing is changed.
 3. **Deactivate the key** and remove the DEK copies wrapped for it (see Key Deletion).
 
-Things to know:
+Things to know when sessions are ended:
 
-- **Every other device is signed out, not only the lost one.** Nothing ties a Clerk session to a device key: the app does not send its key version with a request. A third device keeps its key and its DEK copies, and only has to sign in again.
+- **Every other device is signed out, not only the lost one.** Nothing ties a Clerk session to a device key: the app does not send its key version with a request. A third device keeps its key and its DEK copies, and has to sign in again.
+- **Signing in again on a signed-out device can fail until the app is restarted.** Seen in December 2026 on Android with `@clerk/expo` 3.1.5 (app versions up to 1.4.x): the sign-in succeeds at Clerk, then the app returns to the welcome screen. Clerk's native SDK still holds the ended session, and the Clerk provider makes it the active session again, which clears the new one. Closing and reopening the app fixes it. iOS was not checked.
 - **A signed-out device can still call the API for about a minute.** `AuthGuard` verifies session tokens without calling Clerk, and a token lives for 60 seconds (plus Clerk's 5 seconds of clock allowance). After that the device cannot get a new token, and the app returns to the sign-in screen.
 - **Report Lost itself does ask Clerk.** Step 2 refuses a caller whose session has ended. Without that, a device that was just reported lost could use its last token to report the owner's device in return, and stay the one signed in.
 - **What the lost device keeps.** Deactivating the key removes the server's copies of the plan keys. A plan key the device had already unwrapped is still in its secure storage. Once signed out it cannot fetch any data to decrypt with it.
 - **A device that is offline** is signed out the next time it reaches Clerk. While it is offline it cannot reach the API either, so it can show only what it had already loaded.
-- **If Clerk cannot end the sessions** (an error, or no answer within 10 seconds), the request fails with a 503 and the key stays active, so sending it again does both steps. Some of the other sessions may already have been ended. Sessions are ended before the key is deactivated for this reason: the other order could leave a deactivated key, which a second try refuses with a 409, and a lost device still signed in.
+- **If Clerk cannot end the sessions** (an error, or no answer within 10 seconds), the request fails with a 503 and the key stays active, so sending it again does both steps. Some of the other sessions may already have been ended, and a revocation still on its way to Clerk when the 10 seconds run out can still finish. Sessions are ended before the key is deactivated for this reason: the other order could leave a deactivated key, which a second try refuses with a 409, and a lost device still signed in.
+- **An account with more than 10,000 sessions on record** (20 pages of 500, ended sessions included) gets the 503 every time: the listing stops there instead of guessing which sessions are live.
 - **If the request carries no session id**, no session is ended (there would be no telling which one to keep), the key is still deactivated, and an error is logged.
-- **Two reports at the same moment.** The key check and the deactivation are separate transactions. Two reports of the same key can both end sessions, and the second then gets the 409. Two devices that report each other at the same moment can sign each other out.
+- **Two reports at the same moment.** The key check and the deactivation are separate transactions. Two reports of the same key can both end sessions. The second usually gets the 409; when both pass the deactivation's own check before either commits, both answer 200, with the same result. Two devices that report each other at the same moment can sign each other out.
 - **A sign-in that lands while a report runs** (after the sessions were listed) is not ended by it.
-- **Not covered:** a key deactivated before this shipped (its session was not ended then), and the lost device's push token, which stays registered until it stops working.
+- **Not covered:** a key deactivated before this shipped, or without `signOutOtherDevices` (its session was not ended then), and the lost device's push token, which stays registered until it stops working.
 - **Either device can report the other.** Whoever holds a signed-in device can report the owner's other devices lost, which now also signs the owner out of them. The owner signs in again with their credentials; getting the plan keys back onto a reported device needs device linking, escrow or the recovery document.
 
 Clerk facts this relies on, checked against the development instance in December 2026 (`@clerk/backend` 3.36.2):

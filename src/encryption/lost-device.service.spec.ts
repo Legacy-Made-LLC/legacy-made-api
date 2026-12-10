@@ -13,6 +13,10 @@ import { LostDeviceService } from './lost-device.service';
 const USER_ID = 'user_reporter';
 /** The session of the device the report is sent from. */
 const REPORTING_SESSION = 'sess_reporting_device';
+/** What the app sends once the user has been told others are signed out. */
+const SIGN_OUT = { signOutOtherDevices: true };
+/** What app versions that say nothing about other devices amount to. */
+const KEY_ONLY = { signOutOtherDevices: false };
 
 interface ListRequest {
   userId: string;
@@ -119,8 +123,45 @@ describe('LostDeviceService', () => {
     jest.restoreAllMocks();
   });
 
+  describe('without being asked to sign other devices out', () => {
+    it('only deactivates the key', async () => {
+      await expect(service.reportLost(2, KEY_ONLY)).resolves.toBe(
+        deactivatedKey,
+      );
+
+      expect(steps).toEqual(['deactivate']);
+      expect(mockEncryptionService.deactivateKey).toHaveBeenCalledWith(2);
+      expect(getSessionList).not.toHaveBeenCalled();
+      expect(signedIn()).toEqual([
+        REPORTING_SESSION,
+        'sess_lost_phone',
+        'sess_tablet',
+      ]);
+    });
+
+    it('passes on the refusal for a key that cannot be deactivated', async () => {
+      mockEncryptionService.deactivateKey.mockRejectedValue(
+        new ConflictException('Key is already deactivated'),
+      );
+
+      await expect(service.reportLost(2, KEY_ONLY)).rejects.toThrow(
+        ConflictException,
+      );
+    });
+
+    it('works from a request with no session id', async () => {
+      clsValues.sessionId = undefined;
+
+      await expect(service.reportLost(2, KEY_ONLY)).resolves.toBe(
+        deactivatedKey,
+      );
+
+      expect(logError).not.toHaveBeenCalled();
+    });
+  });
+
   it('checks the key, ends the other sessions, then deactivates the key', async () => {
-    await expect(service.reportLost(2)).resolves.toBe(deactivatedKey);
+    await expect(service.reportLost(2, SIGN_OUT)).resolves.toBe(deactivatedKey);
 
     expect(steps).toEqual([
       'check',
@@ -132,13 +173,13 @@ describe('LostDeviceService', () => {
   });
 
   it('leaves only the session the report came from signed in', async () => {
-    await service.reportLost(2);
+    await service.reportLost(2, SIGN_OUT);
 
     expect(signedIn()).toEqual([REPORTING_SESSION]);
   });
 
   it("only asks Clerk for the reporting user's sessions", async () => {
-    await service.reportLost(2);
+    await service.reportLost(2, SIGN_OUT);
 
     const askedFor = getSessionList.mock.calls.map(
       ([request]: [ListRequest]) => request.userId,
@@ -149,13 +190,13 @@ describe('LostDeviceService', () => {
   it('ends a pending session too, since it can become a signed-in one', async () => {
     sessionsInClerk.set('sess_pending', 'pending');
 
-    await service.reportLost(2);
+    await service.reportLost(2, SIGN_OUT);
 
     expect(sessionsInClerk.get('sess_pending')).toBe('revoked');
   });
 
   it('leaves alone the sessions that ended before', async () => {
-    await service.reportLost(2);
+    await service.reportLost(2, SIGN_OUT);
 
     expect(revokeSession).toHaveBeenCalledTimes(2);
     expect(sessionsInClerk.get('sess_signed_out_last_year')).toBe('ended');
@@ -165,7 +206,7 @@ describe('LostDeviceService', () => {
     sessionsInClerk.set('sess_lost_phone', 'expired');
     sessionsInClerk.set('sess_tablet', 'ended');
 
-    await expect(service.reportLost(2)).resolves.toBe(deactivatedKey);
+    await expect(service.reportLost(2, SIGN_OUT)).resolves.toBe(deactivatedKey);
 
     expect(revokeSession).not.toHaveBeenCalled();
   });
@@ -179,7 +220,7 @@ describe('LostDeviceService', () => {
       );
     }
 
-    await service.reportLost(2);
+    await service.reportLost(2, SIGN_OUT);
 
     expect(getSessionList).toHaveBeenCalledTimes(3);
     expect(revokeSession).toHaveBeenCalledTimes(402);
@@ -190,12 +231,62 @@ describe('LostDeviceService', () => {
     );
   });
 
+  it('reads every session when Clerk answers with shorter pages than asked for', async () => {
+    for (let index = 0; index < 250; index++) {
+      sessionsInClerk.set(`sess_${index}`, 'active');
+    }
+    // Clerk hands back at most 100 a page, whatever the limit says.
+    getSessionList.mockImplementation(({ offset }: ListRequest) => {
+      const sessions = [...sessionsInClerk].map(([id, status]) => ({
+        id,
+        status,
+      }));
+      return Promise.resolve({
+        data: sessions.slice(offset, offset + 100),
+        totalCount: sessions.length,
+      });
+    });
+
+    await service.reportLost(2, SIGN_OUT);
+
+    expect(getSessionList).toHaveBeenCalledTimes(3);
+    expect(signedIn()).toEqual([REPORTING_SESSION]);
+  });
+
+  it('refuses, and ends no session, when the list of sessions never finishes', async () => {
+    // A listing that always claims there is more.
+    getSessionList.mockImplementation(({ offset }: ListRequest) =>
+      Promise.resolve({
+        data: [{ id: `sess_old_${offset}`, status: 'ended' }],
+        totalCount: Number.MAX_SAFE_INTEGER,
+      }),
+    );
+
+    await expect(service.reportLost(2, SIGN_OUT)).rejects.toThrow(
+      ServiceUnavailableException,
+    );
+
+    expect(getSessionList).toHaveBeenCalledTimes(20);
+    expect(revokeSession).not.toHaveBeenCalled();
+    expect(mockEncryptionService.deactivateKey).not.toHaveBeenCalled();
+  });
+
+  it('leaves no timer running once Clerk has answered', async () => {
+    jest.useFakeTimers();
+
+    await service.reportLost(2, SIGN_OUT);
+
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
   it('ends no session for a key that cannot be deactivated', async () => {
     mockEncryptionService.assertKeyCanBeDeactivated.mockRejectedValue(
       new ConflictException('Key is already deactivated'),
     );
 
-    await expect(service.reportLost(2)).rejects.toThrow(ConflictException);
+    await expect(service.reportLost(2, SIGN_OUT)).rejects.toThrow(
+      ConflictException,
+    );
 
     expect(getSessionList).not.toHaveBeenCalled();
     expect(revokeSession).not.toHaveBeenCalled();
@@ -210,7 +301,7 @@ describe('LostDeviceService', () => {
       async (status) => {
         sessionsInClerk.set(REPORTING_SESSION, status);
 
-        await expect(service.reportLost(2)).rejects.toThrow(
+        await expect(service.reportLost(2, SIGN_OUT)).rejects.toThrow(
           UnauthorizedException,
         );
 
@@ -223,7 +314,7 @@ describe('LostDeviceService', () => {
     it('changes nothing when Clerk no longer knows its session', async () => {
       sessionsInClerk.delete(REPORTING_SESSION);
 
-      await expect(service.reportLost(2)).rejects.toThrow(
+      await expect(service.reportLost(2, SIGN_OUT)).rejects.toThrow(
         UnauthorizedException,
       );
 
@@ -236,7 +327,7 @@ describe('LostDeviceService', () => {
     it('leaves the key active when the sessions cannot be listed', async () => {
       getSessionList.mockRejectedValue(new Error('Clerk is down'));
 
-      await expect(service.reportLost(2)).rejects.toThrow(
+      await expect(service.reportLost(2, SIGN_OUT)).rejects.toThrow(
         ServiceUnavailableException,
       );
 
@@ -257,7 +348,7 @@ describe('LostDeviceService', () => {
         return Promise.resolve({ id: sessionId });
       });
 
-      await expect(service.reportLost(2)).rejects.toThrow(
+      await expect(service.reportLost(2, SIGN_OUT)).rejects.toThrow(
         "The device's key is still active",
       );
 
@@ -271,14 +362,16 @@ describe('LostDeviceService', () => {
 
     it('finishes on a second try, ending only what is still signed in', async () => {
       revokeSession.mockRejectedValueOnce(new Error('Clerk refused'));
-      await expect(service.reportLost(2)).rejects.toThrow(
+      await expect(service.reportLost(2, SIGN_OUT)).rejects.toThrow(
         ServiceUnavailableException,
       );
       // The first try ended the tablet's session.
       expect(signedIn()).toEqual([REPORTING_SESSION, 'sess_lost_phone']);
 
       revokeSession.mockClear();
-      await expect(service.reportLost(2)).resolves.toBe(deactivatedKey);
+      await expect(service.reportLost(2, SIGN_OUT)).resolves.toBe(
+        deactivatedKey,
+      );
 
       expect(revokeSession).toHaveBeenCalledTimes(1);
       expect(revokeSession).toHaveBeenCalledWith('sess_lost_phone');
@@ -297,7 +390,9 @@ describe('LostDeviceService', () => {
         return Promise.resolve({ id: sessionId });
       });
 
-      await expect(service.reportLost(2)).resolves.toBe(deactivatedKey);
+      await expect(service.reportLost(2, SIGN_OUT)).resolves.toBe(
+        deactivatedKey,
+      );
 
       expect(steps.at(-1)).toBe('deactivate');
       expect(logError).not.toHaveBeenCalled();
@@ -307,7 +402,7 @@ describe('LostDeviceService', () => {
       jest.useFakeTimers();
       getSessionList.mockReturnValue(new Promise(() => undefined));
 
-      const refusal = expect(service.reportLost(2)).rejects.toThrow(
+      const refusal = expect(service.reportLost(2, SIGN_OUT)).rejects.toThrow(
         ServiceUnavailableException,
       );
       await jest.advanceTimersByTimeAsync(10_000);
@@ -324,7 +419,7 @@ describe('LostDeviceService', () => {
           : Promise.resolve({ id: sessionId }),
       );
 
-      const refusal = expect(service.reportLost(2)).rejects.toThrow(
+      const refusal = expect(service.reportLost(2, SIGN_OUT)).rejects.toThrow(
         ServiceUnavailableException,
       );
       await jest.advanceTimersByTimeAsync(10_000);
@@ -337,7 +432,7 @@ describe('LostDeviceService', () => {
   it('ends no session when the request has no session id, and still deactivates the key', async () => {
     clsValues.sessionId = undefined;
 
-    await expect(service.reportLost(2)).resolves.toBe(deactivatedKey);
+    await expect(service.reportLost(2, SIGN_OUT)).resolves.toBe(deactivatedKey);
 
     expect(getSessionList).not.toHaveBeenCalled();
     expect(revokeSession).not.toHaveBeenCalled();

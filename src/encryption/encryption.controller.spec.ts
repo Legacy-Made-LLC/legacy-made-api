@@ -4,6 +4,9 @@ import { EncryptionController } from './encryption.controller';
 import { EncryptionService } from './encryption.service';
 import { DeviceLinkingService } from './device-linking.service';
 import { LostDeviceService } from './lost-device.service';
+import { DeactivateKeyDto } from './dto/deactivate-key.dto';
+import { BadRequestException } from '@nestjs/common';
+import { ZodValidationPipe } from 'nestjs-zod';
 import { ApiClsService } from '../lib/api-cls.service';
 
 describe('EncryptionController', () => {
@@ -56,13 +59,50 @@ describe('EncryptionController', () => {
     controller = module.get<EncryptionController>(EncryptionController);
   });
 
-  it('sends Report Lost through LostDeviceService, which also ends the other sessions', async () => {
+  describe('Report Lost', () => {
     const deactivatedKey = { keyVersion: 2, isActive: false };
-    mockLostDeviceService.reportLost.mockResolvedValue(deactivatedKey);
+    /** The request body as the app's validation pipe hands it over. */
+    const validated = (body: unknown) =>
+      new ZodValidationPipe().transform(body, {
+        type: 'body',
+        metatype: DeactivateKeyDto,
+      }) as DeactivateKeyDto;
 
-    await expect(controller.deactivateKey(2)).resolves.toBe(deactivatedKey);
+    beforeEach(() => {
+      mockLostDeviceService.reportLost.mockReset();
+      mockLostDeviceService.reportLost.mockResolvedValue(deactivatedKey);
+    });
 
-    expect(mockLostDeviceService.reportLost).toHaveBeenCalledWith(2);
+    it('signs the other devices out when the body says the user was told', async () => {
+      await expect(
+        controller.deactivateKey(2, validated({ signOutOtherDevices: true })),
+      ).resolves.toBe(deactivatedKey);
+
+      expect(mockLostDeviceService.reportLost).toHaveBeenCalledWith(2, {
+        signOutOtherDevices: true,
+      });
+    });
+
+    it.each([
+      ['an empty body, as app versions before 1.5.0 send', {}],
+      ['no body at all', undefined],
+      ['the flag set to false', { signOutOtherDevices: false }],
+      ['a field it does not know', { signOutEveryone: true }],
+    ])('only deactivates the key for %s', async (_name, body) => {
+      await controller.deactivateKey(2, validated(body));
+
+      expect(mockLostDeviceService.reportLost).toHaveBeenCalledWith(2, {
+        signOutOtherDevices: false,
+      });
+    });
+
+    it.each([
+      ['the text "true"', { signOutOtherDevices: 'true' }],
+      ['the number 1', { signOutOtherDevices: 1 }],
+      ['a body that is not an object', 'signOutOtherDevices'],
+    ])('refuses %s instead of guessing', (_name, body) => {
+      expect(() => validated(body)).toThrow(BadRequestException);
+    });
   });
 
   it('rate-limits Report Lost, since each call reaches Clerk', () => {

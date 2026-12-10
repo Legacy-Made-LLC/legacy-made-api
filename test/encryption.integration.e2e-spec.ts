@@ -583,9 +583,11 @@ describeIfEnv('DEK copies integration', () => {
       expect(await copiesOnServer()).toEqual(withoutTabletCopy);
     });
 
-    describe('reported lost, which also signs the other devices out', () => {
+    describe('reported lost', () => {
       /** The sign-in the report is sent from (the owner's phone). */
       const PHONE_SESSION = 'sess_phone';
+      /** What the app sends once the user was told others are signed out. */
+      const SIGN_OUT = { signOutOtherDevices: true };
       let endedSessions: string[];
       let clerkIsDown: boolean;
       let lostDevice: LostDeviceService;
@@ -609,16 +611,20 @@ describeIfEnv('DEK copies integration', () => {
         // Clerk with the phone and the tablet signed in, and an old session.
         const clerk = {
           sessions: {
-            getSessionList: () =>
-              clerkIsDown
-                ? Promise.reject(new Error('Clerk is down'))
-                : Promise.resolve({
-                    data: [
-                      { id: PHONE_SESSION, status: 'active' },
-                      { id: 'sess_tablet', status: 'active' },
-                      { id: 'sess_old', status: 'ended' },
-                    ].filter((session) => !endedSessions.includes(session.id)),
-                  }),
+            getSessionList: () => {
+              if (clerkIsDown) {
+                return Promise.reject(new Error('Clerk is down'));
+              }
+              const sessions = [
+                { id: PHONE_SESSION, status: 'active' },
+                { id: 'sess_tablet', status: 'active' },
+                { id: 'sess_old', status: 'ended' },
+              ].filter((session) => !endedSessions.includes(session.id));
+              return Promise.resolve({
+                data: sessions,
+                totalCount: sessions.length,
+              });
+            },
             revokeSession: (sessionId: string) => {
               endedSessions.push(sessionId);
               return Promise.resolve({ id: sessionId });
@@ -633,8 +639,19 @@ describeIfEnv('DEK copies integration', () => {
         cls.set('sessionId', PHONE_SESSION);
       });
 
+      it('signs nobody out unless the request asks for it', async () => {
+        const key = await lostDevice.reportLost(2, {
+          signOutOtherDevices: false,
+        });
+
+        expect(key).toMatchObject({ keyVersion: 2, isActive: false });
+        expect(endedSessions).toEqual([]);
+        expect(await ownerKeys()).toEqual(['1:active', '2:inactive']);
+        expect(await copiesOnServer()).toEqual(withoutTabletCopy);
+      });
+
       it("ends the tablet's session, deactivates its key and removes its copy", async () => {
-        const key = await lostDevice.reportLost(2);
+        const key = await lostDevice.reportLost(2, SIGN_OUT);
 
         expect(key).toMatchObject({ keyVersion: 2, isActive: false });
         expect(endedSessions).toEqual(['sess_tablet']);
@@ -644,7 +661,7 @@ describeIfEnv('DEK copies integration', () => {
 
       it('changes nothing when Clerk cannot be reached, so the report can be sent again', async () => {
         clerkIsDown = true;
-        await expect(lostDevice.reportLost(2)).rejects.toThrow(
+        await expect(lostDevice.reportLost(2, SIGN_OUT)).rejects.toThrow(
           ServiceUnavailableException,
         );
 
@@ -652,17 +669,17 @@ describeIfEnv('DEK copies integration', () => {
         expect(await copiesOnServer()).toHaveLength(5);
 
         clerkIsDown = false;
-        await lostDevice.reportLost(2);
+        await lostDevice.reportLost(2, SIGN_OUT);
 
         expect(endedSessions).toEqual(['sess_tablet']);
         expect(await ownerKeys()).toEqual(['1:active', '2:inactive']);
       });
 
       it('signs nobody out for a key that was already reported lost', async () => {
-        await lostDevice.reportLost(2);
+        await lostDevice.reportLost(2, SIGN_OUT);
         endedSessions = [];
 
-        await expect(lostDevice.reportLost(2)).rejects.toThrow(
+        await expect(lostDevice.reportLost(2, SIGN_OUT)).rejects.toThrow(
           'Key is already deactivated',
         );
 
@@ -673,7 +690,7 @@ describeIfEnv('DEK copies integration', () => {
         // Its last token still passes the API's own check for a minute.
         cls.set('sessionId', 'sess_old');
 
-        await expect(lostDevice.reportLost(2)).rejects.toThrow(
+        await expect(lostDevice.reportLost(2, SIGN_OUT)).rejects.toThrow(
           UnauthorizedException,
         );
 
@@ -683,7 +700,9 @@ describeIfEnv('DEK copies integration', () => {
       });
 
       it("signs nobody out for a key that is not the owner's", async () => {
-        await expect(lostDevice.reportLost(7)).rejects.toThrow('Key not found');
+        await expect(lostDevice.reportLost(7, SIGN_OUT)).rejects.toThrow(
+          'Key not found',
+        );
 
         expect(endedSessions).toEqual([]);
         expect(await copiesOnServer()).toHaveLength(5);

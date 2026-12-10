@@ -16,6 +16,7 @@ import { Throttle, ThrottlerGuard } from '@nestjs/throttler';
 import { EncryptionService } from './encryption.service';
 import { DeviceLinkingService } from './device-linking.service';
 import { LostDeviceService } from './lost-device.service';
+import { DeactivateKeyDto } from './dto/deactivate-key.dto';
 import {
   RegisterPublicKeyDto,
   StoreEncryptedDekDto,
@@ -70,8 +71,9 @@ export class EncryptionController {
   }
 
   /**
-   * The app's "Report Lost": signs the user's other devices out, then
-   * deactivates the key. Rate-limited because it calls Clerk.
+   * The app's "Report Lost": deactivates the key. With
+   * `signOutOtherDevices: true` in the body it first signs the user's other
+   * devices out. Rate-limited because that calls Clerk.
    */
   @Patch('keys/:keyVersion/deactivate')
   @UseGuards(ThrottlerGuard)
@@ -79,8 +81,13 @@ export class EncryptionController {
     short: { limit: 3, ttl: 1000 },
     medium: { limit: 10, ttl: 60000 },
   })
-  deactivateKey(@Param('keyVersion', ParseIntPipe) keyVersion: number) {
-    return this.lostDeviceService.reportLost(keyVersion);
+  deactivateKey(
+    @Param('keyVersion', ParseIntPipe) keyVersion: number,
+    @Body() dto: DeactivateKeyDto,
+  ) {
+    return this.lostDeviceService.reportLost(keyVersion, {
+      signOutOtherDevices: dto.signOutOtherDevices === true,
+    });
   }
 
   @Get('keys/me')

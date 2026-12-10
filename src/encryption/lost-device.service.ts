@@ -23,6 +23,12 @@ const LIVE_SESSION_STATUSES: readonly string[] = ['active', 'pending'];
  */
 const SESSION_PAGE_SIZE = 500;
 
+/**
+ * The most pages one listing reads (20 x 500 = 10,000 sessions). Past that
+ * the listing fails instead of guessing which sessions are live.
+ */
+const MAX_SESSION_PAGES = 20;
+
 /** What revokeSessionsExcept answers when the session to keep has ended. */
 const CALLER_SIGNED_OUT = Symbol('caller signed out');
 
@@ -37,11 +43,13 @@ const CLERK_TIME_LIMIT_MS = 10_000;
  *   keys that were wrapped for it. A plan key the device had already
  *   unwrapped stays on the device.
  * - Ending its sign-in session is what stops it from reaching the account's
- *   data.
+ *   data. That part runs only when the request asks for it
+ *   (`signOutOtherDevices`), because it signs other devices out too and the
+ *   user has to be told first.
  * - A session cannot be matched to a device key (the app does not send its
  *   key version with a request, and nothing ties a Clerk session to a key),
  *   so every session except the caller's is ended. A third device is signed
- *   out too. It keeps its key and only has to sign in again.
+ *   out too. It keeps its key and has to sign in again.
  */
 @Injectable()
 export class LostDeviceService {
@@ -54,22 +62,33 @@ export class LostDeviceService {
   ) {}
 
   /**
-   * Sign the user's other devices out, then deactivate the lost device's key.
+   * Deactivate the lost device's key. When asked to, sign the user's other
+   * devices out first.
    *
    * The API checks session tokens without calling Clerk, and a token lives
    * for 60 seconds, so a signed-out device can keep calling the API for up
    * to a minute.
    *
    * @param keyVersion - the lost device's key version
+   * @param options.signOutOtherDevices - true to also end every other
+   *   sign-in session of the user; false deactivates the key and nothing else
    * @returns the deactivated key row, as `EncryptionService.deactivateKey`
    * @throws NotFoundException, BadRequestException or ConflictException for
    *   a key that cannot be deactivated; no session is ended
-   * @throws UnauthorizedException when the caller's own session has ended
-   *   (its token can outlive it by a minute); nothing is changed
+   * @throws UnauthorizedException when sessions were to be ended and the
+   *   caller's own session has ended (its token can outlive it by a minute);
+   *   nothing is changed
    * @throws ServiceUnavailableException when Clerk could not end every other
    *   session; the key stays active, so the request can be sent again
    */
-  async reportLost(keyVersion: number) {
+  async reportLost(
+    keyVersion: number,
+    options: { signOutOtherDevices: boolean },
+  ) {
+    if (!options.signOutOtherDevices) {
+      return this.encryption.deactivateKey(keyVersion);
+    }
+
     // 1. Refuse a bad request before anyone is signed out.
     await this.encryption.assertKeyCanBeDeactivated(keyVersion);
 
@@ -113,7 +132,7 @@ export class LostDeviceService {
     } catch (err) {
       this.logger.error('Report Lost: could not end the other sessions', err);
       throw new ServiceUnavailableException(
-        "Could not sign the other devices out. The device's key is still active. Please try again.",
+        "Could not finish signing the other devices out. The device's key is still active. Please try again.",
       );
     }
 
@@ -181,25 +200,32 @@ export class LostDeviceService {
    *
    * @param userId - the Clerk user whose sessions to list
    * @returns the ids, across every page Clerk has
+   * @throws Error when the user has more sessions than MAX_SESSION_PAGES holds
    */
   private async liveSessionIds(userId: string): Promise<Set<string>> {
     const sessionIds = new Set<string>();
-    for (let offset = 0; ; offset += SESSION_PAGE_SIZE) {
+    let sessionsRead = 0;
+    for (let pageNumber = 0; pageNumber < MAX_SESSION_PAGES; pageNumber++) {
+      // The offset is what was actually read, in case Clerk answers with
+      // shorter pages than it was asked for.
       const page = await this.clerkClient.sessions.getSessionList({
         userId,
         limit: SESSION_PAGE_SIZE,
-        offset,
+        offset: sessionsRead,
       });
       for (const session of page.data) {
         if (LIVE_SESSION_STATUSES.includes(session.status)) {
           sessionIds.add(session.id);
         }
       }
-      if (page.data.length < SESSION_PAGE_SIZE) {
-        break;
+      sessionsRead += page.data.length;
+      if (page.data.length === 0 || sessionsRead >= page.totalCount) {
+        return sessionIds;
       }
     }
-    return sessionIds;
+    throw new Error(
+      `The user has more than ${MAX_SESSION_PAGES * SESSION_PAGE_SIZE} sessions`,
+    );
   }
 }
 
