@@ -80,21 +80,35 @@ export class TrustedContactsService {
    *   on this plan
    * @throws EntitlementException (quota_exceeded, feature 'trusted_contacts')
    *   when the plan has no free slot
-   * @throws NotFoundException when the plan is deleted
+   * @throws NotFoundException ('Plan not found') unless the plan is the
+   *   caller's own and live. A deleted plan, a plan that doesn't exist and
+   *   someone else's plan all get this one answer, so it tells a stranger
+   *   nothing about a plan id.
    */
   async create(
     planId: string,
     dto: CreateTrustedContactDto,
   ): Promise<TrustedContact> {
-    // A deleted plan takes no invitations. Checked again inside the
-    // transaction (the plan lookup below), which is what decides.
-    if (await this.planAccess.isPlanDeleted(planId)) {
-      throw new NotFoundException('Plan not found');
-    }
-
     // Step 1: save the contact, in one transaction.
     const saved = await this.db.rls(async (tx) => {
       const { deks: deksData, ...contactFields } = dto;
+
+      // Only the owner of a live plan gets past here. Decided before
+      // anything is locked, counted or written, and by this transaction
+      // alone, so every other caller gets the same answer.
+      const [ownLivePlan] = await tx
+        .select({ id: plans.id })
+        .from(plans)
+        .where(
+          and(
+            eq(plans.id, planId),
+            eq(plans.userId, sql`current_setting('app.user_id', true)`),
+            planIsLive(),
+          ),
+        );
+      if (!ownLivePlan) {
+        throw new NotFoundException('Plan not found');
+      }
 
       // One invitation at a time per plan, until this transaction ends.
       await this.lockPlanContacts(tx, planId);
@@ -167,7 +181,7 @@ export class TrustedContactsService {
       }
 
       // Get plan owner information for the email. A plan deleted since the
-      // check above isn't found, and the invitation is rolled back.
+      // check at the top isn't found, and the invitation is rolled back.
       const [plan] = await tx
         .select({
           ownerId: plans.userId,

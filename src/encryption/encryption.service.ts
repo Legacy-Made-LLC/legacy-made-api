@@ -12,7 +12,7 @@ import { waitForUserRow } from '../lib/wait-for-user';
 import { EmailService } from '../email/email.service';
 import { PlanAccessService } from '../plan-access/plan-access.service';
 import { PushNotificationsService } from '../push-notifications/push-notifications.service';
-import { planIsLive } from '../plans/plans.constants';
+import { planInRecoveryWindow, planIsLive } from '../plans/plans.constants';
 import {
   getPlanDisplay,
   OWNER_FACING_PLAN_COLUMNS,
@@ -576,7 +576,19 @@ export class EncryptionService {
 
   /**
    * Store an encrypted DEK copy. The owner is the current user.
-   * For 'contact' type DEKs, validates that the recipient is a trusted contact on the plan.
+   *
+   * - A live plan: stores the copy, replacing one already stored for the
+   *   same recipient, type and key version. For 'contact' copies the
+   *   recipient must be a trusted contact on the plan.
+   * - A deleted plan in its recovery window: see
+   *   `addOwnCopyToDeletedPlanInTx`. The owner can add a copy for one of
+   *   their own keys, and nothing else.
+   *
+   * @throws NotFoundException ('Plan not found') for a plan that isn't the
+   *   caller's, doesn't exist, or is deleted and the request isn't one a
+   *   deleted plan accepts
+   * @throws ConflictException when the plan is deleted and already has a
+   *   copy for that key
    */
   async storeEncryptedDek(dto: StoreEncryptedDekDto) {
     const ownerId = this.cls.requireUserId();
@@ -595,7 +607,12 @@ export class EncryptionService {
         .where(and(eq(plans.id, dto.planId), planIsLive()));
 
       if (!plan) {
-        throw new NotFoundException('Plan not found');
+        // Not a live plan of the caller's. The one thing still allowed is
+        // adding their own copy to a plan they deleted.
+        return {
+          dek: await this.addOwnCopyToDeletedPlanInTx(tx, ownerId, dto),
+          plan: null,
+        };
       }
 
       // For contact DEKs, verify the recipient is a trusted contact on this plan
@@ -645,8 +662,9 @@ export class EncryptionService {
       return { dek: result, plan };
     });
 
-    // Notify trusted contact when a contact DEK is shared
-    if (dto.dekType === 'contact' && dto.recipientId !== ownerId) {
+    // Notify trusted contact when a contact DEK is shared. Never for a
+    // deleted plan (`plan` is null): it takes no contact copies.
+    if (plan && dto.dekType === 'contact' && dto.recipientId !== ownerId) {
       this.sendDekSharedNotification(
         ownerId,
         dto.recipientId,
@@ -658,6 +676,88 @@ export class EncryptionService {
     }
 
     return dek;
+  }
+
+  /**
+   * Add the owner's own DEK copy to a plan they deleted, while its recovery
+   * window is open.
+   *
+   * Why this one write is allowed on a deleted plan: a device linked or a
+   * recovery document saved during the window would otherwise have no copy
+   * of the plan's key. If the devices that do hold it were then lost, a
+   * restore would bring back a plan nobody could open.
+   *
+   * - Owner only, and only a copy for themselves: `dekType` 'device' or
+   *   'recovery', with the owner as recipient. Nothing for contacts.
+   * - Add only. A copy already stored for that key is never replaced, and
+   *   nothing is removed.
+   * - Reads still leave a deleted plan's copies out. A stored copy is never
+   *   sent back from here either: only the row this call inserted.
+   *
+   * @param tx the caller's RLS transaction
+   * @param ownerId the caller
+   * @param dto the copy to store
+   * @returns the inserted row
+   * @throws NotFoundException ('Plan not found', the answer for an unknown
+   *   plan) when the request isn't the owner adding their own copy to a plan
+   *   in its window
+   * @throws ConflictException when a copy for that key is already stored
+   */
+  private async addOwnCopyToDeletedPlanInTx(
+    tx: DrizzleTransaction,
+    ownerId: string,
+    dto: StoreEncryptedDekDto,
+  ) {
+    // Step 1: only the owner's own device or recovery copy.
+    const isOwnCopy =
+      (dto.dekType === 'device' || dto.dekType === 'recovery') &&
+      dto.recipientId === ownerId;
+    if (!isOwnCopy) {
+      throw new NotFoundException('Plan not found');
+    }
+
+    // Step 2: the plan is the caller's, deleted, and still restorable.
+    const [deletedPlan] = await tx
+      .select({ id: plans.id })
+      .from(plans)
+      .where(
+        and(
+          eq(plans.id, dto.planId),
+          eq(plans.userId, ownerId),
+          planInRecoveryWindow(),
+        ),
+      );
+    if (!deletedPlan) {
+      throw new NotFoundException('Plan not found');
+    }
+
+    // Step 3: insert, leaving any copy already stored for this key as it is.
+    const [added] = await tx
+      .insert(encryptedDeks)
+      .values({
+        planId: dto.planId,
+        ownerId,
+        recipientId: ownerId,
+        dekType: dto.dekType,
+        encryptedDek: dto.encryptedDek,
+        keyVersion: dto.keyVersion,
+      })
+      .onConflictDoNothing({
+        target: [
+          encryptedDeks.planId,
+          encryptedDeks.ownerId,
+          encryptedDeks.recipientId,
+          encryptedDeks.keyVersion,
+          encryptedDeks.dekType,
+        ],
+      })
+      .returning();
+    if (!added) {
+      throw new ConflictException(
+        'This plan already has a key copy for that key',
+      );
+    }
+    return added;
   }
 
   /**
@@ -941,6 +1041,13 @@ export class EncryptionService {
    * Verifies the ciphertext is valid by performing a trial KMS decryption before
    * storing. This guarantees the escrow DEK is recoverable, preventing a scenario
    * where the user discovers corrupted escrow data months/years later.
+   *
+   * The plan must be the caller's own and live, checked before the KMS call
+   * and again in the transaction that stores the copy.
+   *
+   * @throws NotFoundException ('Plan not found') for a plan that is deleted
+   *   or not the caller's, including one deleted while the request runs
+   * @throws BadRequestException when KMS can't decrypt the ciphertext
    */
   async enableEscrow(dto: EnableEscrowDto) {
     const userId = this.cls.requireUserId();
@@ -971,6 +1078,14 @@ export class EncryptionService {
     dekPlaintext.fill(0);
 
     const result = await this.db.rls(async (tx) => {
+      // The plan may have been deleted while KMS was called, with no
+      // transaction open. Look again in the transaction that writes, so a
+      // deleted plan gets no new escrow copy and no "recovery turned on"
+      // email.
+      if (!(await this.ownsLivePlanInTx(tx, dto.planId))) {
+        throw new NotFoundException('Plan not found');
+      }
+
       const [dek] = await tx
         .insert(encryptedDeks)
         .values({

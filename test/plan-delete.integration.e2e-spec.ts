@@ -26,6 +26,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
+import { randomUUID } from 'node:crypto';
 import { and, eq, inArray, like, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
@@ -59,7 +60,10 @@ import {
 } from '../src/plans/app-update-required.exception';
 import { createPlanSchema } from '../src/plans/dto/create-plan.dto';
 import { PlanPurgeService } from '../src/plans/plan-purge.service';
-import { PLAN_RECOVERY_WINDOW_DAYS } from '../src/plans/plans.constants';
+import {
+  MAX_PLANS_IN_RECOVERY_WINDOW,
+  PLAN_RECOVERY_WINDOW_DAYS,
+} from '../src/plans/plans.constants';
 import { PlansService } from '../src/plans/plans.service';
 import { PushNotificationsService } from '../src/push-notifications/push-notifications.service';
 import {
@@ -234,6 +238,9 @@ describeIfEnv('Plan deletion integration', () => {
     sendEscrowRevokedNotification: jest.fn(),
     sendRecoveryNotification: jest.fn(),
   };
+  /** Stands in for AWS KMS. Each test starts with no answer set. */
+  const kms = { decryptDek: jest.fn() };
+
   /**
    * Every email sent so far in the test. Waits first for the notices that a
    * delete or restore sends in the background, after it has answered.
@@ -769,11 +776,12 @@ describeIfEnv('Plan deletion integration', () => {
       apiCls,
       activityLog,
     );
-    // No route under test reaches KMS: a deleted plan is refused first.
+    // A deleted plan is refused before KMS is asked anything. The one test
+    // that reaches KMS sets what it answers.
     encryption = new EncryptionService(
       db,
       apiCls,
-      {} as unknown as KmsService,
+      kms as unknown as KmsService,
       emailService,
       push,
       planAccess,
@@ -824,6 +832,7 @@ describeIfEnv('Plan deletion integration', () => {
       send.mockReset();
       send.mockResolvedValue(undefined);
     });
+    kms.decryptDek.mockReset();
   });
 
   // ---------------------------------------------------------------------------
@@ -1525,13 +1534,36 @@ describeIfEnv('Plan deletion integration', () => {
         encryptedDek: 'new-copy',
         keyVersion: 1,
       };
+      // The one write a deleted plan takes is the owner adding a copy for a
+      // key that has none (see "a deleted plan's key copies"). This key has
+      // one, and it is not replaced.
+      await expect(
+        encryption.storeEncryptedDek({ planId: deleted.planId, ...newCopy }),
+      ).rejects.toBeInstanceOf(ConflictException);
+      const storedCopies = await asOwner((tx) =>
+        tx
+          .select({ encryptedDek: encryptedDeks.encryptedDek })
+          .from(encryptedDeks)
+          .where(
+            and(
+              eq(encryptedDeks.planId, deleted.planId),
+              eq(encryptedDeks.dekType, 'device'),
+            ),
+          ),
+      );
+      expect(storedCopies).toEqual([
+        { encryptedDek: `device-copy-for-${ownerId}` },
+      ]);
+
       await expectAllRefused(NotFoundException, [
         [
-          'POST DEK copy',
+          'POST DEK copy for a contact',
           () =>
             encryption.storeEncryptedDek({
               planId: deleted.planId,
               ...newCopy,
+              dekType: 'contact',
+              recipientId: contactId,
             }),
         ],
         [
@@ -1686,6 +1718,181 @@ describeIfEnv('Plan deletion integration', () => {
       expect(
         await encryption.getMyEncryptedDeks(ownerId, deleted.planId),
       ).toEqual([]);
+    });
+
+    it('answers a stranger who tries to invite a contact the same for a deleted, a live and an unknown plan', async () => {
+      const livePlanId = await seedPlan(ownerId, { forName: 'Pat' });
+      const strangerId = await seedUser('stranger');
+      actAs(strangerId);
+
+      const invite = (planId: string) =>
+        trustedContactsService
+          .create(
+            planId,
+            createTrustedContactSchema.parse({
+              email: 'new-contact@example.com',
+              firstName: 'Alex',
+              lastName: 'Rivera',
+              accessLevel: 'full_view',
+              accessTiming: 'immediate',
+            }),
+          )
+          .then(
+            () => 'answered',
+            (error: unknown) =>
+              error instanceof HttpException
+                ? `${error.getStatus()} ${error.message}`
+                : `threw ${error instanceof Error ? error.message : String(error)}`,
+          );
+
+      // Nothing in the answer tells the three apart, so a stranger can't
+      // learn that a plan id exists, or that the plan was deleted.
+      expect({
+        deleted: await invite(deleted.planId),
+        live: await invite(livePlanId),
+        unknown: await invite(randomUUID()),
+      }).toEqual({
+        deleted: '404 Plan not found',
+        live: '404 Plan not found',
+        unknown: '404 Plan not found',
+      });
+      // No invitation was stored, and nobody was emailed.
+      const invited = await asOwner((tx) =>
+        tx
+          .select({ id: trustedContacts.id })
+          .from(trustedContacts)
+          .where(eq(trustedContacts.email, 'new-contact@example.com')),
+      );
+      expect(invited).toEqual([]);
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // The limit on deleted plans
+  // ---------------------------------------------------------------------------
+
+  describe('the limit on deleted plans an account can still restore', () => {
+    let ownerId: string;
+
+    /** Give the owner this many plans deleted `agoMs` ago. */
+    const seedDeletedPlans = async (howMany: number, agoMs = 60 * 1000) => {
+      const planIds: string[] = [];
+      for (let made = 0; made < howMany; made++) {
+        const planId = await seedPlan(ownerId, { forName: 'Pat' });
+        await setDeletedAgo(planId, agoMs);
+        planIds.push(planId);
+      }
+      return planIds;
+    };
+
+    /** What a delete answered: 'deleted', or the refusal's status and body. */
+    const outcomeOf = (attempt: Promise<unknown>) =>
+      attempt.then(
+        () => 'deleted' as const,
+        (error: unknown) =>
+          error instanceof HttpException
+            ? { status: error.getStatus(), body: error.getResponse() }
+            : { status: 0, body: String(error) },
+      );
+
+    const LIMIT_REFUSAL = {
+      status: 409,
+      body: {
+        message:
+          'You have 10 recently deleted plans, the most an account can have at one time. Each one is removed for good 30 days after it was deleted, and then you can delete another.',
+        code: 'deleted_plans_limit_reached',
+      },
+    };
+
+    beforeEach(async () => {
+      ownerId = await seedUser('owner');
+      actAs(ownerId);
+    });
+
+    it('lets the tenth plan be deleted and refuses the eleventh, leaving it live', async () => {
+      await seedDeletedPlans(MAX_PLANS_IN_RECOVERY_WINDOW - 1);
+      const tenth = await seedPlan(ownerId);
+      const eleventh = await seedPlan(ownerId);
+
+      expect(await outcomeOf(plansService.remove(tenth))).toBe('deleted');
+      await forgetSentEmails();
+      expect(await outcomeOf(plansService.remove(eleventh))).toEqual(
+        LIMIT_REFUSAL,
+      );
+
+      expect((await planRow(eleventh))?.deletedAt).toBeNull();
+      expect(await allEmailSends()).toEqual([]);
+      expect(await plansService.findDeleted()).toHaveLength(
+        MAX_PLANS_IN_RECOVERY_WINDOW,
+      );
+    });
+
+    it('still answers a repeated delete at the limit, and not-found for a stranger’s plan', async () => {
+      const [alreadyDeleted] = await seedDeletedPlans(
+        MAX_PLANS_IN_RECOVERY_WINDOW,
+      );
+      const strangerId = await seedUser('stranger');
+      const strangersPlan = await seedPlan(strangerId);
+
+      await expect(plansService.remove(alreadyDeleted)).resolves.toMatchObject({
+        id: alreadyDeleted,
+      });
+      // Not the limit's answer: that would say the plan exists.
+      await expect(plansService.remove(strangersPlan)).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+      await expect(plansService.remove(randomUUID())).rejects.toBeInstanceOf(
+        NotFoundException,
+      );
+    });
+
+    it('makes room when a deleted plan is restored', async () => {
+      const [restorable] = await seedDeletedPlans(MAX_PLANS_IN_RECOVERY_WINDOW);
+      const livePlan = await seedPlan(ownerId);
+      expect(await outcomeOf(plansService.remove(livePlan))).toEqual(
+        LIMIT_REFUSAL,
+      );
+
+      await plansService.restore(restorable);
+
+      expect(await outcomeOf(plansService.remove(livePlan))).toBe('deleted');
+    });
+
+    it('does not count a plan whose recovery window has ended', async () => {
+      await seedDeletedPlans(MAX_PLANS_IN_RECOVERY_WINDOW - 1);
+      // Past its window, waiting for the purge job.
+      await seedDeletedPlans(1, WINDOW_MS + 60 * 1000);
+      const livePlan = await seedPlan(ownerId);
+
+      expect(await outcomeOf(plansService.remove(livePlan))).toBe('deleted');
+    });
+
+    it('does not count another account’s deleted plans', async () => {
+      await seedDeletedPlans(MAX_PLANS_IN_RECOVERY_WINDOW);
+      const otherOwnerId = await seedUser('other_owner');
+      const othersPlan = await seedPlan(otherOwnerId);
+
+      actAs(otherOwnerId);
+
+      expect(await outcomeOf(plansService.remove(othersPlan))).toBe('deleted');
+    });
+
+    it('lets only one of two deletes at the same moment take the last place', async () => {
+      await seedDeletedPlans(MAX_PLANS_IN_RECOVERY_WINDOW - 1);
+      const first = await seedPlan(ownerId);
+      const second = await seedPlan(ownerId);
+
+      const outcomes = await Promise.all([
+        outcomeOf(plansService.remove(first)),
+        outcomeOf(plansService.remove(second)),
+      ]);
+
+      expect(outcomes).toContain('deleted');
+      expect(outcomes).toContainEqual(LIMIT_REFUSAL);
+      const stillLive = [await planRow(first), await planRow(second)].filter(
+        (plan) => plan?.deletedAt === null,
+      );
+      expect(stillLive).toHaveLength(1);
     });
   });
 
@@ -3020,6 +3227,210 @@ describeIfEnv('Plan deletion integration', () => {
 
       expect(await copiesOnServer()).toEqual(before);
       expect(before).toHaveLength(3);
+    });
+
+    describe('added while the plan is deleted', () => {
+      let ownerId: string;
+      let contactId: string;
+      let planId: string;
+
+      /** The owner's copy of the plan's key for a device linked later. */
+      const copyForNewDevice = (ownerUserId: string) => ({
+        planId,
+        recipientId: ownerUserId,
+        dekType: 'device' as const,
+        encryptedDek: 'wrapped-for-the-new-device',
+        keyVersion: 2,
+      });
+
+      /** The plan's stored copies, as "type:keyVersion:ciphertext". */
+      const storedCopies = async () => {
+        const rows = await asOwner((tx) =>
+          tx
+            .select()
+            .from(encryptedDeks)
+            .where(eq(encryptedDeks.planId, planId)),
+        );
+        return rows
+          .map((row) => `${row.dekType}:${row.keyVersion}:${row.encryptedDek}`)
+          .sort();
+      };
+
+      beforeEach(async () => {
+        ownerId = await seedUser('owner');
+        contactId = await seedUser('contact');
+        planId = await seedPlan(ownerId);
+        await fillPlan(planId, ownerId, { contactId });
+        actAs(ownerId);
+        await plansService.remove(planId);
+      });
+
+      it('lets the owner add a copy for a new device key, hides it until the restore, then lists it', async () => {
+        const added = await encryption.storeEncryptedDek(
+          copyForNewDevice(ownerId),
+        );
+
+        expect(added).toMatchObject({
+          planId,
+          ownerId,
+          recipientId: ownerId,
+          dekType: 'device',
+          keyVersion: 2,
+        });
+        // Still a deleted plan: no read returns its copies, old or new.
+        expect(await encryption.getEncryptedDeksForOwner(planId)).toEqual([]);
+        expect(await encryption.getMyEncryptedDeks(ownerId, planId)).toEqual(
+          [],
+        );
+        expect(
+          (await encryption.getEncryptedDeksForOwner()).filter(
+            (copy) => copy.planId === planId,
+          ),
+        ).toEqual([]);
+
+        await plansService.restore(planId);
+
+        const listed = await encryption.getEncryptedDeksForOwner(planId);
+        expect(
+          listed
+            .filter((copy) => copy.dekType === 'device')
+            .map((copy) => `${copy.keyVersion}:${copy.encryptedDek}`)
+            .sort(),
+        ).toEqual([
+          `1:device-copy-for-${ownerId}`,
+          '2:wrapped-for-the-new-device',
+        ]);
+      });
+
+      it('lets the owner add a recovery copy', async () => {
+        await encryption.storeEncryptedDek({
+          ...copyForNewDevice(ownerId),
+          dekType: 'recovery',
+          encryptedDek: 'wrapped-for-the-recovery-document',
+          keyVersion: 1,
+        });
+
+        expect(await storedCopies()).toContain(
+          'recovery:1:wrapped-for-the-recovery-document',
+        );
+      });
+
+      it('does not replace a copy when the same key is stored twice', async () => {
+        await encryption.storeEncryptedDek(copyForNewDevice(ownerId));
+        const afterFirst = await storedCopies();
+
+        await expect(
+          encryption.storeEncryptedDek({
+            ...copyForNewDevice(ownerId),
+            encryptedDek: 'a-different-ciphertext',
+          }),
+        ).rejects.toBeInstanceOf(ConflictException);
+
+        expect(await storedCopies()).toEqual(afterFirst);
+        expect(afterFirst).toContain('device:2:wrapped-for-the-new-device');
+      });
+
+      it('answers anyone but the owner as it does for a plan that does not exist', async () => {
+        const before = await storedCopies();
+        const strangerId = await seedUser('stranger');
+
+        for (const callerId of [contactId, strangerId]) {
+          actAs(callerId);
+          const outcomes: Record<string, string> = {};
+          for (const [name, targetPlanId] of [
+            ['deleted plan', planId],
+            ['unknown plan', randomUUID()],
+          ]) {
+            outcomes[name] = await encryption
+              .storeEncryptedDek({
+                ...copyForNewDevice(callerId),
+                planId: targetPlanId,
+              })
+              .then(
+                () => 'answered',
+                (error: unknown) =>
+                  error instanceof HttpException
+                    ? `${error.getStatus()} ${error.message}`
+                    : `threw ${String(error)}`,
+              );
+          }
+          expect(outcomes).toEqual({
+            'deleted plan': '404 Plan not found',
+            'unknown plan': '404 Plan not found',
+          });
+        }
+
+        expect(await storedCopies()).toEqual(before);
+      });
+
+      it('takes no copy for a contact, and none in someone else’s name', async () => {
+        const before = await storedCopies();
+
+        await expectAllRefused(NotFoundException, [
+          [
+            'contact copy',
+            () =>
+              encryption.storeEncryptedDek({
+                ...copyForNewDevice(ownerId),
+                dekType: 'contact',
+                recipientId: contactId,
+              }),
+          ],
+          [
+            'device copy for the contact',
+            () =>
+              encryption.storeEncryptedDek({
+                ...copyForNewDevice(ownerId),
+                recipientId: contactId,
+              }),
+          ],
+        ]);
+
+        expect(await storedCopies()).toEqual(before);
+      });
+
+      it('takes no copy once the recovery window has ended', async () => {
+        await setDeletedAgo(planId, WINDOW_MS + 60 * 1000);
+        const before = await storedCopies();
+
+        await expectAllRefused(NotFoundException, [
+          [
+            'device copy',
+            () => encryption.storeEncryptedDek(copyForNewDevice(ownerId)),
+          ],
+        ]);
+
+        expect(await storedCopies()).toEqual(before);
+      });
+    });
+  });
+
+  describe('turning recovery on while the plan is being deleted', () => {
+    it('stores no escrow copy and sends no email when the plan is deleted during the KMS check', async () => {
+      const ownerId = await seedUser('owner');
+      const planId = await seedPlan(ownerId);
+      actAs(ownerId);
+      // The plan is live when the request starts, and is deleted while KMS
+      // is checking the ciphertext, with no transaction open.
+      kms.decryptDek.mockImplementationOnce(async () => {
+        await plansService.remove(planId);
+        await forgetSentEmails();
+        return Buffer.from('plaintext-dek');
+      });
+
+      await expect(
+        encryption.enableEscrow({ planId, encryptedDek: 'x'.repeat(684) }),
+      ).rejects.toThrow(new NotFoundException('Plan not found'));
+
+      expect(kms.decryptDek).toHaveBeenCalledTimes(1);
+      const escrowCopies = await asOwner((tx) =>
+        tx
+          .select({ id: encryptedDeks.id })
+          .from(encryptedDeks)
+          .where(eq(encryptedDeks.planId, planId)),
+      );
+      expect(escrowCopies).toEqual([]);
+      expect(await allEmailSends()).toEqual([]);
     });
   });
 });

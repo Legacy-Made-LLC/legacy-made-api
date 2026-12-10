@@ -14,8 +14,10 @@ import { EntitlementsService } from '../entitlements/entitlements.service';
 import { ApiClsService } from '../lib/api-cls.service';
 import { sleep } from '../lib/sleep';
 import { AppUpdateRequiredException } from './app-update-required.exception';
+import { DeletedPlansLimitException } from './deleted-plans-limit.exception';
 import { OriginalPlanState, readOriginalPlanStateInTx } from './original-plan';
 import {
+  MAX_PLANS_IN_RECOVERY_WINDOW,
   PLAN_NOTICE_EMAIL_GAP_MS,
   PLAN_RECOVERY_WINDOW_DAYS,
 } from './plans.constants';
@@ -770,6 +772,14 @@ describe('PlansService', () => {
         .join(' ');
 
     describe('remove', () => {
+      // The first select of every delete counts the account's deleted plans
+      // that can still be restored. Here: none, unless a test says otherwise.
+      // So in these tests the where() calls are, in order: that count (0),
+      // the UPDATE (1), then the lookups that follow (2 and up).
+      beforeEach(() => {
+        mockTx.queueSelects([{ recentlyDeleted: 0 }]);
+      });
+
       it('should mark the plan deleted and answer it with purgeAt', async () => {
         mockTx.queueUpdates([deletedDependentPlan]);
         mockTx.queueSelects([ownerRow], acceptedContacts);
@@ -783,7 +793,7 @@ describe('PlansService', () => {
           isOriginalPlan: false,
         });
         // Only a live plan the user owns is marked.
-        const { sql, params } = whereQuery(0);
+        const { sql, params } = whereQuery(1);
         expect(params).toEqual([deletedDependentPlan.id, USER_ID]);
         expect(sql).toContain('"plans"."deleted_at" is null');
       });
@@ -860,9 +870,14 @@ describe('PlansService', () => {
 
         await service.remove(deletedDependentPlan.id);
 
-        // where() calls: the UPDATE, the owner lookup, the contact lookup.
-        expect(mockTx.selectedTables).toEqual(['users', 'trusted_contacts']);
-        const { sql, params } = whereQuery(2);
+        // where() calls: the count, the UPDATE, the owner lookup, the
+        // contact lookup.
+        expect(mockTx.selectedTables).toEqual([
+          'plans',
+          'users',
+          'trusted_contacts',
+        ]);
+        const { sql, params } = whereQuery(3);
         expect(params).toEqual([deletedDependentPlan.id, 'accepted']);
         expect(sql).toContain('"trusted_contacts"."plan_id" = $1');
         expect(sql).toContain('"trusted_contacts"."access_status" = $2');
@@ -1042,7 +1057,7 @@ describe('PlansService', () => {
           purgeAt,
           isOriginalPlan: false,
         });
-        const { sql, params } = whereQuery(1);
+        const { sql, params } = whereQuery(2);
         expect(sql).toContain('clock_timestamp()');
         expect(params.slice(0, 2)).toEqual([deletedDependentPlan.id, USER_ID]);
         await service.whenNoticesSent();
@@ -1080,6 +1095,104 @@ describe('PlansService', () => {
           2,
         );
         errorLog.mockRestore();
+      });
+
+      describe('the limit on deleted plans', () => {
+        /** Replace the default count with an account at this many. */
+        const queueRecentlyDeleted = (recentlyDeleted: number) => {
+          mockTx = createMockTx();
+          mockTx.queueSelects([{ recentlyDeleted }]);
+        };
+
+        it('should count the user’s plans in their recovery window, under the per-user lock', async () => {
+          mockTx.queueUpdates([deletedDependentPlan]);
+          mockTx.queueSelects([ownerRow], []);
+
+          await service.remove(deletedDependentPlan.id);
+
+          const lock = new PgDialect().sqlToQuery(
+            mockTx.execute.mock.calls[0][0] as SQL,
+          );
+          expect(lock.sql).toBe('SELECT pg_advisory_xact_lock(hashtext($1))');
+          expect(lock.params).toEqual([`plans:${USER_ID}`]);
+          expect(firstCallOrder(mockTx.execute)).toBeLessThan(
+            firstCallOrder(mockTx.from),
+          );
+          const { sql, params } = whereQuery(0);
+          expect(sql).toContain('"plans"."user_id" = $1');
+          expect(sql).toContain('"plans"."deleted_at" IS NOT NULL');
+          expect(sql).toContain('clock_timestamp()');
+          expect(params[0]).toBe(USER_ID);
+        });
+
+        it('should delete while the account is one under the limit', async () => {
+          queueRecentlyDeleted(MAX_PLANS_IN_RECOVERY_WINDOW - 1);
+          mockTx.queueUpdates([deletedDependentPlan]);
+          mockTx.queueSelects([ownerRow], []);
+
+          await expect(
+            service.remove(deletedDependentPlan.id),
+          ).resolves.toMatchObject({ id: deletedDependentPlan.id });
+          expect(mockTx.update).toHaveBeenCalledTimes(1);
+        });
+
+        it('should refuse to delete a live plan at the limit, and change nothing', async () => {
+          queueRecentlyDeleted(MAX_PLANS_IN_RECOVERY_WINDOW);
+          // The plan is a live one of the user's.
+          mockTx.queueSelects([{ id: dependentPlan.id }]);
+
+          const refusal: unknown = await service
+            .remove(dependentPlan.id)
+            .catch((error: unknown) => error);
+
+          expect(refusal).toBeInstanceOf(DeletedPlansLimitException);
+          const { sql, params } = whereQuery(1);
+          expect(params).toEqual([dependentPlan.id, USER_ID]);
+          expect(sql).toContain('"plans"."deleted_at" is null');
+          expect(mockTx.update).not.toHaveBeenCalled();
+          await service.whenNoticesSent();
+          expect(
+            mockEmailService.sendPlanDeletedToOwner,
+          ).not.toHaveBeenCalled();
+        });
+
+        it('should answer 409 with the code and a message that fits the user', () => {
+          const refusal = new DeletedPlansLimitException();
+
+          expect(refusal.getStatus()).toBe(409);
+          expect(refusal.getResponse()).toEqual({
+            message:
+              'You have 10 recently deleted plans, the most an account can have at one time. Each one is removed for good 30 days after it was deleted, and then you can delete another.',
+            code: 'deleted_plans_limit_reached',
+          });
+          // The numbers in the message are the ones in force.
+          expect(MAX_PLANS_IN_RECOVERY_WINDOW).toBe(10);
+          expect(PLAN_RECOVERY_WINDOW_DAYS).toBe(30);
+        });
+
+        it('should still answer a repeated delete at the limit with the same body', async () => {
+          queueRecentlyDeleted(MAX_PLANS_IN_RECOVERY_WINDOW);
+          // Not a live plan; the UPDATE matches nothing; found in its window.
+          mockTx.queueSelects([], [deletedDependentPlan]);
+          mockTx.queueUpdates([]);
+
+          await expect(
+            service.remove(deletedDependentPlan.id),
+          ).resolves.toEqual({
+            ...deletedDependentPlan,
+            purgeAt,
+            isOriginalPlan: false,
+          });
+        });
+
+        it('should still answer not-found at the limit for a plan the user does not own', async () => {
+          queueRecentlyDeleted(MAX_PLANS_IN_RECOVERY_WINDOW);
+          mockTx.queueUpdates([]);
+
+          await expect(service.remove('someone-elses-plan')).rejects.toThrow(
+            NotFoundException,
+          );
+        });
       });
 
       it('should skip the owner email when the owner has no address', async () => {

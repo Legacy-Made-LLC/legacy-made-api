@@ -11,7 +11,7 @@ Code: `src/plans/` (`plans.service.ts`, `plan-purge.service.ts`, `original-plan.
 - Only a plan's owner can delete it. A trusted contact can't.
 - Deleting removes nothing at once. The plan gets a 30-day recovery window (`PLAN_RECOVERY_WINDOW_DAYS` in `src/plans/plans.constants.ts`). Until it ends, the owner can restore the plan exactly as it was.
 - During the window the plan is invisible on every route except the three below.
-- When the window ends, a daily job removes the plan, everything in it and its stored files for good.
+- When the window ends, a daily job removes the plan, everything in it and the stored files it still lists, for good. Stored objects it can't reach are in section 9.
 
 A "day" is exactly 24 hours. The window is measured by the database clock (`clock_timestamp()`), never the API server's.
 
@@ -31,7 +31,9 @@ A "day" is exactly 24 hours. The window is measured by the database clock (`cloc
 
 - Idempotent. Deleting a plan that is already deleted answers the same body and sends no emails.
 - `404` when the caller doesn't own the plan, or its window has already ended.
+- `409` with `{ message, code: "deleted_plans_limit_reached" }` when the plan is live and the account already has 10 deleted plans in their recovery window (see section 4). The plan stays live.
 - Deleting the account's only plan is allowed.
+- Takes the same per-user lock as `POST /plans` and restore.
 
 **Restore**
 
@@ -65,13 +67,26 @@ Where the gate is:
 | Entries, wishes and messages by id                           | Looked up by id **and** the route's plan, so a record of a deleted plan can't be reached through another plan's route.                                                               |
 | Files (upload, download, share links)                        | `FilesService` checks the file's or parent record's plan (`isInDeletedPlan`) and answers `404`. Public share links stop working.                                                     |
 | Trusted contacts, invitations, shared plans                  | Lists leave the plan out; routes naming it answer `404`. A contact can't accept, decline or leave during the window, and an invitation link doesn't work until the plan is restored. |
-| Encryption (`/encryption/deks`, escrow, recovery, status)    | A deleted plan answers as an unknown one. Key copies are neither returned nor changed.                                                                                               |
+| Encryption (`/encryption/deks`, escrow, recovery, status)    | A deleted plan answers as an unknown one. Key copies are never returned, replaced or removed. The owner can add a copy for themselves (see below).                                   |
+
+Two of these are decided inside the request's own transaction, so there is one answer whatever the plan's state:
+
+- `POST /plans/:planId/trusted-contacts` first looks for the plan as the caller's own live plan. A deleted plan, a plan that doesn't exist and someone else's plan all answer `404 Plan not found`, before anything is locked, counted or written.
+- `POST /encryption/escrow` checks the plan before it calls KMS and again in the transaction that stores the copy, so a plan deleted during the KMS call gets no escrow copy and no "recovery turned on" email.
 
 What stays as it is during the window, so a restore brings back the same plan:
 
 - Entries, wishes, messages, files and stored objects.
 - Trusted-contact rows and their status.
 - Every key copy (device, contact, recovery, escrow).
+
+**The one write a deleted plan takes.** While the window is open, the owner can add a key copy for themselves with `POST /encryption/deks`: `dekType` `device` or `recovery`, with themselves as `recipientId`.
+
+- Why: a device linked or a recovery document saved during the window would otherwise have no copy of the plan's key. If the devices that hold it were then lost, a restore would bring back a plan nobody could open. `GET /plans/deleted` tells the client which plans to add a copy for.
+- Add only. A copy already stored for that key (same type and key version) is never replaced: the call answers `409`. Nothing can be removed.
+- Nothing for contacts: a `contact` copy, or a copy with anyone else as recipient, answers `404 Plan not found`.
+- Anyone but the owner, and any plan past its window, gets `404 Plan not found`, the answer for a plan that doesn't exist.
+- Reads are unchanged: no route returns a deleted plan's copies, the added one included. It is listed again after a restore.
 
 One thing the gate can't undo: a download link issued before the delete stays valid until it expires (up to one hour).
 
@@ -82,6 +97,11 @@ One thing the gate can't undo: a download link issued before the delete stays va
 - A deleted plan holds no plan slot. A user at their plan limit can delete a plan and create another.
 - Its entries, wishes, files and storage are not counted in the pooled account limits.
 - Restore re-checks the plan limit only (see above).
+- An account can have at most 10 deleted plans in their recovery window at a time (`MAX_PLANS_IN_RECOVERY_WINDOW`). Deleting one more live plan answers `409` (`DeletedPlansLimitException`, code `deleted_plans_limit_reached`) with a message for the user: they have 10 recently deleted plans, and each is removed for good 30 days after it was deleted.
+  - Why: a deleted plan keeps everything in it and counts toward no limit, so without a cap, creating and deleting plans in a loop would store without bound.
+  - Counted under the per-user lock, so two deletes at once can't both take the last place.
+  - Only plans still in their window count. Restoring one, or a window ending, makes room.
+  - A repeated delete of an already deleted plan is still answered as before.
 
 ---
 
@@ -194,3 +214,13 @@ Migration `0023_plan_delete.sql`:
 - The one-self-plan-per-account unique index now covers live plans only (`WHERE plan_type = 'self' AND deleted_at IS NULL`), so a user can delete their own plan and start a new one. Restore checks for the conflict before the index would.
 
 `DbService` checks the index definition at boot and logs an error if it is missing or is the old one.
+
+---
+
+## 9. Known gaps
+
+- **Stored objects the purge doesn't reach.** The purge deletes the objects of the files a plan still lists. Two kinds of object are left in storage today, as they were before plan deletion existed:
+  - files of an entry, wish or message that was itself deleted before the plan was: deleting the record removes its file rows (cascade) but not their stored objects;
+  - files of plans removed by deleting the account: the rows go with the user (cascade) and the objects stay.
+- **Emails are not retried.** A notice that fails, or is dropped because the process stopped mid-round, is not sent again (section 7).
+- **Rate-limit counts live in memory** (section 2).

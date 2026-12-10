@@ -35,6 +35,16 @@ export function oldestPlanFirst() {
 export const PLAN_RECOVERY_WINDOW_DAYS = 30;
 
 /**
+ * Most deleted plans one account may have in their recovery window at a
+ * time. One more delete is refused until a window ends or a plan is restored.
+ *
+ * A deleted plan keeps everything in it for a restore, and none of it counts
+ * toward the account's plan, item or storage limits. Without this, creating
+ * and deleting plans in a loop would store without bound.
+ */
+export const MAX_PLANS_IN_RECOVERY_WINDOW = 10;
+
+/**
  * Pause between two emails of one round of deleted/restored notices, in
  * milliseconds, so a plan with many trusted contacts doesn't reach the email
  * provider as a burst.

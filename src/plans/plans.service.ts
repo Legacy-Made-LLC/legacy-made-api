@@ -5,7 +5,7 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { and, desc, eq, isNotNull, isNull, ne, sql } from 'drizzle-orm';
+import { and, count, desc, eq, isNotNull, isNull, ne, sql } from 'drizzle-orm';
 import { DbService, DrizzleTransaction } from '../db/db.service';
 import { EmailService } from '../email/email.service';
 import { EntitlementsService } from '../entitlements/entitlements.service';
@@ -22,6 +22,7 @@ import {
   users,
 } from '../schema';
 import { AppUpdateRequiredException } from './app-update-required.exception';
+import { DeletedPlansLimitException } from './deleted-plans-limit.exception';
 import { CreatePlanDto, PlanDekCopyDto } from './dto/create-plan.dto';
 import { UpdatePlanDto } from './dto/update-plan.dto';
 import {
@@ -32,6 +33,7 @@ import {
 } from './original-plan';
 import { getPlanDisplay } from './plan-display';
 import {
+  MAX_PLANS_IN_RECOVERY_WINDOW,
   oldestPlanFirst,
   PLAN_NOTICE_EMAIL_GAP_MS,
   planInRecoveryWindow,
@@ -168,19 +170,45 @@ export class PlansService {
    *   changes neither the answer nor the deletion.
    * - Deleting a plan that is already deleted answers the same body and sends
    *   no emails.
+   * - An account keeps at most MAX_PLANS_IN_RECOVERY_WINDOW deleted plans in
+   *   their recovery window. One more delete is refused. Checked under the
+   *   same per-user lock as plan creation and restore.
    *
    * @returns the plan with `deletedAt`, `purgeAt` and `isOriginalPlan`
    * @throws NotFoundException when the user doesn't own the plan, or its
    *   recovery window has ended
+   * @throws DeletedPlansLimitException (409) when the plan is live and the
+   *   account already has the most deleted plans it may keep
    */
   async remove(planId: string): Promise<DeletedPlan> {
     const userId = this.cls.requireUserId();
     const ownsPlan = and(eq(plans.id, planId), eq(plans.userId, userId));
 
     const { deletedPlan, notice } = await this.db.rls(async (tx) => {
-      // Step 1: mark the plan deleted, by the database clock. Only a live
-      // plan matches, so of two requests at once exactly one gets the row
-      // back, and only that one sends the emails.
+      // One delete, restore or create at a time per user, so two deletes at
+      // once can't both pass the check below.
+      await this.lockUserPlans(tx);
+
+      // Step 1: the account's limit on deleted plans it can still restore.
+      // Only deleting a live plan adds one. A repeated delete, or one for a
+      // plan the user doesn't own, goes on to its usual answer in step 3.
+      const [{ recentlyDeleted }] = await tx
+        .select({ recentlyDeleted: count() })
+        .from(plans)
+        .where(and(eq(plans.userId, userId), planInRecoveryWindow()));
+      if (recentlyDeleted >= MAX_PLANS_IN_RECOVERY_WINDOW) {
+        const [livePlan] = await tx
+          .select({ id: plans.id })
+          .from(plans)
+          .where(and(ownsPlan, planIsLive()));
+        if (livePlan) {
+          throw new DeletedPlansLimitException();
+        }
+      }
+
+      // Step 2: mark the plan deleted, by the database clock. Only a live
+      // plan matches, so a repeated delete changes nothing and sends no
+      // emails.
       const [justDeleted] = await tx
         .update(plans)
         .set({ deletedAt: sql`now()` })
@@ -196,7 +224,7 @@ export class PlansService {
         };
       }
 
-      // Step 2: nothing changed. The plan was already deleted (answer the
+      // Step 3: nothing changed. The plan was already deleted (answer the
       // same body, no emails), or the user has no such plan.
       const [alreadyDeleted] = await tx
         .select()
@@ -841,8 +869,9 @@ export class PlansService {
   }
 
   /**
-   * Serialize plan creation per user for the rest of the transaction, so two
-   * concurrent requests can't both pass the "no plan yet" or plan-limit check.
+   * Serialize plan creation, restore and deletion per user for the rest of
+   * the transaction, so two concurrent requests can't both pass the "no plan
+   * yet" check, the plan limit, or the limit on deleted plans.
    */
   private async lockUserPlans(tx: DrizzleTransaction): Promise<void> {
     const userId = this.cls.requireUserId();

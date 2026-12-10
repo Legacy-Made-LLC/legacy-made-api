@@ -773,7 +773,7 @@ describe('EncryptionService', () => {
 
       // enableEscrow makes two db.rls calls:
       // 1st: plan ownership check
-      // 2nd: DEK insert
+      // 2nd: the same check again, then the DEK insert
       mockDbService.rls
         .mockImplementationOnce(async (cb) => {
           const tx = {
@@ -785,6 +785,9 @@ describe('EncryptionService', () => {
         })
         .mockImplementationOnce(async (cb) => {
           const tx = {
+            select: jest
+              .fn()
+              .mockReturnValue(mockSelectChain([{ id: 'plan-123' }])),
             insert: jest.fn().mockReturnValue({
               values: jest.fn().mockReturnValue({
                 onConflictDoUpdate: jest.fn().mockReturnValue({
@@ -831,6 +834,36 @@ describe('EncryptionService', () => {
       );
       // KMS should NOT be called when plan ownership fails
       expect(mockKmsService.decryptDek).not.toHaveBeenCalled();
+    });
+
+    it('should store nothing and send no email when the plan is deleted during the KMS call', async () => {
+      mockKmsService.decryptDek.mockResolvedValue(Buffer.from('plaintext-dek'));
+      const insert = jest.fn();
+      const secondCheck = jest.fn().mockReturnValue(mockSelectChain([]));
+      mockDbService.rls
+        // Before the KMS call the plan is live.
+        .mockImplementationOnce(async (cb) =>
+          cb({
+            select: jest
+              .fn()
+              .mockReturnValue(mockSelectChain([{ id: 'plan-123' }])),
+          }),
+        )
+        // In the transaction that writes, it no longer is.
+        .mockImplementationOnce(async (cb) =>
+          cb({ select: secondCheck, insert }),
+        );
+
+      await expect(service.enableEscrow(dto)).rejects.toThrow(
+        new NotFoundException('Plan not found'),
+      );
+
+      expect(mockKmsService.decryptDek).toHaveBeenCalledTimes(1);
+      expect(secondCheck).toHaveBeenCalledTimes(1);
+      expect(insert).not.toHaveBeenCalled();
+      expect(
+        mockEmailService.sendEscrowEnabledNotification,
+      ).not.toHaveBeenCalled();
     });
   });
 
@@ -1136,6 +1169,7 @@ describe('EncryptionService', () => {
           )
           .mockImplementationOnce(async (cb) =>
             cb({
+              select: jest.fn().mockReturnValue(mockSelectChain([plan])),
               insert: jest.fn().mockReturnValue({
                 values: jest.fn().mockReturnValue({
                   onConflictDoUpdate: jest.fn().mockReturnValue({
@@ -1587,6 +1621,152 @@ describe('EncryptionService', () => {
       });
 
       expect(deleteWhere).toHaveBeenCalledTimes(1);
+    });
+
+    describe('adding a copy while the plan is deleted', () => {
+      const ownDeviceCopy: StoreEncryptedDekDto = {
+        planId: 'plan-123',
+        recipientId: 'user-123',
+        dekType: 'device',
+        encryptedDek: 'wrapped-for-the-new-device',
+        keyVersion: 2,
+      };
+
+      /**
+       * A transaction for storeEncryptedDek on a plan that isn't live.
+       *
+       * @param deletedPlanRows what the lookup of the caller's own deleted
+       *   plan answers
+       * @param insertedRows what the insert returns: empty when a copy for
+       *   that key was already stored
+       * @returns the mocks to assert on
+       */
+      function mockStoreOnDeletedPlan(
+        deletedPlanRows: unknown[],
+        insertedRows: unknown[] = [],
+      ) {
+        const deletedPlanWhere = jest.fn((condition: SQL) => {
+          void condition;
+          return Promise.resolve(deletedPlanRows);
+        });
+        const select = jest
+          .fn()
+          // Call 1: the live plan lookup finds nothing.
+          .mockReturnValueOnce(mockSelectChain([]))
+          // Call 2: the caller's own deleted plan.
+          .mockReturnValueOnce({
+            from: jest.fn().mockReturnValue({ where: deletedPlanWhere }),
+          });
+        const onConflictDoNothing = jest.fn().mockReturnValue({
+          returning: jest.fn().mockResolvedValue(insertedRows),
+        });
+        const onConflictDoUpdate = jest.fn();
+        const values = jest
+          .fn()
+          .mockReturnValue({ onConflictDoNothing, onConflictDoUpdate });
+        const insert = jest.fn().mockReturnValue({ values });
+        mockDbService.rls.mockImplementation(async (cb) =>
+          cb({ select, insert }),
+        );
+        return {
+          select,
+          deletedPlanWhere,
+          insert,
+          values,
+          onConflictDoNothing,
+          onConflictDoUpdate,
+        };
+      }
+
+      it('adds the owner’s own device copy to their plan in its recovery window', async () => {
+        const added = { id: 'dek-new', ...ownDeviceCopy, ownerId: 'user-123' };
+        const tx = mockStoreOnDeletedPlan([{ id: 'plan-123' }], [added]);
+
+        await expect(service.storeEncryptedDek(ownDeviceCopy)).resolves.toBe(
+          added,
+        );
+
+        // Found as the caller's own plan, deleted and still restorable.
+        const lookup = new PgDialect().sqlToQuery(
+          tx.deletedPlanWhere.mock.calls[0][0],
+        );
+        expect(lookup.sql).toContain('"plans"."id" = $1');
+        expect(lookup.sql).toContain('"plans"."user_id" = $2');
+        expect(lookup.sql).toContain('"plans"."deleted_at" IS NOT NULL');
+        expect(lookup.sql).toContain('clock_timestamp()');
+        expect(lookup.params.slice(0, 2)).toEqual(['plan-123', 'user-123']);
+        expect(tx.values).toHaveBeenCalledWith({
+          planId: 'plan-123',
+          ownerId: 'user-123',
+          recipientId: 'user-123',
+          dekType: 'device',
+          encryptedDek: 'wrapped-for-the-new-device',
+          keyVersion: 2,
+        });
+        // Add only: a stored copy is never overwritten.
+        expect(tx.onConflictDoNothing).toHaveBeenCalledTimes(1);
+        expect(tx.onConflictDoUpdate).not.toHaveBeenCalled();
+      });
+
+      it('adds a recovery copy the same way', async () => {
+        const recoveryCopy = { ...ownDeviceCopy, dekType: 'recovery' as const };
+        const tx = mockStoreOnDeletedPlan([{ id: 'plan-123' }], [recoveryCopy]);
+
+        await expect(service.storeEncryptedDek(recoveryCopy)).resolves.toBe(
+          recoveryCopy,
+        );
+
+        expect(tx.values).toHaveBeenCalledWith(
+          expect.objectContaining({ dekType: 'recovery' }),
+        );
+      });
+
+      it('answers 409 and replaces nothing when a copy for that key is already stored', async () => {
+        const tx = mockStoreOnDeletedPlan([{ id: 'plan-123' }], []);
+
+        await expect(service.storeEncryptedDek(ownDeviceCopy)).rejects.toThrow(
+          new ConflictException(
+            'This plan already has a key copy for that key',
+          ),
+        );
+
+        expect(tx.onConflictDoUpdate).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        ['a contact copy', { dekType: 'contact' as const }],
+        [
+          'a contact copy for someone else',
+          { dekType: 'contact' as const, recipientId: 'contact-user' },
+        ],
+        ['a device copy for someone else', { recipientId: 'contact-user' }],
+      ])(
+        'refuses %s like a plan that does not exist, without looking further',
+        async (_name, change) => {
+          const tx = mockStoreOnDeletedPlan([{ id: 'plan-123' }]);
+
+          await expect(
+            service.storeEncryptedDek({ ...ownDeviceCopy, ...change }),
+          ).rejects.toThrow(new NotFoundException('Plan not found'));
+
+          // Only the live plan lookup ran.
+          expect(tx.select).toHaveBeenCalledTimes(1);
+          expect(tx.insert).not.toHaveBeenCalled();
+          expect(
+            mockPushNotificationsService.sendToUser,
+          ).not.toHaveBeenCalled();
+        },
+      );
+
+      it('answers not-found when the plan is not the caller’s, is unknown, or is past its window', async () => {
+        const tx = mockStoreOnDeletedPlan([]);
+
+        await expect(service.storeEncryptedDek(ownDeviceCopy)).rejects.toThrow(
+          new NotFoundException('Plan not found'),
+        );
+
+        expect(tx.insert).not.toHaveBeenCalled();
+      });
     });
   });
 });

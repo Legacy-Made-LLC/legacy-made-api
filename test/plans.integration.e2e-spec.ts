@@ -938,10 +938,11 @@ describeIfEnv('Multi-plan integration', () => {
 
       // The guard learns nothing about the other user's plan...
       await expect(passInviteGuard(linda.id)).resolves.toBe(true);
-      // ...and RLS keeps the invitation itself from being stored.
-      await expect(invite(linda.id, 'dana@example.com')).rejects.toMatchObject({
-        cause: { message: expect.stringContaining('row-level security') },
-      });
+      // ...and the invitation is refused like one for a plan that doesn't
+      // exist, with nothing stored.
+      await expect(invite(linda.id, 'dana@example.com')).rejects.toThrow(
+        new NotFoundException('Plan not found'),
+      );
       expect(await slotsUsedOn(linda.id)).toBe(3);
     });
   });
