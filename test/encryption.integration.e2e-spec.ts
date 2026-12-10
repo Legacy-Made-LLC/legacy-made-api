@@ -437,6 +437,43 @@ describeIfEnv('DEK copies integration', () => {
 
       expect(await copiesOnServer()).toEqual(withoutInviteeCopy);
     });
+
+    it('loses its copy when the invitation was typed in another letter case', async () => {
+      await asOwner((tx) =>
+        tx
+          .update(trustedContacts)
+          .set({ email: `${INVITEE}@Example.COM`.replace('enc_', 'Enc_') })
+          .where(eq(trustedContacts.id, invitationId)),
+      );
+
+      await contacts.revoke(invitationId, planId);
+
+      expect(await copiesOnServer()).toEqual(withoutInviteeCopy);
+    });
+
+    it('keeps the copy when the same account accepted another invitation to the plan', async () => {
+      // The invitee accepted an invitation sent to a different address, so
+      // their account is an accepted contact through that row. The one sent
+      // to their account's own email was never answered.
+      await asOwner((tx) =>
+        tx.insert(trustedContacts).values({
+          planId,
+          email: 'enc_test_other_address@example.com',
+          firstName: 'Same',
+          lastName: 'Person',
+          accessLevel: 'full_view',
+          accessTiming: 'immediate',
+          accessStatus: 'accepted',
+          clerkUserId: INVITEE,
+        }),
+      );
+
+      await contacts.delete(invitationId, planId);
+
+      expect(await copiesOnServer()).toContain(
+        `contact:${INVITEE}:1:for-invitee`,
+      );
+    });
   });
 
   describe('a device key that is removed or reported lost', () => {
@@ -471,8 +508,28 @@ describeIfEnv('DEK copies integration', () => {
         `recovery:${OWNER}:2:old-document`,
       ];
 
+      /** A plan the contact owns, shared with the first plan's owner. */
+      let contactsPlanId: string;
+
       // The contact has a second device, with its own copy of the plan's DEK.
+      // They also own a plan and shared it with the first plan's owner, whose
+      // phone is key version 1 too.
       beforeEach(async () => {
+        contactsPlanId = await asOwner(async (tx) => {
+          const [plan] = await tx
+            .insert(plans)
+            .values({ userId: CONTACT })
+            .returning({ id: plans.id });
+          await tx.insert(encryptedDeks).values({
+            planId: plan.id,
+            ownerId: CONTACT,
+            recipientId: OWNER,
+            dekType: 'contact',
+            encryptedDek: 'shared-with-owner',
+            keyVersion: 1,
+          });
+          return plan.id;
+        });
         await asOwner(async (tx) => {
           await tx.insert(userKeys).values({
             userId: CONTACT,
@@ -496,6 +553,27 @@ describeIfEnv('DEK copies integration', () => {
         await encryption.deactivateKey(1);
 
         expect(await copiesOnServer()).toEqual(withoutContactPhoneCopy);
+      });
+
+      it("leaves copies for other people's keys with the same version", async () => {
+        await encryption.deactivateKey(1);
+
+        // The copy the contact shared with the owner's key 1 is not theirs
+        // to lose.
+        expect(await copiesOnServer(contactsPlanId)).toEqual([
+          `contact:${OWNER}:1:shared-with-owner`,
+        ]);
+      });
+
+      it('refuses a key that is not a device key of theirs, and deletes nothing', async () => {
+        await expect(encryption.deactivateKey(7)).rejects.toThrow(
+          'Key not found',
+        );
+        await expect(encryption.deleteKey(7)).rejects.toThrow(
+          'Device key not found',
+        );
+
+        expect(await copiesOnServer()).toHaveLength(6);
       });
 
       it('deleting it removes the copy the owner shared with it', async () => {

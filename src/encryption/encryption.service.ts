@@ -152,16 +152,16 @@ export class EncryptionService {
   /**
    * Delete a device key by version for the current user.
    * Only device keys can be deleted — recovery keys must be deregistered
-   * through the DEK management endpoints (DELETE /encryption/deks/by-type).
+   * through the DEK management endpoints (DELETE /encryption/deks).
    *
-   * Also deletes the DEK copies wrapped for this key: the user's own device
-   * copies in the same transaction, then the copies other plan owners shared
-   * with it. A recovery-document copy saved from this device stays.
+   * Also deletes, in the same transaction, the DEK copies wrapped for this
+   * key: the user's own device copies and the copies other plan owners
+   * shared with it. A recovery-document copy saved from this device stays.
    */
   async deleteKey(keyVersion: number) {
     const userId = this.cls.requireUserId();
 
-    const result = await this.db.rls(async (tx) => {
+    return this.db.rls(async (tx) => {
       const deleted = await tx
         .delete(userKeys)
         .where(
@@ -180,26 +180,24 @@ export class EncryptionService {
       }
 
       await this.deleteOwnDeviceCopiesInTx(tx, userId, keyVersion);
+      await this.deleteSharedCopiesForKeyInTx(tx, userId, keyVersion);
 
       return { deleted: true, keyVersion };
     });
-
-    await this.deleteSharedCopiesForKey(userId, keyVersion);
-    return result;
   }
 
   /**
    * Deactivate a device key by version for the current user.
    * Only device keys can be deactivated.
    *
-   * Also deletes the DEK copies wrapped for this key: the user's own device
-   * copies in the same transaction, then the copies other plan owners shared
-   * with it. A recovery-document copy saved from this device stays.
+   * Also deletes, in the same transaction, the DEK copies wrapped for this
+   * key: the user's own device copies and the copies other plan owners
+   * shared with it. A recovery-document copy saved from this device stays.
    */
   async deactivateKey(keyVersion: number) {
     const userId = this.cls.requireUserId();
 
-    const result = await this.db.rls(async (tx) => {
+    return this.db.rls(async (tx) => {
       const [key] = await tx
         .select()
         .from(userKeys)
@@ -228,12 +226,10 @@ export class EncryptionService {
         .returning();
 
       await this.deleteOwnDeviceCopiesInTx(tx, userId, keyVersion);
+      await this.deleteSharedCopiesForKeyInTx(tx, userId, keyVersion);
 
       return updated;
     });
-
-    await this.deleteSharedCopiesForKey(userId, keyVersion);
-    return result;
   }
 
   /**
@@ -269,27 +265,37 @@ export class EncryptionService {
    * device keys (plans shared with them as a trusted contact).
    *
    * - Those rows belong to the plan owners, and the delete policy is
-   *   owner-only, so this runs with RLS bypassed. It is scoped to copies
-   *   addressed to this user at this key version, of type `contact`.
-   * - Runs after the key change has committed, in its own transaction.
+   *   owner-only, so RLS is bypassed for this one statement. It is scoped to
+   *   copies addressed to this user at this key version, of type `contact`.
+   * - Runs in the caller's transaction, so it commits or rolls back with the
+   *   key change. Call it only after the key has been checked as the
+   *   caller's own device key.
    *
-   * @param keyVersion - the device key that was removed or deactivated
+   * @param tx - the caller's RLS transaction
+   * @param keyVersion - the device key being removed or deactivated
    */
-  private async deleteSharedCopiesForKey(
+  private async deleteSharedCopiesForKeyInTx(
+    tx: DrizzleTransaction,
     userId: string,
     keyVersion: number,
   ): Promise<void> {
-    await this.db.bypassRls(async (tx) => {
-      await tx
-        .delete(encryptedDeks)
-        .where(
-          and(
-            eq(encryptedDeks.recipientId, userId),
-            eq(encryptedDeks.keyVersion, keyVersion),
-            eq(encryptedDeks.dekType, 'contact'),
-          ),
-        );
-    });
+    // The setting is local to the transaction. If the delete fails the
+    // transaction is over anyway, so there is nothing to switch back.
+    await tx.execute(
+      sql`SELECT set_config('app.bypass_rls_status', 'on', true)`,
+    );
+    await tx
+      .delete(encryptedDeks)
+      .where(
+        and(
+          eq(encryptedDeks.recipientId, userId),
+          eq(encryptedDeks.keyVersion, keyVersion),
+          eq(encryptedDeks.dekType, 'contact'),
+        ),
+      );
+    await tx.execute(
+      sql`SELECT set_config('app.bypass_rls_status', 'off', true)`,
+    );
   }
 
   /**
@@ -1010,7 +1016,8 @@ export class EncryptionService {
   }
 
   /**
-   * Resolve a user's clerk ID from their email.
+   * Resolve a user's clerk ID from their email, ignoring letter case (an
+   * invitation keeps the email as the owner typed it).
    * Returns null if no user found.
    */
   async resolveUserIdByEmail(email: string): Promise<string | null> {
@@ -1018,7 +1025,7 @@ export class EncryptionService {
       return tx
         .select({ id: users.id })
         .from(users)
-        .where(eq(users.email, email));
+        .where(eq(sql`lower(${users.email})`, email.toLowerCase()));
     });
 
     return user?.id ?? null;

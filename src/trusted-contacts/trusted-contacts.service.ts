@@ -4,7 +4,7 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, ne } from 'drizzle-orm';
 import { ActivityLogService } from '../activity-log/activity-log.service';
 import { ApiConfigService } from '../config/api-config.service';
 import { DbService, DrizzleTransaction } from '../db/db.service';
@@ -329,9 +329,12 @@ export class TrustedContactsService {
   /**
    * Delete the plan DEK copy shared with a trusted contact, if there is one.
    *
-   * A pending invitation has no `clerkUserId` yet, but the owner may already
-   * have shared a copy with the invitee's account (found by email), so the
-   * recipient is resolved the same way a decline does.
+   * - A pending invitation has no `clerkUserId` yet, but the owner may
+   *   already have shared a copy with the invitee's account (found by email),
+   *   so the recipient is resolved the same way a decline does.
+   * - The copy is kept when the same account still has accepted access to
+   *   the plan through another contact row (an invitation can be accepted
+   *   from an account with a different email).
    *
    * @param tx - the owner's transaction, so the delete commits with the
    *   revoke or delete
@@ -345,6 +348,20 @@ export class TrustedContactsService {
       trustedContact.clerkUserId ??
       (await this.encryptionService.resolveUserIdByEmail(trustedContact.email));
     if (!recipientId) return false;
+
+    const [otherAcceptedRow] = await tx
+      .select({ id: trustedContacts.id })
+      .from(trustedContacts)
+      .where(
+        and(
+          eq(trustedContacts.planId, trustedContact.planId),
+          eq(trustedContacts.clerkUserId, recipientId),
+          eq(trustedContacts.accessStatus, 'accepted'),
+          ne(trustedContacts.id, trustedContact.id),
+        ),
+      )
+      .limit(1);
+    if (otherAcceptedRow) return false;
 
     return this.encryptionService.deleteContactDekCopy(
       trustedContact.planId,
