@@ -1912,8 +1912,8 @@ describe('EncryptionService', () => {
       /**
        * A transaction for storeEncryptedDek on a plan that isn't live.
        *
-       * @param deletedPlanRows what the lookup of the caller's own deleted
-       *   plan answers
+       * @param deletedPlanRows what the second lookup answers: the caller's own
+       *   plan, deleted and restorable or just restored
        * @param insertedRows what the insert returns: empty when a copy for
        *   that key was already stored
        * @param activeDeviceKeyRows what the lookup of the owner's active
@@ -1982,13 +1982,16 @@ describe('EncryptionService', () => {
           added,
         );
 
-        // Found as the caller's own plan, deleted and still restorable.
+        // Found as the caller's own plan: deleted and still restorable, or
+        // live again because a restore finished while the lookup waited.
         const lookup = new PgDialect().sqlToQuery(
           tx.deletedPlanWhere.mock.calls[0][0],
         );
         expect(lookup.sql).toContain('"plans"."id" = $1');
         expect(lookup.sql).toContain('"plans"."user_id" = $2');
-        expect(lookup.sql).toContain('"plans"."deleted_at" IS NOT NULL');
+        expect(lookup.sql).toMatch(
+          /\("plans"\."deleted_at" is null or .*"plans"\."deleted_at" IS NOT NULL/i,
+        );
         expect(lookup.sql).toContain('clock_timestamp()');
         expect(lookup.params.slice(0, 2)).toEqual(['plan-123', 'user-123']);
         // Both lookups hold the plan's row until the copy is written: no

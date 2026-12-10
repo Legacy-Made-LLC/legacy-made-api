@@ -271,8 +271,21 @@ describeIfEnv('Plan deletion integration', () => {
     });
 
   /**
-   * Wait until a statement in this database is waiting for a lock.
-   * @param statementStart - how the waiting statement begins, lowercase
+   * LIKE patterns (lowercase) for waitForLockWait: a key-copy call's lookup
+   * of the plan, which holds the plan's row.
+   * - PLAN_LOOKUP_WITH_LOCK: any of them, whatever columns it reads.
+   * - OWN_PLAN_LOOKUP_WITH_LOCK: the one that reads the id alone, which is
+   *   the second lookup of a copy added to a deleted plan. The first, for
+   *   a live plan, reads more columns.
+   */
+  const PLAN_LOOKUP_WITH_LOCK = 'select "id"%from "plans"%for share';
+  const OWN_PLAN_LOOKUP_WITH_LOCK = 'select "id" from "plans"%for share';
+
+  /**
+   * Wait until another session's statement in this database is waiting for
+   * a lock.
+   * @param statementStart - how the waiting statement begins, lowercase; a
+   *   LIKE pattern, so `%` stands for any text
    * @throws when none is waiting after 10 seconds
    */
   const waitForLockWait = async (statementStart: string) => {
@@ -282,6 +295,7 @@ describeIfEnv('Plan deletion integration', () => {
         sql`SELECT count(*)::int AS waiting
             FROM pg_stat_activity
             WHERE datname = current_database()
+              AND pid <> pg_backend_pid()
               AND wait_event_type = 'Lock'
               AND lower(query) LIKE ${`${statementStart}%`}`,
       );
@@ -3506,7 +3520,7 @@ describeIfEnv('Plan deletion integration', () => {
           );
           // The change waits on the plan row; it doesn't go on to the
           // copies of a plan that is about to be deleted.
-          await waitForLockWait('select "id"');
+          await waitForLockWait(PLAN_LOOKUP_WITH_LOCK);
         } finally {
           commitDelete();
           await deleting;
@@ -3686,7 +3700,7 @@ describeIfEnv('Plan deletion integration', () => {
           adding = encryption.storeEncryptedDek(copyForNewDevice(ownerId));
           // The copy's live lookup still sees a deleted plan and doesn't
           // wait. Its second lookup waits for the plan's row.
-          await waitForLockWait('select "id"');
+          await waitForLockWait(OWN_PLAN_LOOKUP_WITH_LOCK);
         } finally {
           commitRestore();
           await restoring;
@@ -3706,8 +3720,13 @@ describeIfEnv('Plan deletion integration', () => {
       });
 
       it('answers not-found for a copy sent as the plan is removed for good', async () => {
-        // Another transaction removes the plan's row, as the purge does at
-        // the end of the 30 days, and hasn't committed yet.
+        // Another transaction removes the plan's row and hasn't committed
+        // yet.
+        // - The purge itself only removes a plan past its 30 days, which
+        //   the copy's lookup never matches, so that copy answers not-found
+        //   without waiting.
+        // - This is the harder case the lock is for: the row goes while the
+        //   lookup still matches it.
         let commitRemoval!: () => void;
         const mayCommit = new Promise<void>((resolve) => {
           commitRemoval = resolve;
@@ -3734,7 +3753,7 @@ describeIfEnv('Plan deletion integration', () => {
                 : `threw ${String(error)}`,
           );
           // The copy still sees the plan and waits for its row.
-          await waitForLockWait('select "id"');
+          await waitForLockWait(OWN_PLAN_LOOKUP_WITH_LOCK);
         } finally {
           commitRemoval();
           await removing;
