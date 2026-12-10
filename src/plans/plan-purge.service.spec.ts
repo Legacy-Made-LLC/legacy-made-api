@@ -341,11 +341,11 @@ describe('PlanPurgeService', () => {
 
       await service.purgePlan(PLAN_ID);
 
-      // Three locks. The due check and the claim skip a held row; between
-      // them the owner's row is locked, and that one waits.
+      // Three locks: the due check, the owner's row, the claim. None waits
+      // for a held row.
       expect(mockTx.forLock.mock.calls).toEqual([
         ['update', { skipLocked: true }],
-        ['no key update'],
+        ['no key update', { skipLocked: true }],
         ['update', { skipLocked: true }],
       ]);
       // Selects: due check, attached files, the owner's row, then the claim.
@@ -381,6 +381,26 @@ describe('PlanPurgeService', () => {
       expect(mockTx.forLock.mock.invocationCallOrder[2]).toBeLessThan(
         mockTx.updateSet.mock.invocationCallOrder[0],
       );
+    });
+
+    it('skips a plan whose owner’s row is held, without asking for the plan’s row', async () => {
+      // Due, with one file; then no row for the owner: something else holds
+      // it (a key change, an account delete, another instance).
+      mockTx.queueSelects(
+        [{ id: PLAN_ID }],
+        [{ id: 'file-1', storageKey: 'entries/entry-1/file-1' }],
+        [],
+        [],
+      );
+
+      await expect(service.purgePlan(PLAN_ID)).resolves.toBe('skipped');
+
+      // The due check and the owner's row; the claim was never tried.
+      expect(mockTx.forLock).toHaveBeenCalledTimes(2);
+      expect(mockReadOriginalPlanState).not.toHaveBeenCalled();
+      expect(mockTx.update).not.toHaveBeenCalled();
+      expect(mockTx.insert).not.toHaveBeenCalled();
+      expect(mockTx.delete).not.toHaveBeenCalled();
     });
 
     it('skips a plan whose row it could not claim, and changes no row', async () => {

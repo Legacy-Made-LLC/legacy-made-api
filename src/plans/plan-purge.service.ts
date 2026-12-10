@@ -34,8 +34,8 @@ export interface PlanPurgeCounts {
   /** Removed for good. */
   purged: number;
   /**
-   * Left alone: another instance had it, it was being restored, or it was
-   * no longer due.
+   * Left alone: another instance had it, it was being restored, its owner's
+   * row was locked, or it was no longer due.
    */
   skipped: number;
   /** Left for the next run because something failed. */
@@ -52,9 +52,10 @@ export interface PlanPurgeCounts {
  *   deleted, and again when the row is claimed for removal.
  * - No transaction is open while storage is called. A slow or hung storage
  *   request must never hold a database transaction or a row lock.
- * - The plan row is claimed with a row lock (`FOR UPDATE SKIP LOCKED`), so
- *   two instances never remove the same plan and neither waits for the
- *   other. Both may delete the same stored objects, which is harmless.
+ * - The owner's user row and the plan row are locked with `SKIP LOCKED`,
+ *   so two instances never remove the same plan and the job never waits for
+ *   a lock: a plan whose rows are held is left for the next run. Two
+ *   instances may delete the same stored objects, which is harmless.
  * - One plan failing doesn't stop the others.
  */
 @Injectable()
@@ -158,8 +159,8 @@ export class PlanPurgeService {
    *
    * @param planId - a plan thought to be due
    * @returns 'purged', or 'skipped' when the plan is not past its recovery
-   *   window, already gone, being restored, or being removed by another
-   *   instance
+   *   window, already gone, being restored, being removed by another
+   *   instance, or its owner's row is locked by something else
    * @throws when a stored object can't be deleted or a query fails
    */
   async purgePlan(planId: string): Promise<'purged' | 'skipped'> {
@@ -195,8 +196,8 @@ export class PlanPurgeService {
    *
    * @param tx - a short transaction with RLS bypassed
    * @param planId - the plan to remove
-   * @returns 'purged', or 'skipped' when another instance holds the row or
-   *   already removed it
+   * @returns 'purged', or 'skipped' when the plan's or its owner's row is
+   *   held, or the plan is already gone
    */
   private async removeClaimedPlanInTx(
     tx: DrizzleTransaction,
@@ -207,9 +208,12 @@ export class PlanPurgeService {
     //   through the cascade.
     // - Step 3 may update the user row. With the plan row taken first, the
     //   two could wait on each other, and Postgres would end one of them.
-    // No row comes back when the plan or its owner is already gone; the
-    // claim below then finds nothing either.
-    await tx
+    // - Never waited for (`SKIP LOCKED`): a held user row must not stall the
+    //   run. No row comes back when the row is held (a key change, an
+    //   account being deleted, another instance on this owner's plans) or
+    //   when the plan or its owner is already gone. The plan is left for the
+    //   next run either way.
+    const [owner] = await tx
       .select({ id: users.id })
       .from(users)
       .where(
@@ -218,7 +222,10 @@ export class PlanPurgeService {
           sql`(select ${plans.userId} from ${plans} where ${plans.id} = ${planId})`,
         ),
       )
-      .for('no key update');
+      .for('no key update', { skipLocked: true });
+    if (!owner) {
+      return 'skipped';
+    }
 
     // Step 2: claim the row, checking the window once more. A restore locks
     // the same row, and refuses a plan whose window has ended.

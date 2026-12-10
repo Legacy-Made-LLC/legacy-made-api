@@ -1345,6 +1345,22 @@ describe('PlansService', () => {
         errorLog.mockRestore();
       });
 
+      it('should start a plan’s next round even when the one before it rejected', async () => {
+        const earlierRound = Promise.reject(new Error('earlier round'));
+        // Handled here, so Node doesn't report it as unhandled.
+        earlierRound.catch(() => undefined);
+        service['lastNoticeRoundByPlan'].set(
+          deletedDependentPlan.id,
+          earlierRound,
+        );
+        const sendRound = jest.fn().mockResolvedValue(undefined);
+
+        service['sendInBackground'](deletedDependentPlan.id, sendRound);
+        await service.whenNoticesSent();
+
+        expect(sendRound).toHaveBeenCalledTimes(1);
+      });
+
       it('should keep no record of a plan’s rounds once they are sent', async () => {
         queueSuccessfulRestore();
 

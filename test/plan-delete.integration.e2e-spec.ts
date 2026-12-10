@@ -270,6 +270,27 @@ describeIfEnv('Plan deletion integration', () => {
       return work(tx as unknown as typeof owner);
     });
 
+  /**
+   * Wait until a statement in this database is waiting for a lock.
+   * @param statementStart - how the waiting statement begins, lowercase
+   * @throws when none is waiting after 10 seconds
+   */
+  const waitForLockWait = async (statementStart: string) => {
+    const giveUpAt = Date.now() + 10_000;
+    while (Date.now() < giveUpAt) {
+      const result = await owner.execute<{ waiting: number }>(
+        sql`SELECT count(*)::int AS waiting
+            FROM pg_stat_activity
+            WHERE datname = current_database()
+              AND wait_event_type = 'Lock'
+              AND lower(query) LIKE ${`${statementStart}%`}`,
+      );
+      if (result.rows[0].waiting > 0) return;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error(`No statement starting "${statementStart}" is waiting`);
+  };
+
   /** Start a new request as this user: no plan context from a guard yet. */
   const actAs = (userId: string) => {
     for (const key of Object.keys(clsStore)) {
@@ -3280,25 +3301,74 @@ describeIfEnv('Plan deletion integration', () => {
 
       try {
         const purging = purge.purgePlan(contents.planId);
-        await claimed;
+        // A purge that ends before it claims the plan fails the test here,
+        // not at the timeout.
+        await Promise.race([
+          claimed,
+          purging.then((outcome) => {
+            throw new Error(`The purge ended before its claim: ${outcome}`);
+          }),
+        ]);
         // What the Clerk webhook runs when the account is deleted
         // (UsersService.deleteUser). It cascades to the plan.
         const deletingUser = asOwner((tx) =>
-          tx.delete(users).where(eq(users.id, ownerId)),
+          tx.delete(users).where(eq(users.id, ownerId)).returning(),
         );
-        // Long enough for the delete to be waiting on a row the purge holds.
-        await new Promise((resolve) => setTimeout(resolve, 300));
+        await waitForLockWait('delete from "users"');
         letPurgeGoOn();
 
         // With the plan row locked before the user row, Postgres found a
         // deadlock here and ended one of the two.
         await expect(purging).resolves.toBe('purged');
-        await expect(deletingUser).resolves.toBeDefined();
+        await expect(deletingUser).resolves.toHaveLength(1);
       } finally {
         letPurgeGoOn();
         oldestPlanRead.mockRestore();
       }
 
+      expect(await census(contents)).toEqual(NOTHING_LEFT);
+      const ownerRows = await asOwner((tx) =>
+        tx.select({ id: users.id }).from(users).where(eq(users.id, ownerId)),
+      );
+      expect(ownerRows).toEqual([]);
+    });
+
+    it('leaves a plan for the next run while its owner’s row is locked', async () => {
+      const ownerId = await seedUser('owner');
+      const contents = await fillPlan(await seedPlan(ownerId), ownerId);
+      await deleteAndExpire(ownerId, contents.planId);
+
+      // Something else holds the owner's row: a key being registered, say.
+      let releaseOwnerRow!: () => void;
+      const mayRelease = new Promise<void>((resolve) => {
+        releaseOwnerRow = resolve;
+      });
+      let markOwnerRowHeld!: () => void;
+      const ownerRowHeld = new Promise<void>((resolve) => {
+        markOwnerRowHeld = resolve;
+      });
+      const holdingOwnerRow = asOwner(async (tx) => {
+        await tx
+          .select({ id: users.id })
+          .from(users)
+          .where(eq(users.id, ownerId))
+          .for('no key update');
+        markOwnerRowHeld();
+        await mayRelease;
+      });
+
+      try {
+        await ownerRowHeld;
+        // Answers at once: the purge doesn't wait for the row.
+        await expect(purge.purgePlan(contents.planId)).resolves.toBe('skipped');
+      } finally {
+        releaseOwnerRow();
+        await holdingOwnerRow;
+      }
+
+      // The stored objects are gone, the rows are all there.
+      expect((await census(contents)).plans).toBe(1);
+      await expect(purge.purgePlan(contents.planId)).resolves.toBe('purged');
       expect(await census(contents)).toEqual(NOTHING_LEFT);
     });
 
