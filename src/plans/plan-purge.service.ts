@@ -45,8 +45,8 @@ export interface PlanPurgeCounts {
  * - Runs once a day in every API instance, unless `PLAN_PURGE_ENABLED` is
  *   off.
  * - Only a plan whose window has ended by the database clock is touched. The
- *   check is made before its stored objects are deleted and again when its
- *   row is claimed.
+ *   check is made with the plan row locked, before its stored objects are
+ *   deleted, and again when the row is claimed for removal.
  * - No transaction is open while storage is called. A slow or hung storage
  *   request must never hold a database transaction or a row lock.
  * - The plan row is claimed with a row lock (`FOR UPDATE SKIP LOCKED`), so
@@ -132,15 +132,20 @@ export class PlanPurgeService {
    * Purge one plan, if it is due and no other instance is removing it.
    *
    * Three steps, with no transaction open during the second:
-   * 1. Short transaction: check the plan is past its window and read the
-   *    keys of its stored objects.
+   * 1. Short transaction: lock the plan row for a moment, check the plan is
+   *    past its window and read the keys of its stored objects. A plan whose
+   *    row is held (by a restore, or another instance) is skipped.
    * 2. No transaction: delete the stored objects.
    * 3. Short transaction: claim the plan row, then remove it.
    *
-   * Why the objects may go before the rows: a plan past its window can
-   * never be live again. `deleted_at` is written only by delete and restore,
-   * and restore refuses a plan past its window. Nothing can add a file to a
-   * deleted plan either, so the keys read in step 1 are all of them.
+   * Why the objects may go before the rows: a plan that step 1 found past
+   * its window can never be live again.
+   * - `deleted_at` is written only by delete and restore.
+   * - Restore locks the plan row, then checks the window. Step 1 takes the
+   *   same lock, so a restore either holds the row (step 1 skips the plan)
+   *   or gets it after step 1 and is refused.
+   * - Nothing can add a file to a deleted plan, so the keys read in step 1
+   *   are all of them.
    *
    * What a failure leaves:
    * - Storage fails: every row stays, and the next run tries again. Objects
@@ -150,17 +155,23 @@ export class PlanPurgeService {
    *
    * @param planId - a plan thought to be due
    * @returns 'purged', or 'skipped' when the plan is not past its recovery
-   *   window, already gone, or being removed by another instance
+   *   window, already gone, being restored, or being removed by another
+   *   instance
    * @throws when a stored object can't be deleted or a query fails
    */
   async purgePlan(planId: string): Promise<'purged' | 'skipped'> {
     // Step 1: is the plan due, and which objects does it have? The window
     // check here, not the caller's list, decides whether anything is deleted.
     const storageKeys = await this.db.bypassRls(async (tx) => {
+      // The row lock is what makes this safe against a restore that began
+      // inside the window and hasn't committed: that restore holds the row,
+      // so the plan is skipped here. A restore that comes later gets the row
+      // only after this check and is refused, the window having ended.
       const [duePlan] = await tx
         .select({ id: plans.id })
         .from(plans)
-        .where(and(eq(plans.id, planId), planRecoveryWindowEnded()));
+        .where(and(eq(plans.id, planId), planRecoveryWindowEnded()))
+        .for('update', { skipLocked: true });
       return duePlan ? this.findStorageKeysInTx(tx, planId) : null;
     });
     if (storageKeys === null) {

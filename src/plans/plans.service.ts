@@ -106,6 +106,12 @@ export class PlansService {
   /** Rounds of notice emails that are still being sent. */
   private readonly noticeRounds = new Set<Promise<void>>();
 
+  /**
+   * The newest round of notice emails for each plan that has one underway,
+   * by plan id. A plan's next round waits for it (see sendInBackground).
+   */
+  private readonly lastNoticeRoundByPlan = new Map<string, Promise<void>>();
+
   constructor(
     private readonly db: DbService,
     private readonly cls: ApiClsService,
@@ -243,7 +249,7 @@ export class PlansService {
     });
 
     if (notice) {
-      this.sendInBackground(() =>
+      this.sendInBackground(deletedPlan.id, () =>
         this.sendPlanDeletedEmails(deletedPlan, notice),
       );
     }
@@ -282,9 +288,10 @@ export class PlansService {
       // restore and a create) can't both take the last plan slot.
       await this.lockUserPlans(tx);
 
-      // Step 1: lock the plan row and read it. The purge job locks the row
-      // too, so from here on it can't be removing this plan, and if it
-      // already did there is no row.
+      // Step 1: lock the plan row and read it. The purge job takes this lock
+      // before it reads a plan as due and again before it removes the rows,
+      // and skips a plan whose row is held. So from here on it can't start
+      // on this plan, and if it already removed it there is no row.
       const [current] = await tx
         .select()
         .from(plans)
@@ -353,7 +360,9 @@ export class PlansService {
     });
 
     if (notice) {
-      this.sendInBackground(() => this.sendPlanRestoredEmails(plan, notice));
+      this.sendInBackground(plan.id, () =>
+        this.sendPlanRestoredEmails(plan, notice),
+      );
     }
     return plan;
   }
@@ -839,20 +848,42 @@ export class PlansService {
    * Start a round of notice emails without waiting for it, so the request
    * that caused it answers right away.
    *
+   * - A plan's rounds go out one after another, in the order they were
+   *   started. Otherwise a restore soon after a delete could reach a contact
+   *   before the delete did, since a delete's round writes to the owner
+   *   first.
+   * - The order holds within one API instance. Two instances don't know of
+   *   each other's rounds.
+   *
+   * @param planId - the plan the round is about
    * @param sendRound - sends the round; its own failures are already logged
    */
-  private sendInBackground(sendRound: () => Promise<void>): void {
-    const round = sendRound()
+  private sendInBackground(
+    planId: string,
+    sendRound: () => Promise<void>,
+  ): void {
+    // The plan's earlier round, if one is still going out. It never rejects:
+    // every round ends in the catch below.
+    const earlierRound =
+      this.lastNoticeRoundByPlan.get(planId) ?? Promise.resolve();
+    const round = earlierRound
+      .then(sendRound)
       .catch((error: unknown) => {
         // Not expected (a round logs its own failed emails), but a rejection
         // nobody handles would otherwise go unreported.
         this.logger.error(
-          { msg: 'plan_notice_round_failed' },
+          { msg: 'plan_notice_round_failed', planId },
           error instanceof Error ? error : new Error(String(error)),
         );
       })
-      .finally(() => this.noticeRounds.delete(round));
+      .finally(() => {
+        this.noticeRounds.delete(round);
+        if (this.lastNoticeRoundByPlan.get(planId) === round) {
+          this.lastNoticeRoundByPlan.delete(planId);
+        }
+      });
     this.noticeRounds.add(round);
+    this.lastNoticeRoundByPlan.set(planId, round);
   }
 
   /**

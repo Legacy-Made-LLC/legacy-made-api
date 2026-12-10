@@ -19,6 +19,7 @@
  *   DATABASE_URL_TEST=postgresql://... npm run test:integration
  */
 import {
+  BadRequestException,
   ConflictException,
   ExecutionContext,
   ForbiddenException,
@@ -63,6 +64,7 @@ import { PlanPurgeService } from '../src/plans/plan-purge.service';
 import {
   MAX_PLANS_IN_RECOVERY_WINDOW,
   PLAN_RECOVERY_WINDOW_DAYS,
+  planRecoveryWindowEnded,
 } from '../src/plans/plans.constants';
 import { PlansService } from '../src/plans/plans.service';
 import { PushNotificationsService } from '../src/push-notifications/push-notifications.service';
@@ -77,6 +79,7 @@ import {
   progress,
   subscriptions,
   trustedContacts,
+  userKeys,
   userPreferences,
   users,
   wishes,
@@ -305,6 +308,28 @@ describeIfEnv('Plan deletion integration', () => {
       });
     });
     return id;
+  }
+
+  /**
+   * Register a key for a user directly.
+   *
+   * @param keyVersion - the key's version, unique per user
+   * @param key - `keyType` defaults to 'device', `isActive` to true
+   */
+  async function seedUserKey(
+    userId: string,
+    keyVersion: number,
+    key: { keyType?: 'device' | 'recovery'; isActive?: boolean } = {},
+  ): Promise<void> {
+    await asOwner((tx) =>
+      tx.insert(userKeys).values({
+        userId,
+        keyVersion,
+        publicKey: `public-key-${keyVersion}-of-${userId}`,
+        keyType: key.keyType ?? 'device',
+        isActive: key.isActive ?? true,
+      }),
+    );
   }
 
   /**
@@ -646,7 +671,10 @@ describeIfEnv('Plan deletion integration', () => {
    * @param calls - a name and the call, per route
    */
   async function expectAllRefused(
-    errorType: typeof NotFoundException | typeof ForbiddenException,
+    errorType:
+      | typeof NotFoundException
+      | typeof ForbiddenException
+      | typeof BadRequestException,
     calls: Array<[string, () => Promise<unknown>]>,
   ): Promise<void> {
     const outcomes: Array<[string, string]> = [];
@@ -1517,6 +1545,8 @@ describeIfEnv('Plan deletion integration', () => {
     });
 
     it('has no keys to read or change, for the owner', async () => {
+      // The device both plans were set up on.
+      await seedUserKey(ownerId, 1);
       actAs(ownerId);
 
       expect(await encryption.getEncryptedDeksForOwner(deleted.planId)).toEqual(
@@ -3141,6 +3171,66 @@ describeIfEnv('Plan deletion integration', () => {
       expect(events).toHaveLength(1);
     });
 
+    it('leaves a plan alone while a restore that began inside the window is still open', async () => {
+      const ownerId = await seedUser('owner');
+      const contents = await fillPlan(await seedPlan(ownerId), ownerId);
+      const beforeDelete = await census(contents);
+      actAs(ownerId);
+      await plansService.remove(contents.planId);
+      // Three seconds of the recovery window are left.
+      await setDeletedAgo(contents.planId, WINDOW_MS - 3000);
+
+      // The restore passes its window check, then stays open, holding the
+      // plan's row lock, until the test lets it go.
+      let markWindowCheckPassed!: () => void;
+      const windowCheckPassed = new Promise<void>((resolve) => {
+        markWindowCheckPassed = resolve;
+      });
+      let letRestoreFinish!: () => void;
+      const mayFinish = new Promise<void>((resolve) => {
+        letRestoreFinish = resolve;
+      });
+      const realSlotCheck = entitlements.requirePlanSlotInTx.bind(entitlements);
+      const slotCheck = jest
+        .spyOn(entitlements, 'requirePlanSlotInTx')
+        .mockImplementation(async (tx) => {
+          markWindowCheckPassed();
+          await mayFinish;
+          return realSlotCheck(tx);
+        });
+      const restoring = plansService.restore(contents.planId);
+
+      try {
+        await Promise.race([windowCheckPassed, restoring]);
+        // The window ends while the restore is still open.
+        let windowEnded = false;
+        while (!windowEnded) {
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          const due = await asOwner((tx) =>
+            tx
+              .select({ id: plans.id })
+              .from(plans)
+              .where(
+                and(eq(plans.id, contents.planId), planRecoveryWindowEnded()),
+              ),
+          );
+          windowEnded = due.length === 1;
+        }
+
+        // The purge must not read this plan as due: its stored objects
+        // would be deleted, and then the restore would commit.
+        await expect(purge.purgePlan(contents.planId)).resolves.toBe('skipped');
+      } finally {
+        letRestoreFinish();
+        await restoring.catch(() => undefined);
+        slotCheck.mockRestore();
+      }
+
+      await expect(restoring).resolves.toMatchObject({ deletedAt: null });
+      expect(await census(contents)).toEqual(beforeDelete);
+      expect(beforeDelete.storedObjects).toBe(4);
+    });
+
     it('cannot be raced by a restore: a plan past its window stays gone', async () => {
       const ownerId = await seedUser('owner');
       const contents = await fillPlan(await seedPlan(ownerId), ownerId);
@@ -3261,6 +3351,10 @@ describeIfEnv('Plan deletion integration', () => {
         contactId = await seedUser('contact');
         planId = await seedPlan(ownerId);
         await fillPlan(planId, ownerId, { contactId });
+        // Key 1 is the device the plan was set up on, key 2 a device linked
+        // since.
+        await seedUserKey(ownerId, 1);
+        await seedUserKey(ownerId, 2);
         actAs(ownerId);
         await plansService.remove(planId);
       });
@@ -3328,6 +3422,37 @@ describeIfEnv('Plan deletion integration', () => {
 
         expect(await storedCopies()).toEqual(afterFirst);
         expect(afterFirst).toContain('device:2:wrapped-for-the-new-device');
+      });
+
+      it('takes a copy only for one of the owner’s active device keys', async () => {
+        await seedUserKey(ownerId, 3, { isActive: false });
+        await seedUserKey(ownerId, 4, { keyType: 'recovery' });
+        // The contact has a key 6. The owner doesn't.
+        await seedUserKey(contactId, 6);
+        const before = await storedCopies();
+
+        const refusals: Array<[string, () => Promise<unknown>]> = [];
+        for (const [keyName, keyVersion] of [
+          ['a deactivated key', 3],
+          ['a key that is not a device key', 4],
+          ['a key version nobody has', 5],
+          ['someone else’s key', 6],
+        ] as const) {
+          for (const dekType of ['device', 'recovery'] as const) {
+            refusals.push([
+              `${dekType} copy for ${keyName}`,
+              () =>
+                encryption.storeEncryptedDek({
+                  ...copyForNewDevice(ownerId),
+                  dekType,
+                  keyVersion,
+                }),
+            ]);
+          }
+        }
+        await expectAllRefused(BadRequestException, refusals);
+
+        expect(await storedCopies()).toEqual(before);
       });
 
       it('answers anyone but the owner as it does for a plan that does not exist', async () => {

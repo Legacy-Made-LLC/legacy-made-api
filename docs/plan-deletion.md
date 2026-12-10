@@ -60,14 +60,14 @@ Why not RLS: the owner must still list and restore the plan, and the purge job m
 
 Where the gate is:
 
-| Route group                                                  | How a deleted plan is refused                                                                                                                                                        |
-| ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Anything under `/plans/:planId/...` behind `PlanAccessGuard` | `PlanAccessService.getPlanAccess` finds only live plans, so the guard answers `403`, the same as for a plan that doesn't exist. Owner and contacts alike.                            |
-| `PATCH /plans/:planId`, `GET /plans`                         | Live plans only.                                                                                                                                                                     |
-| Entries, wishes and messages by id                           | Looked up by id **and** the route's plan, so a record of a deleted plan can't be reached through another plan's route.                                                               |
-| Files (upload, download, share links)                        | `FilesService` checks the file's or parent record's plan (`isInDeletedPlan`) and answers `404`. Public share links stop working.                                                     |
-| Trusted contacts, invitations, shared plans                  | Lists leave the plan out; routes naming it answer `404`. A contact can't accept, decline or leave during the window, and an invitation link doesn't work until the plan is restored. |
-| Encryption (`/encryption/deks`, escrow, recovery, status)    | A deleted plan answers as an unknown one. Key copies are never returned, replaced or removed. The owner can add a copy for themselves (see below).                                   |
+| Route group                                                  | How a deleted plan is refused                                                                                                                                                                                                                              |
+| ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Anything under `/plans/:planId/...` behind `PlanAccessGuard` | `PlanAccessService.getPlanAccess` finds only live plans, so the guard answers `403`, the same as for a plan that doesn't exist. Owner and contacts alike.                                                                                                  |
+| `PATCH /plans/:planId`, `GET /plans`                         | Live plans only.                                                                                                                                                                                                                                           |
+| Entries, wishes and messages by id                           | Looked up by id **and** the route's plan, so a record of a deleted plan can't be reached through another plan's route.                                                                                                                                     |
+| Files (upload, download, share links)                        | `FilesService` checks the file's or parent record's plan (`isInDeletedPlan`) and answers `404`. Public share links stop working.                                                                                                                           |
+| Trusted contacts, invitations, shared plans                  | Lists leave the plan out; routes naming it answer `404`. A contact can't accept, decline or leave during the window, and an invitation link doesn't work until the plan is restored.                                                                       |
+| Encryption (`/encryption/deks`, escrow, recovery, status)    | A deleted plan answers as an unknown one. Key copies are never returned or replaced, and none is removed through these routes; deleting or deactivating a device key still removes that key's copies. The owner can add a copy for themselves (see below). |
 
 Two of these are decided inside the request's own transaction, so there is one answer whatever the plan's state:
 
@@ -84,6 +84,7 @@ What stays as it is during the window, so a restore brings back the same plan:
 
 - Why: a device linked or a recovery document saved during the window would otherwise have no copy of the plan's key. If the devices that hold it were then lost, a restore would bring back a plan nobody could open. `GET /plans/deleted` tells the client which plans to add a copy for.
 - Add only. A copy already stored for that key (same type and key version) is never replaced: the call answers `409`. Nothing can be removed.
+- Only for a key the owner has. `keyVersion` must be one of the owner's active device keys; a recovery copy carries the key version of the device that saved it. Any other version answers `400`. So a deleted plan can collect at most two copies per active device key.
 - Nothing for contacts: a `contact` copy, or a copy with anyone else as recipient, answers `404 Plan not found`.
 - Anyone but the owner, and any plan past its window, gets `404 Plan not found`, the answer for a plan that doesn't exist.
 - Reads are unchanged: no route returns a deleted plan's copies, the added one included. It is listed again after a restore.
@@ -140,7 +141,7 @@ The last row is what `users.plans_me_retired_at` is for. The purge job sets it i
 
 For each plan whose window has ended:
 
-1. **Short transaction.** Check the plan is past its window (database clock) and read the storage keys of its files and their thumbnails.
+1. **Short transaction.** Lock the plan row with `FOR UPDATE SKIP LOCKED`, check the plan is past its window (database clock) and read the storage keys of its files and their thumbnails. A plan whose row is held, by a restore or another instance, is skipped. The lock ends with this transaction.
 2. **No transaction.** Delete the stored objects. Each delete gives up after 30 seconds (`STORAGE_DELETE_TIMEOUT_MS`), so a hung storage request can't stall the run.
 3. **Short transaction.** Claim the plan row with `FOR UPDATE SKIP LOCKED`, checking the window again, then:
    - if the plan is the account's oldest, set `users.plans_me_retired_at`;
@@ -149,7 +150,11 @@ For each plan whose window has ended:
 
 No transaction or row lock is held while storage is called. A stalled storage request would otherwise leave a transaction idle until the database ended the session.
 
-Deleting the objects before the rows is safe because a plan past its window can never be live again: `deleted_at` is written only by delete and restore, and restore refuses a plan past its window. Nothing can add a file to a deleted plan, so the keys read in step 1 are all of them.
+Deleting the objects before the rows is safe because a plan that step 1 found past its window can never be live again:
+
+- `deleted_at` is written only by delete and restore.
+- A restore locks the plan row and then checks the window. Step 1 takes the same lock (`FOR UPDATE SKIP LOCKED`) for its check. So a restore that began inside the window and hasn't committed holds the row, and step 1 skips the plan; a restore that comes later gets the row after step 1 and is refused.
+- Nothing can add a file to a deleted plan, so the keys read in step 1 are all of them.
 
 Failure handling:
 
@@ -158,7 +163,7 @@ Failure handling:
 - One plan failing doesn't stop the others.
 - Each run logs `deleted_plans_purged` with `purged`, `skipped` and `failed` counts. A failed plan logs `deleted_plan_purge_failed` with the plan id and the error, which also goes to Sentry.
 
-A restore can't bring back a plan the purge has started on: a plan past its window is not restorable, whether or not its purge has finished or failed.
+A restore can't bring back a plan the purge has started on, and the purge never starts on a plan a restore holds: the two take the same row lock before they check the window. A plan past its window is not restorable, whether or not its purge has finished or failed.
 
 Nothing is emailed at purge time.
 
@@ -189,12 +194,13 @@ Before rolling forward again:
 | Plan deleted  | Each accepted trusted contact | `plan-deleted-contact.tsx`                                                        |
 | Plan restored | Each accepted trusted contact | `plan-restored-contact.tsx`                                                       |
 
-- Sent after the change is committed, and after the request has answered: the delete or restore doesn't wait for the email provider.
+- Sent after the change is committed. The delete or restore answers without waiting for the email provider.
   - One email at a time, with a short pause between two (`PLAN_NOTICE_EMAIL_GAP_MS`), so a plan with many contacts doesn't reach the provider as a burst.
   - Each send gives up after `EMAIL_SEND_TIMEOUT_MS`.
   - A failed email never changes the answer and never undoes the delete or restore. It is not retried.
   - One log line per round: `plan_notice_emails_sent`, or `plan_notice_emails_failed` (an error, so it reaches Sentry) with the plan id, how many failed, and who they were for as `owner` or `contact:<trusted contact id>`. No log line holds an email address.
   - The emails are sent from memory. A process that stops mid-round (a deploy, a crash) drops the ones not sent yet.
+  - One plan's rounds go out in the order the changes were made: the emails for a restore wait for those of the delete before it. Other plans don't wait. The order is kept inside one API process, not between two.
 - Contacts who get one: `access_status = 'accepted'` on that plan, with an account (`clerk_user_id` set).
 - Pending, declined and revoked contacts get nothing. Neither does a contact who accepted and later deleted their account: their row stays `accepted` with `clerk_user_id` null.
 - The contact emails are worded to be true for both kinds of contact: one who could open the plan (`immediate`) and one named to get access later (`upon_passing`). They say the whole plan was removed by its owner, never that the contact was removed from it.

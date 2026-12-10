@@ -250,16 +250,37 @@ describe('PlanPurgeService', () => {
       ]);
     });
 
+    it('makes that check with the plan row locked, skipping a row a restore holds', async () => {
+      queuePurgeSelects({
+        attachedFiles: [{ id: 'file-1', storageKey: 'entries/entry-1/file-1' }],
+      });
+      let locksBeforeStorage = -1;
+      mockR2.deleteObject.mockImplementation(() => {
+        locksBeforeStorage = mockTx.forLock.mock.calls.length;
+        return Promise.resolve();
+      });
+
+      await service.purgePlan(PLAN_ID);
+
+      // One lock for the due check, before any object is deleted.
+      expect(locksBeforeStorage).toBe(1);
+      expect(mockTx.forLock.mock.calls[0]).toEqual([
+        'update',
+        { skipLocked: true },
+      ]);
+    });
+
     it('never touches a plan that is not past its window', async () => {
       // No row: live, still in its window, or already gone.
       mockTx.queueSelects([]);
 
       await expect(service.purgePlan(PLAN_ID)).resolves.toBe('skipped');
 
-      // One read, in one transaction, and nothing else.
+      // One read (which asks for the row lock and finds no row), in one
+      // transaction, and nothing else.
       expect(mockDb.bypassRls).toHaveBeenCalledTimes(1);
       expect(mockTx.select).toHaveBeenCalledTimes(1);
-      expect(mockTx.forLock).not.toHaveBeenCalled();
+      expect(mockTx.forLock).toHaveBeenCalledTimes(1);
       expect(mockR2.deleteObject).not.toHaveBeenCalled();
       expect(mockReadOriginalPlanState).not.toHaveBeenCalled();
       expect(mockTx.update).not.toHaveBeenCalled();
@@ -318,11 +339,11 @@ describe('PlanPurgeService', () => {
 
       await service.purgePlan(PLAN_ID);
 
-      // The first read takes no lock; the claim is the only one that does.
-      expect(mockTx.forLock).toHaveBeenCalledTimes(1);
-      expect(mockTx.forLock).toHaveBeenCalledWith('update', {
-        skipLocked: true,
-      });
+      // Two locks, both skipping a held row: the due check, then the claim.
+      expect(mockTx.forLock.mock.calls).toEqual([
+        ['update', { skipLocked: true }],
+        ['update', { skipLocked: true }],
+      ]);
       // Selects: due check, attached files, then the claim.
       expect(mockTx.selectedTables.slice(0, 3)).toEqual([
         'plans',
@@ -451,9 +472,10 @@ describe('PlanPurgeService', () => {
       expect(mockTx.update).not.toHaveBeenCalled();
       expect(mockTx.insert).not.toHaveBeenCalled();
       expect(mockTx.delete).not.toHaveBeenCalled();
-      // The row was never claimed: no second transaction, no lock.
+      // The row was never claimed: no second transaction, and no lock
+      // after the due check's.
       expect(mockDb.bypassRls).toHaveBeenCalledTimes(1);
-      expect(mockTx.forLock).not.toHaveBeenCalled();
+      expect(mockTx.forLock).toHaveBeenCalledTimes(1);
     });
 
     it('keeps the storage error as the cause of the failure', async () => {

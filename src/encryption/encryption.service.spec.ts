@@ -1639,15 +1639,22 @@ describe('EncryptionService', () => {
        *   plan answers
        * @param insertedRows what the insert returns: empty when a copy for
        *   that key was already stored
+       * @param activeDeviceKeyRows what the lookup of the owner's active
+       *   device key at the copy's key version answers
        * @returns the mocks to assert on
        */
       function mockStoreOnDeletedPlan(
         deletedPlanRows: unknown[],
         insertedRows: unknown[] = [],
+        activeDeviceKeyRows: unknown[] = [{ id: 'key-2' }],
       ) {
         const deletedPlanWhere = jest.fn((condition: SQL) => {
           void condition;
           return Promise.resolve(deletedPlanRows);
+        });
+        const activeDeviceKeyWhere = jest.fn((condition: SQL) => {
+          void condition;
+          return Promise.resolve(activeDeviceKeyRows);
         });
         const select = jest
           .fn()
@@ -1656,6 +1663,10 @@ describe('EncryptionService', () => {
           // Call 2: the caller's own deleted plan.
           .mockReturnValueOnce({
             from: jest.fn().mockReturnValue({ where: deletedPlanWhere }),
+          })
+          // Call 3: the owner's active device key at that key version.
+          .mockReturnValueOnce({
+            from: jest.fn().mockReturnValue({ where: activeDeviceKeyWhere }),
           });
         const onConflictDoNothing = jest.fn().mockReturnValue({
           returning: jest.fn().mockResolvedValue(insertedRows),
@@ -1671,6 +1682,7 @@ describe('EncryptionService', () => {
         return {
           select,
           deletedPlanWhere,
+          activeDeviceKeyWhere,
           insert,
           values,
           onConflictDoNothing,
@@ -1720,6 +1732,32 @@ describe('EncryptionService', () => {
           expect.objectContaining({ dekType: 'recovery' }),
         );
       });
+
+      it.each(['device', 'recovery'] as const)(
+        'takes a %s copy only for one of the owner’s active device keys',
+        async (dekType) => {
+          const tx = mockStoreOnDeletedPlan([{ id: 'plan-123' }], [], []);
+
+          await expect(
+            service.storeEncryptedDek({ ...ownDeviceCopy, dekType }),
+          ).rejects.toThrow(
+            new BadRequestException(
+              'No active device key of yours has that key version',
+            ),
+          );
+
+          // Looked up as the caller's own key, of that version, device type
+          // and still active.
+          const lookup = new PgDialect().sqlToQuery(
+            tx.activeDeviceKeyWhere.mock.calls[0][0],
+          );
+          expect(lookup.sql).toBe(
+            '("user_keys"."user_id" = $1 and "user_keys"."key_version" = $2 and "user_keys"."key_type" = $3 and "user_keys"."is_active" = $4)',
+          );
+          expect(lookup.params).toEqual(['user-123', 2, 'device', true]);
+          expect(tx.insert).not.toHaveBeenCalled();
+        },
+      );
 
       it('answers 409 and replaces nothing when a copy for that key is already stored', async () => {
         const tx = mockStoreOnDeletedPlan([{ id: 'plan-123' }], []);

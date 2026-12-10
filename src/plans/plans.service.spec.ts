@@ -1256,6 +1256,95 @@ describe('PlansService', () => {
         expect(whereParams(0)).toEqual([deletedDependentPlan.id, USER_ID]);
       });
 
+      it('should send its emails after the emails of a delete that are still going out', async () => {
+        // The delete: its email to the owner is underway.
+        mockTx.queueSelects([{ recentlyDeleted: 0 }]);
+        mockTx.queueUpdates([deletedDependentPlan]);
+        mockTx.queueSelects([ownerRow], acceptedContacts);
+        const ownerEmail = pendingSend();
+        mockEmailService.sendPlanDeletedToOwner.mockReturnValue(
+          ownerEmail.promise,
+        );
+        await service.remove(deletedDependentPlan.id);
+
+        // The restore answers while that email is still out.
+        queueSuccessfulRestore();
+        await service.restore(deletedDependentPlan.id);
+        await Promise.resolve();
+        expect(
+          mockEmailService.sendPlanRestoredToContact,
+        ).not.toHaveBeenCalled();
+
+        ownerEmail.finish();
+        await service.whenNoticesSent();
+
+        // Each contact hears of the delete before the restore.
+        const lastDeleteEmail = Math.max(
+          ...mockEmailService.sendPlanDeletedToContact.mock.invocationCallOrder,
+        );
+        expect(mockEmailService.sendPlanDeletedToContact).toHaveBeenCalledTimes(
+          2,
+        );
+        expect(
+          mockEmailService.sendPlanRestoredToContact,
+        ).toHaveBeenCalledTimes(2);
+        expect(lastDeleteEmail).toBeLessThan(
+          firstCallOrder(mockEmailService.sendPlanRestoredToContact),
+        );
+      });
+
+      it("should not make another plan wait for this plan's emails", async () => {
+        // A delete of one plan, its email to the owner underway.
+        mockTx.queueSelects([{ recentlyDeleted: 0 }]);
+        mockTx.queueUpdates([deletedDependentPlan]);
+        mockTx.queueSelects([ownerRow], acceptedContacts);
+        const ownerEmail = pendingSend();
+        mockEmailService.sendPlanDeletedToOwner.mockReturnValue(
+          ownerEmail.promise,
+        );
+        await service.remove(deletedDependentPlan.id);
+
+        // A restore of another plan.
+        const otherPlan = { ...deletedDependentPlan, id: 'other-plan-id' };
+        mockTx.queueSelects(
+          [otherPlan],
+          [{ id: otherPlan.id }],
+          [ownerRow],
+          [acceptedContacts[0]],
+        );
+        mockTx.queueUpdates([{ ...otherPlan, deletedAt: null }]);
+        await service.restore(otherPlan.id);
+        await new Promise((resolve) => setImmediate(resolve));
+
+        expect(
+          mockEmailService.sendPlanRestoredToContact,
+        ).toHaveBeenCalledTimes(1);
+        ownerEmail.finish();
+        await service.whenNoticesSent();
+      });
+
+      it('should log a round that fails as a whole, and still answer', async () => {
+        queueSuccessfulRestore();
+        const errorLog = jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation();
+        // Not a failed email (those are caught one by one): the pause
+        // between two emails throws.
+        const roundError = new Error('timer failed');
+        mockSleep.mockRejectedValueOnce(roundError);
+
+        await expect(
+          service.restore(deletedDependentPlan.id),
+        ).resolves.toMatchObject({ id: deletedDependentPlan.id });
+        await service.whenNoticesSent();
+
+        expect(errorLog).toHaveBeenCalledWith(
+          { msg: 'plan_notice_round_failed', planId: deletedDependentPlan.id },
+          roundError,
+        );
+        errorLog.mockRestore();
+      });
+
       it('should check the plan limit in the same transaction', async () => {
         queueSuccessfulRestore();
 

@@ -689,6 +689,10 @@ export class EncryptionService {
    *
    * - Owner only, and only a copy for themselves: `dekType` 'device' or
    *   'recovery', with the owner as recipient. Nothing for contacts.
+   * - Only for a key the owner has: `keyVersion` must be one of their active
+   *   device keys. A recovery copy carries the key version of the device
+   *   that saved it. This keeps the copies a deleted plan can collect to two
+   *   per active device key.
    * - Add only. A copy already stored for that key is never replaced, and
    *   nothing is removed.
    * - Reads still leave a deleted plan's copies out. A stored copy is never
@@ -701,6 +705,8 @@ export class EncryptionService {
    * @throws NotFoundException ('Plan not found', the answer for an unknown
    *   plan) when the request isn't the owner adding their own copy to a plan
    *   in its window
+   * @throws BadRequestException when the owner has no active device key at
+   *   that key version
    * @throws ConflictException when a copy for that key is already stored
    */
   private async addOwnCopyToDeletedPlanInTx(
@@ -731,7 +737,27 @@ export class EncryptionService {
       throw new NotFoundException('Plan not found');
     }
 
-    // Step 3: insert, leaving any copy already stored for this key as it is.
+    // Step 3: the copy is for one of the owner's active device keys. The
+    // caller is known to be the plan's owner by now, so the answer can say
+    // what is wrong.
+    const [activeDeviceKey] = await tx
+      .select({ id: userKeys.id })
+      .from(userKeys)
+      .where(
+        and(
+          eq(userKeys.userId, ownerId),
+          eq(userKeys.keyVersion, dto.keyVersion),
+          eq(userKeys.keyType, 'device'),
+          eq(userKeys.isActive, true),
+        ),
+      );
+    if (!activeDeviceKey) {
+      throw new BadRequestException(
+        'No active device key of yours has that key version',
+      );
+    }
+
+    // Step 4: insert, leaving any copy already stored for this key as it is.
     const [added] = await tx
       .insert(encryptedDeks)
       .values({
