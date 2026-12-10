@@ -100,6 +100,7 @@ describe('EncryptionService', () => {
         deactivatedAt: new Date(),
       };
 
+      let deactivateTx: { delete: jest.Mock; execute: jest.Mock } | undefined;
       mockDbService.rls.mockImplementation(async (cb) => {
         const tx = {
           select: jest.fn().mockReturnValue({
@@ -117,12 +118,25 @@ describe('EncryptionService', () => {
           delete: jest.fn().mockReturnValue({
             where: jest.fn().mockResolvedValue([]),
           }),
+          // RLS bypass switched on, then off, around the shared-copy delete
+          execute: jest.fn().mockResolvedValue({ rows: [] }),
         };
+        deactivateTx = tx;
         return cb(tx);
       });
 
       const result = await service.deactivateKey(2);
       expect(result).toEqual(updatedKey);
+      // Own device copies, then the copies other owners shared with the key
+      expect(deactivateTx?.delete).toHaveBeenCalledTimes(2);
+      // The bypass is on for that one delete only, then off again
+      const bypassSettings = (deactivateTx?.execute.mock.calls ?? []).map(
+        ([statement]: [{ queryChunks: unknown[] }]) =>
+          JSON.stringify(statement.queryChunks),
+      );
+      expect(bypassSettings).toHaveLength(2);
+      expect(bypassSettings[0]).toContain("'on'");
+      expect(bypassSettings[1]).toContain("'off'");
     });
 
     it('should throw NotFoundException if key not found', async () => {
