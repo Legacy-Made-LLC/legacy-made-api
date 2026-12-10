@@ -73,8 +73,11 @@ export class MessagesController {
    * Requires: messages pillar view access (class-level)
    */
   @Get(':id')
-  findOne(@Param('id', ParseUUIDPipe) id: string) {
-    return this.messagesService.findOne(id);
+  findOne(
+    @Param('planId', ParseUUIDPipe) planId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.messagesService.findOne(planId, id);
   }
 
   /**
@@ -88,10 +91,11 @@ export class MessagesController {
   @RequiresPillar('messages')
   @RequiresAccessLevel('full_edit')
   update(
+    @Param('planId', ParseUUIDPipe) planId: string,
     @Param('id', ParseUUIDPipe) id: string,
     @Body() updateMessageDto: UpdateMessageDto,
   ) {
-    return this.messagesService.update(id, updateMessageDto);
+    return this.messagesService.update(planId, id, updateMessageDto);
   }
 
   /**
@@ -104,7 +108,10 @@ export class MessagesController {
   @Delete(':id')
   @RequiresPillar('messages')
   @RequiresAccessLevel('full_edit')
-  remove(@Param('id', ParseUUIDPipe) id: string) {
-    return this.messagesService.remove(id);
+  remove(
+    @Param('planId', ParseUUIDPipe) planId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.messagesService.remove(planId, id);
   }
 }

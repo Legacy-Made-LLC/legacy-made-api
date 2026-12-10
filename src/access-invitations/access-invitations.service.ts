@@ -17,6 +17,7 @@ import {
   OWNER_FACING_PLAN_COLUMNS,
   UNNAMED_OWNER,
 } from '../plans/plan-display';
+import { planIsLive } from '../plans/plans.constants';
 import {
   plans,
   trustedContacts,
@@ -74,8 +75,13 @@ export class AccessInvitationsService {
    * Anyone holding the link can call this, so it names the plan's subject
    * only while the invitation is pending or accepted.
    *
+   * An invitation to a deleted plan reads as one that no longer exists, so
+   * the link names neither the owner nor the plan's subject. It works again
+   * if the owner restores the plan.
+   *
    * @param token the signed invitation token from the link
-   * @throws NotFoundException when the invitation no longer exists
+   * @throws NotFoundException when the invitation no longer exists, or its
+   *   plan is deleted
    * @throws UnauthorizedException when the token doesn't match the invitation
    */
   async getInvitationDetails(token: string): Promise<InvitationDetails> {
@@ -103,7 +109,9 @@ export class AccessInvitationsService {
         .from(trustedContacts)
         .innerJoin(plans, eq(trustedContacts.planId, plans.id))
         .innerJoin(users, eq(plans.userId, users.id))
-        .where(eq(trustedContacts.id, payload.trustedContactId));
+        .where(
+          and(eq(trustedContacts.id, payload.trustedContactId), planIsLive()),
+        );
 
       if (!result) {
         throw new NotFoundException('Invitation not found');
@@ -193,16 +201,21 @@ export class AccessInvitationsService {
   async revokeOwnAccess(planId: string): Promise<void> {
     const currentUserId = this.cls.requireUserId();
     return this.db.bypassRls(async (tx) => {
-      // Find the trusted contact record for this user and plan
-      const [trustedContact] = await tx
-        .select()
+      // Find the trusted contact record for this user and plan. A deleted
+      // plan reads as one the user has no access to: the contact row is kept
+      // as it is, so a restore brings their access back unchanged.
+      const [found] = await tx
+        .select({ trustedContact: trustedContacts })
         .from(trustedContacts)
+        .innerJoin(plans, eq(plans.id, trustedContacts.planId))
         .where(
           and(
             eq(trustedContacts.planId, planId),
             eq(trustedContacts.clerkUserId, currentUserId),
+            planIsLive(),
           ),
         );
+      const trustedContact = found?.trustedContact;
 
       if (!trustedContact) {
         throw new NotFoundException(
@@ -278,15 +291,22 @@ export class AccessInvitationsService {
 
   /**
    * Look up a trusted contact by token payload and validate it is pending.
+   *
+   * @throws NotFoundException when the invitation doesn't exist, or its plan
+   *   is deleted (it can't be accepted or declined until the plan is back)
    */
   private async findAndValidatePendingContact(
     tx: DrizzleTransaction,
     payload: InvitationTokenPayload,
   ): Promise<TrustedContact> {
-    const [trustedContact] = await tx
-      .select()
+    const [found] = await tx
+      .select({ trustedContact: trustedContacts })
       .from(trustedContacts)
-      .where(eq(trustedContacts.id, payload.trustedContactId));
+      .innerJoin(plans, eq(plans.id, trustedContacts.planId))
+      .where(
+        and(eq(trustedContacts.id, payload.trustedContactId), planIsLive()),
+      );
+    const trustedContact = found?.trustedContact;
 
     if (!trustedContact) {
       throw new NotFoundException('Invitation not found');

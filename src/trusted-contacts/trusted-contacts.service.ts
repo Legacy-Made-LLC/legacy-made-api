@@ -12,12 +12,14 @@ import { EmailService } from '../email/email.service';
 import { EncryptionService } from '../encryption/encryption.service';
 import { EntitlementsService } from '../entitlements/entitlements.service';
 import { AccessLevel } from '../lib/types/cls';
+import { PlanAccessService } from '../plan-access/plan-access.service';
 import {
   getPlanDisplay,
   UNNAMED_OWNER,
   type DependentPlanSubject,
   type PlanDisplayInput,
 } from '../plans/plan-display';
+import { planIsLive } from '../plans/plans.constants';
 import { PushNotificationsService } from '../push-notifications/push-notifications.service';
 import {
   encryptedDeks,
@@ -45,8 +47,26 @@ export class TrustedContactsService {
     private readonly config: ApiConfigService,
     private readonly pushNotifications: PushNotificationsService,
     private readonly entitlements: EntitlementsService,
+    private readonly planAccess: PlanAccessService,
   ) {
     this.invitationBaseUrl = this.config.get('INVITATION_BASE_URL');
+  }
+
+  /**
+   * Refuse a request for one contact of a deleted plan.
+   *
+   * These routes aren't behind PlanAccessGuard; RLS keeps them to the plan's
+   * owner (and a contact's own row), and RLS doesn't hide a deleted plan. A
+   * deleted plan's contacts stay stored for a restore, but read as not there.
+   *
+   * @param planId - the plan in the route
+   * @throws NotFoundException ('Trusted contact not found', the answer for
+   *   an unknown plan or contact) when the plan is deleted
+   */
+  private async assertContactPlanNotDeleted(planId: string): Promise<void> {
+    if (await this.planAccess.isPlanDeleted(planId)) {
+      throw new NotFoundException('Trusted contact not found');
+    }
   }
 
   /**
@@ -60,6 +80,10 @@ export class TrustedContactsService {
    *   on this plan
    * @throws EntitlementException (quota_exceeded, feature 'trusted_contacts')
    *   when the plan has no free slot
+   * @throws NotFoundException ('Plan not found') unless the plan is the
+   *   caller's own and live. A deleted plan, a plan that doesn't exist and
+   *   someone else's plan all get this one answer, so it tells a stranger
+   *   nothing about a plan id.
    */
   async create(
     planId: string,
@@ -68,6 +92,23 @@ export class TrustedContactsService {
     // Step 1: save the contact, in one transaction.
     const saved = await this.db.rls(async (tx) => {
       const { deks: deksData, ...contactFields } = dto;
+
+      // Only the owner of a live plan gets past here. Decided before
+      // anything is locked, counted or written, and by this transaction
+      // alone, so every other caller gets the same answer.
+      const [ownLivePlan] = await tx
+        .select({ id: plans.id })
+        .from(plans)
+        .where(
+          and(
+            eq(plans.id, planId),
+            eq(plans.userId, sql`current_setting('app.user_id', true)`),
+            planIsLive(),
+          ),
+        );
+      if (!ownLivePlan) {
+        throw new NotFoundException('Plan not found');
+      }
 
       // One invitation at a time per plan, until this transaction ends.
       await this.lockPlanContacts(tx, planId);
@@ -139,7 +180,8 @@ export class TrustedContactsService {
         trustedContact = inserted;
       }
 
-      // Get plan owner information for the email
+      // Get plan owner information for the email. A plan deleted since the
+      // check at the top isn't found, and the invitation is rolled back.
       const [plan] = await tx
         .select({
           ownerId: plans.userId,
@@ -151,7 +193,7 @@ export class TrustedContactsService {
         })
         .from(plans)
         .innerJoin(users, eq(plans.userId, users.id))
-        .where(eq(plans.id, planId));
+        .where(and(eq(plans.id, planId), planIsLive()));
 
       if (!plan) {
         throw new NotFoundException('Plan not found');
@@ -232,8 +274,13 @@ export class TrustedContactsService {
 
   /**
    * Get all trusted contacts for a plan, with dekShared status.
+   * Empty for a deleted plan, as for an unknown one.
    */
   async findAll(planId: string) {
+    if (await this.planAccess.isPlanDeleted(planId)) {
+      return [];
+    }
+
     return this.db.rls(async (tx) => {
       const contacts = await tx
         .select()
@@ -267,6 +314,8 @@ export class TrustedContactsService {
    * Get a specific trusted contact, with dekShared status.
    */
   async findOne(id: string, planId: string) {
+    await this.assertContactPlanNotDeleted(planId);
+
     return this.db.rls(async (tx) => {
       const [trustedContact] = await tx
         .select()
@@ -308,6 +357,8 @@ export class TrustedContactsService {
     planId: string,
     dto: UpdateTrustedContactDto,
   ): Promise<TrustedContact> {
+    await this.assertContactPlanNotDeleted(planId);
+
     return this.db.rls(async (tx) => {
       const [updated] = await tx
         .update(trustedContacts)
@@ -337,6 +388,8 @@ export class TrustedContactsService {
    * Revoke access (soft delete - sets status to revoked_by_owner)
    */
   async revoke(id: string, planId: string): Promise<void> {
+    await this.assertContactPlanNotDeleted(planId);
+
     return this.db.rls(async (tx) => {
       const [trustedContact] = await tx
         .select()
@@ -380,6 +433,8 @@ export class TrustedContactsService {
    * Permanently delete a trusted contact and its associated DEK copies
    */
   async delete(id: string, planId: string): Promise<void> {
+    await this.assertContactPlanNotDeleted(planId);
+
     return this.db.rls(async (tx) => {
       const [trustedContact] = await tx
         .select()
@@ -422,6 +477,8 @@ export class TrustedContactsService {
    * Resend invitation email
    */
   async resendInvitation(id: string, planId: string): Promise<void> {
+    await this.assertContactPlanNotDeleted(planId);
+
     return this.db.rls(async (tx) => {
       const [trustedContact] = await tx
         .select()
@@ -452,7 +509,7 @@ export class TrustedContactsService {
         })
         .from(plans)
         .innerJoin(users, eq(plans.userId, users.id))
-        .where(eq(plans.id, planId));
+        .where(and(eq(plans.id, planId), planIsLive()));
 
       if (!plan) {
         throw new NotFoundException('Plan not found');

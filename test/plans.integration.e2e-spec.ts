@@ -43,6 +43,7 @@ import {
   QuotaFeature,
 } from '../src/entitlements/entitlements.types';
 import { ApiClsService } from '../src/lib/api-cls.service';
+import { PlanAccessService } from '../src/plan-access/plan-access.service';
 import { createPlanSchema } from '../src/plans/dto/create-plan.dto';
 import { updatePlanSchema } from '../src/plans/dto/update-plan.dto';
 import { PlansService } from '../src/plans/plans.service';
@@ -363,7 +364,15 @@ describeIfEnv('Multi-plan integration', () => {
     appDb = db;
     entitlements = new EntitlementsService(db, apiCls);
     entitlementsGuard = new EntitlementsGuard(new Reflector(), entitlements);
-    plansService = new PlansService(db, apiCls, entitlements);
+    // Deleting and restoring a plan (the only calls that send email) have
+    // their own suite: test/plan-delete.integration.e2e-spec.ts.
+    plansService = new PlansService(
+      db,
+      apiCls,
+      entitlements,
+      {} as unknown as EmailService,
+    );
+    const planAccess = new PlanAccessService(db, apiCls);
     // Only key registration is used here, which needs no KMS, email or push.
     encryptionService = new EncryptionService(
       db,
@@ -371,6 +380,7 @@ describeIfEnv('Multi-plan integration', () => {
       {} as unknown as ConstructorParameters<typeof EncryptionService>[2],
       {} as unknown as EmailService,
       {} as unknown as PushNotificationsService,
+      planAccess,
     );
 
     // The real service against the real database. Only the outside world is
@@ -388,6 +398,7 @@ describeIfEnv('Multi-plan integration', () => {
         sendToUser: () => Promise.resolve(),
       } as unknown as PushNotificationsService,
       entitlements,
+      planAccess,
     );
   });
 
@@ -927,10 +938,11 @@ describeIfEnv('Multi-plan integration', () => {
 
       // The guard learns nothing about the other user's plan...
       await expect(passInviteGuard(linda.id)).resolves.toBe(true);
-      // ...and RLS keeps the invitation itself from being stored.
-      await expect(invite(linda.id, 'dana@example.com')).rejects.toMatchObject({
-        cause: { message: expect.stringContaining('row-level security') },
-      });
+      // ...and the invitation is refused like one for a plan that doesn't
+      // exist, with nothing stored.
+      await expect(invite(linda.id, 'dana@example.com')).rejects.toThrow(
+        new NotFoundException('Plan not found'),
+      );
       expect(await slotsUsedOn(linda.id)).toBe(3);
     });
   });

@@ -69,8 +69,11 @@ export class WishesController {
    * Requires: wishes pillar view access (class-level)
    */
   @Get(':id')
-  findOne(@Param('id', ParseUUIDPipe) id: string) {
-    return this.wishesService.findOne(id);
+  findOne(
+    @Param('planId', ParseUUIDPipe) planId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.wishesService.findOne(planId, id);
   }
 
   /**
@@ -84,10 +87,11 @@ export class WishesController {
   @RequiresPillar('wishes')
   @RequiresAccessLevel('full_edit')
   update(
+    @Param('planId', ParseUUIDPipe) planId: string,
     @Param('id', ParseUUIDPipe) id: string,
     @Body() updateWishDto: UpdateWishDto,
   ) {
-    return this.wishesService.update(id, updateWishDto);
+    return this.wishesService.update(planId, id, updateWishDto);
   }
 
   /**
@@ -100,7 +104,10 @@ export class WishesController {
   @Delete(':id')
   @RequiresPillar('wishes')
   @RequiresAccessLevel('full_edit')
-  remove(@Param('id', ParseUUIDPipe) id: string) {
-    return this.wishesService.remove(id);
+  remove(
+    @Param('planId', ParseUUIDPipe) planId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.wishesService.remove(planId, id);
   }
 }

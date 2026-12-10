@@ -47,6 +47,19 @@ describe('captureLoggedError', () => {
     expect(events[0].tags?.logger).toBe('EmailService');
   });
 
+  it('sends the fields of a structured log line with the exception', async () => {
+    captureLoggedError({ msg: 'deleted_plan_purge_failed', planId: 'plan-1' }, [
+      new Error('storage is down'),
+      'PlanPurgeService',
+    ]);
+    await Sentry.flush();
+
+    expect(events).toHaveLength(1);
+    expect(events[0].exception?.values?.[0].value).toBe('storage is down');
+    expect(events[0].extra?.log_message).toBe('deleted_plan_purge_failed');
+    expect(events[0].extra?.planId).toBe('plan-1');
+  });
+
   it('sends a message-only error as an error-level message', async () => {
     captureLoggedError('User deleted webhook received without ID', [
       undefined,

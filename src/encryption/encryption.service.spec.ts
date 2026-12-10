@@ -1,4 +1,6 @@
 import { Test, TestingModule } from '@nestjs/testing';
+import { SQL } from 'drizzle-orm';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import {
   NotFoundException,
   BadRequestException,
@@ -9,12 +11,14 @@ import { EncryptionService } from './encryption.service';
 import { DbService } from '../db/db.service';
 import { ApiClsService } from '../lib/api-cls.service';
 import { EmailService } from '../email/email.service';
+import { PlanAccessService } from '../plan-access/plan-access.service';
 import { PushNotificationsService } from '../push-notifications/push-notifications.service';
 import { KmsService } from './kms.service';
 import { SetupEncryptionDto } from './dto/setup-encryption.dto';
 import { EnableEscrowDto } from './dto/enable-escrow.dto';
 import { StoreEncryptedDekDto } from './dto/store-encrypted-dek.dto';
 import { InitiateRecoveryDto } from './dto/initiate-recovery.dto';
+import { RotateDeksDto } from './dto/rotate-deks.dto';
 
 /** Helper: creates a chainable mock that resolves to `result` at the terminal method. */
 function mockSelectChain(result: unknown[]) {
@@ -64,6 +68,25 @@ const isUserKeyLock = (query: unknown): boolean =>
   /FROM users WHERE id = .*FOR NO KEY UPDATE/.test(sqlText(query)) &&
   sqlStringParams(query).join() === 'user-123';
 
+/**
+ * Helper: a select that locks the rows it reads, `.where().for()`.
+ *
+ * @param result the rows it answers
+ * @returns the select chain, with `where` and `lock` (the `.for()` call) to
+ *   assert on
+ */
+function mockLockingSelect(result: unknown[]) {
+  const lock = jest.fn((strength: string) => {
+    void strength;
+    return Promise.resolve(result);
+  });
+  const where = jest.fn((condition: SQL) => {
+    void condition;
+    return { for: lock };
+  });
+  return { from: jest.fn().mockReturnValue({ where }), where, lock };
+}
+
 /** Helper: flushes pending microtasks (fire-and-forget promises). */
 function flushPromises() {
   return new Promise((resolve) => process.nextTick(resolve));
@@ -99,6 +122,11 @@ describe('EncryptionService', () => {
     sendToUser: jest.fn(),
   };
 
+  // Default: the plan in the request is not deleted.
+  const mockPlanAccessService = {
+    isPlanDeleted: jest.fn().mockResolvedValue(false),
+  };
+
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -111,6 +139,7 @@ describe('EncryptionService', () => {
           provide: PushNotificationsService,
           useValue: mockPushNotificationsService,
         },
+        { provide: PlanAccessService, useValue: mockPlanAccessService },
       ],
     }).compile();
 
@@ -913,7 +942,7 @@ describe('EncryptionService', () => {
 
       // enableEscrow makes two db.rls calls:
       // 1st: plan ownership check
-      // 2nd: DEK insert
+      // 2nd: the same check again, then the DEK insert
       mockDbService.rls
         .mockImplementationOnce(async (cb) => {
           const tx = {
@@ -925,6 +954,9 @@ describe('EncryptionService', () => {
         })
         .mockImplementationOnce(async (cb) => {
           const tx = {
+            select: jest
+              .fn()
+              .mockReturnValue(mockSelectChain([{ id: 'plan-123' }])),
             insert: jest.fn().mockReturnValue({
               values: jest.fn().mockReturnValue({
                 onConflictDoUpdate: jest.fn().mockReturnValue({
@@ -972,6 +1004,36 @@ describe('EncryptionService', () => {
       // KMS should NOT be called when plan ownership fails
       expect(mockKmsService.decryptDek).not.toHaveBeenCalled();
     });
+
+    it('should store nothing and send no email when the plan is deleted during the KMS call', async () => {
+      mockKmsService.decryptDek.mockResolvedValue(Buffer.from('plaintext-dek'));
+      const insert = jest.fn();
+      const secondCheck = jest.fn().mockReturnValue(mockSelectChain([]));
+      mockDbService.rls
+        // Before the KMS call the plan is live.
+        .mockImplementationOnce(async (cb) =>
+          cb({
+            select: jest
+              .fn()
+              .mockReturnValue(mockSelectChain([{ id: 'plan-123' }])),
+          }),
+        )
+        // In the transaction that writes, it no longer is.
+        .mockImplementationOnce(async (cb) =>
+          cb({ select: secondCheck, insert }),
+        );
+
+      await expect(service.enableEscrow(dto)).rejects.toThrow(
+        new NotFoundException('Plan not found'),
+      );
+
+      expect(mockKmsService.decryptDek).toHaveBeenCalledTimes(1);
+      expect(secondCheck).toHaveBeenCalledTimes(1);
+      expect(insert).not.toHaveBeenCalled();
+      expect(
+        mockEmailService.sendEscrowEnabledNotification,
+      ).not.toHaveBeenCalled();
+    });
   });
 
   // =========================================================================
@@ -1004,7 +1066,7 @@ describe('EncryptionService', () => {
           // Call 2: trusted contact check → found
           select: jest
             .fn()
-            .mockReturnValueOnce(mockSelectChain([{ id: 'plan-1' }]))
+            .mockReturnValueOnce(mockLockingSelect([{ id: 'plan-1' }]))
             .mockReturnValueOnce({
               from: jest.fn().mockReturnValue({
                 where: jest.fn().mockReturnValue({
@@ -1068,12 +1130,11 @@ describe('EncryptionService', () => {
         keyVersion: 1,
       };
 
+      const planLookup = mockLockingSelect([{ id: 'plan-1' }]);
       mockDbService.rls.mockImplementation(async (cb) => {
         const tx = {
           // Only plan ownership check (no contact check for own device DEK)
-          select: jest
-            .fn()
-            .mockReturnValue(mockSelectChain([{ id: 'plan-1' }])),
+          select: jest.fn().mockReturnValue(planLookup),
           insert: jest.fn().mockReturnValue({
             values: jest.fn().mockReturnValue({
               onConflictDoUpdate: jest.fn().mockReturnValue({
@@ -1088,6 +1149,9 @@ describe('EncryptionService', () => {
       await service.storeEncryptedDek(dto);
 
       expect(mockPushNotificationsService.sendToUser).not.toHaveBeenCalled();
+      // The plan's row is held until the copy is written, so the plan
+      // can't be deleted in between.
+      expect(planLookup.lock).toHaveBeenCalledWith('share');
     });
 
     it('should throw NotFoundException if plan not owned', async () => {
@@ -1101,7 +1165,7 @@ describe('EncryptionService', () => {
 
       mockDbService.rls.mockImplementation(async (cb) => {
         const tx = {
-          select: jest.fn().mockReturnValue(mockSelectChain([])),
+          select: jest.fn().mockReturnValue(mockLockingSelect([])),
         };
         return cb(tx);
       });
@@ -1276,6 +1340,7 @@ describe('EncryptionService', () => {
           )
           .mockImplementationOnce(async (cb) =>
             cb({
+              select: jest.fn().mockReturnValue(mockSelectChain([plan])),
               insert: jest.fn().mockReturnValue({
                 values: jest.fn().mockReturnValue({
                   onConflictDoUpdate: jest.fn().mockReturnValue({
@@ -1370,6 +1435,10 @@ describe('EncryptionService', () => {
       it('throws NotFoundException when escrow is not enabled', async () => {
         mockDbService.rls.mockImplementationOnce(async (cb) =>
           cb({
+            // The live-plan check finds the plan.
+            select: jest
+              .fn()
+              .mockReturnValue(mockSelectChain([{ id: 'plan-123' }])),
             delete: jest.fn().mockReturnValue({
               where: jest.fn().mockReturnValue({
                 returning: jest.fn().mockResolvedValue([]),
@@ -1381,6 +1450,28 @@ describe('EncryptionService', () => {
         await expect(service.revokeEscrow('plan-123')).rejects.toThrow(
           NotFoundException,
         );
+        expect(
+          mockEmailService.sendEscrowRevokedNotification,
+        ).not.toHaveBeenCalled();
+      });
+
+      it('answers "not enabled" for a deleted plan and keeps its escrow copy', async () => {
+        const deleteCopies = jest.fn();
+        const insertEvent = jest.fn();
+        mockDbService.rls.mockImplementationOnce(async (cb) =>
+          cb({
+            // The live-plan check finds nothing: the plan is deleted.
+            select: jest.fn().mockReturnValue(mockSelectChain([])),
+            delete: deleteCopies,
+            insert: insertEvent,
+          }),
+        );
+
+        await expect(service.revokeEscrow('plan-123')).rejects.toThrow(
+          'No escrow DEK found for this plan. Escrow not enabled.',
+        );
+        expect(deleteCopies).not.toHaveBeenCalled();
+        expect(insertEvent).not.toHaveBeenCalled();
         expect(
           mockEmailService.sendEscrowRevokedNotification,
         ).not.toHaveBeenCalled();
@@ -1403,12 +1494,14 @@ describe('EncryptionService', () => {
       ) {
         mockKmsService.decryptDek.mockResolvedValue(Buffer.from('dek'));
         mockDbService.rls
-          // 1st: log initiation, fetch the escrow DEK, then the plan's name
+          // 1st: check the plan is live, log initiation, fetch the escrow
+          // DEK, then the plan's name
           .mockImplementationOnce(async (cb) =>
             cb({
               insert: jest.fn().mockReturnValue({ values: jest.fn() }),
               select: jest
                 .fn()
+                .mockReturnValueOnce(mockSelectChain([{ id: 'plan-123' }]))
                 .mockReturnValueOnce(
                   mockSelectChain([{ id: 'dek-1', encryptedDek: 'ZGVr' }]),
                 )
@@ -1467,6 +1560,27 @@ describe('EncryptionService', () => {
           expect.objectContaining({ planSubjectName: 'Linda' }),
         );
       });
+
+      it('answers "not enabled" for a deleted plan without asking KMS', async () => {
+        const insertEvent = jest.fn();
+        mockKmsService.decryptDek.mockClear();
+        mockDbService.rls.mockImplementationOnce(async (cb) =>
+          cb({
+            // The live-plan check finds nothing: the plan is deleted.
+            select: jest.fn().mockReturnValue(mockSelectChain([])),
+            insert: insertEvent,
+          }),
+        );
+
+        await expect(service.initiateRecovery(dto)).rejects.toThrow(
+          'No escrow DEK found. Escrow not enabled.',
+        );
+        expect(insertEvent).not.toHaveBeenCalled();
+        expect(mockKmsService.decryptDek).not.toHaveBeenCalled();
+        expect(
+          mockEmailService.sendRecoveryNotification,
+        ).not.toHaveBeenCalled();
+      });
     });
 
     describe('storeEncryptedDek', () => {
@@ -1490,7 +1604,7 @@ describe('EncryptionService', () => {
         const select = jest
           .fn()
           // Call 1: plan ownership check. Call 2: trusted contact check.
-          .mockReturnValueOnce(mockSelectChain([plan]))
+          .mockReturnValueOnce(mockLockingSelect([plan]))
           .mockReturnValueOnce({
             from: jest.fn().mockReturnValue({
               where: jest.fn().mockReturnValue({
@@ -1572,6 +1686,564 @@ describe('EncryptionService', () => {
 
         expect(planColumns).not.toHaveProperty('forCalledName');
         expect(planColumns).not.toHaveProperty('forEmail');
+      });
+    });
+  });
+
+  // =========================================================================
+  // Key copies of a deleted plan
+  // =========================================================================
+
+  // Against a real database, for the owner and a trusted contact:
+  // test/plan-delete.integration.e2e-spec.ts.
+  describe('key copies of a deleted plan', () => {
+    afterEach(() => {
+      mockPlanAccessService.isPlanDeleted.mockReset().mockResolvedValue(false);
+    });
+
+    it('hands the recipient no copy, without reading any', async () => {
+      mockPlanAccessService.isPlanDeleted.mockResolvedValue(true);
+
+      await expect(
+        service.getMyEncryptedDeks('owner-1', 'plan-123'),
+      ).resolves.toEqual([]);
+
+      expect(mockPlanAccessService.isPlanDeleted).toHaveBeenCalledWith(
+        'plan-123',
+      );
+      expect(mockDbService.rls).not.toHaveBeenCalled();
+    });
+
+    it('still hands the recipient their copies of a live plan', async () => {
+      const copies = [{ id: 'dek-1' }];
+      const where = jest.fn().mockResolvedValue(copies);
+      mockDbService.rls.mockImplementation(async (cb) =>
+        cb({
+          select: jest.fn().mockReturnThis(),
+          from: jest.fn().mockReturnThis(),
+          where,
+        }),
+      );
+
+      await expect(
+        service.getMyEncryptedDeks('owner-1', 'plan-123'),
+      ).resolves.toBe(copies);
+    });
+
+    it('lists the owner only the copies of live plans', async () => {
+      const where = jest.fn((condition: SQL) => {
+        void condition;
+        return Promise.resolve([{ dek: { id: 'dek-1' } }]);
+      });
+      mockDbService.rls.mockImplementation(async (cb) =>
+        cb({
+          select: jest.fn().mockReturnThis(),
+          from: jest.fn().mockReturnThis(),
+          innerJoin: jest.fn().mockReturnThis(),
+          where,
+        }),
+      );
+
+      await expect(service.getEncryptedDeksForOwner()).resolves.toEqual([
+        { id: 'dek-1' },
+      ]);
+
+      expect(new PgDialect().sqlToQuery(where.mock.calls[0][0]).sql).toBe(
+        '("encrypted_deks"."owner_id" = $1 and "plans"."deleted_at" is null)',
+      );
+    });
+
+    it.each([
+      ['a device copy', 'device', true],
+      ['a contact copy', 'contact', true],
+      ['an escrow copy', 'escrow', true],
+      [
+        'a recovery copy once the plan can no longer be restored',
+        'recovery',
+        false,
+      ],
+    ])(
+      'refuses to delete %s, so a restore brings the plan back with its keys',
+      async (_name, dekType, isRestorable) => {
+        const deleteFrom = jest.fn();
+        const insert = jest.fn();
+        // The user's own deleted plan is found.
+        const planLookup = mockLockingSelect([
+          { id: 'plan-123', deletedAt: new Date(), isRestorable },
+        ]);
+        mockDbService.rls.mockImplementation(async (cb) =>
+          cb({
+            select: jest.fn().mockReturnValue(planLookup),
+            delete: deleteFrom,
+            insert,
+          }),
+        );
+
+        await expect(service.deleteDeks('plan-123', dekType)).rejects.toThrow(
+          new NotFoundException('Plan not found'),
+        );
+
+        expect(deleteFrom).not.toHaveBeenCalled();
+        expect(insert).not.toHaveBeenCalled();
+      },
+    );
+
+    it('deletes the recovery copies of a deleted plan that can still be restored', async () => {
+      // The user's own deleted plan, still in its recovery window.
+      const planLookup = mockLockingSelect([
+        { id: 'plan-123', deletedAt: new Date(), isRestorable: true },
+      ]);
+      const select = jest.fn().mockReturnValue(planLookup);
+      const deleteWhere = jest.fn((condition: SQL) => {
+        void condition;
+        return Promise.resolve(undefined);
+      });
+      const eventValues = jest.fn().mockResolvedValue(undefined);
+      mockDbService.rls.mockImplementation(async (cb) =>
+        cb({
+          select,
+          delete: jest.fn().mockReturnValue({ where: deleteWhere }),
+          insert: jest.fn().mockReturnValue({ values: eventValues }),
+        }),
+      );
+
+      await expect(service.deleteDeks('plan-123', 'recovery')).resolves.toEqual(
+        { deleted: true },
+      );
+
+      // The plan row stays locked until the copies are gone, so the purge
+      // job can't remove the plan in between.
+      expect(planLookup.lock).toHaveBeenCalledWith('share');
+      // Whether the plan can be restored is asked of the database clock.
+      const selected = select.mock.calls[0][0] as { isRestorable: SQL };
+      expect(new PgDialect().sqlToQuery(selected.isRestorable).sql).toContain(
+        'clock_timestamp()',
+      );
+      // Only the owner's recovery copies of that plan go.
+      const removed = new PgDialect().sqlToQuery(deleteWhere.mock.calls[0][0]);
+      expect(removed.sql).toBe(
+        '("encrypted_deks"."owner_id" = $1 and "encrypted_deks"."plan_id" = $2 and "encrypted_deks"."dek_type" = $3)',
+      );
+      expect(removed.params).toEqual(['user-123', 'plan-123', 'recovery']);
+      expect(eventValues).toHaveBeenCalledWith(
+        expect.objectContaining({
+          userId: 'user-123',
+          eventType: 'recovery_key_deregistered',
+        }),
+      );
+    });
+
+    it.each([
+      [
+        'a live plan',
+        [{ id: 'plan-123', deletedAt: null, isRestorable: false }],
+      ],
+      ['a plan that is not the caller’s to see', []],
+    ])('still runs the delete for %s', async (_name, planRows) => {
+      const planLookup = mockLockingSelect(planRows);
+      const deleteWhere = jest.fn().mockResolvedValue(undefined);
+      mockDbService.rls.mockImplementation(async (cb) =>
+        cb({
+          select: jest.fn().mockReturnValue(planLookup),
+          delete: jest.fn().mockReturnValue({ where: deleteWhere }),
+        }),
+      );
+
+      await expect(service.deleteDeks('plan-123', 'device')).resolves.toEqual({
+        deleted: true,
+      });
+
+      // A live plan's row is held until the copies are gone, so the plan
+      // can't be deleted in between.
+      expect(planLookup.lock).toHaveBeenCalledWith('share');
+      expect(deleteWhere).toHaveBeenCalledTimes(1);
+    });
+
+    describe('replacing recovery copies while the plan is deleted', () => {
+      const newRecoveryCopy: RotateDeksDto = {
+        planId: 'plan-123',
+        newDeks: [
+          {
+            recipientId: 'user-123',
+            dekType: 'recovery',
+            encryptedDek: 'wrapped-for-the-new-document',
+            keyVersion: 2,
+          },
+        ],
+      };
+
+      /**
+       * A transaction for rotateDeks on a plan that isn't live.
+       *
+       * @param deletedPlanRows what the lookup of the caller's own deleted
+       *   plan answers
+       * @param activeDeviceKeyRows what the lookup of the owner's active
+       *   device key at a copy's key version answers
+       * @returns the mocks to assert on
+       */
+      function mockRotateOnDeletedPlan(
+        deletedPlanRows: unknown[],
+        activeDeviceKeyRows: unknown[] = [{ id: 'key-2' }],
+      ) {
+        const livePlanLookup = mockLockingSelect([]);
+        const deletedPlanLookup = mockLockingSelect(deletedPlanRows);
+        const deletedPlanWhere = deletedPlanLookup.where;
+        const activeDeviceKeyWhere = jest.fn((condition: SQL) => {
+          void condition;
+          return Promise.resolve(activeDeviceKeyRows);
+        });
+        const select = jest
+          .fn()
+          // Call 1: the live plan lookup finds nothing.
+          .mockReturnValueOnce(livePlanLookup)
+          // Call 2: the caller's own deleted plan.
+          .mockReturnValueOnce(deletedPlanLookup)
+          // Call 3: the owner's active device key at that key version.
+          .mockReturnValueOnce({
+            from: jest.fn().mockReturnValue({ where: activeDeviceKeyWhere }),
+          })
+          // Call 4: the check every rotation makes, an active key of the
+          // recipient's at that version.
+          .mockReturnValue(mockSelectRows([{ id: 'key-2' }]));
+        const deleteWhere = jest.fn((condition: SQL) => {
+          void condition;
+          return Promise.resolve(undefined);
+        });
+        const inserted = [{ id: 'dek-new' }];
+        const copyValues = jest.fn().mockReturnValue({
+          returning: jest.fn().mockResolvedValue(inserted),
+        });
+        const eventValues = jest.fn().mockResolvedValue(undefined);
+        const insert = jest
+          .fn()
+          // The copies, then the recovery events.
+          .mockReturnValueOnce({ values: copyValues })
+          .mockReturnValueOnce({ values: eventValues });
+        mockDbService.rls.mockImplementation(async (cb) =>
+          cb({
+            select,
+            delete: jest.fn().mockReturnValue({ where: deleteWhere }),
+            insert,
+          }),
+        );
+        return {
+          select,
+          livePlanLookup,
+          deletedPlanLookup,
+          deletedPlanWhere,
+          activeDeviceKeyWhere,
+          deleteWhere,
+          insert,
+          inserted,
+          copyValues,
+          eventValues,
+        };
+      }
+
+      it('replaces the owner’s recovery copies on their plan in its recovery window', async () => {
+        const tx = mockRotateOnDeletedPlan([{ id: 'plan-123' }]);
+
+        await expect(service.rotateDeks(newRecoveryCopy)).resolves.toBe(
+          tx.inserted,
+        );
+
+        // Found as the caller's own plan, deleted and still restorable.
+        const lookup = new PgDialect().sqlToQuery(
+          tx.deletedPlanWhere.mock.calls[0][0],
+        );
+        expect(lookup.sql).toContain('"plans"."id" = $1');
+        expect(lookup.sql).toContain('"plans"."user_id" = $2');
+        expect(lookup.sql).toContain('"plans"."deleted_at" IS NOT NULL');
+        expect(lookup.sql).toContain('clock_timestamp()');
+        expect(lookup.params.slice(0, 2)).toEqual(['plan-123', 'user-123']);
+        // Both lookups hold the plan row until the copies are replaced: a
+        // delete or the purge job can't come in between.
+        expect(tx.livePlanLookup.lock).toHaveBeenCalledWith('share');
+        expect(tx.deletedPlanLookup.lock).toHaveBeenCalledWith('share');
+        // Only recovery copies are removed: device, contact and escrow
+        // copies stay as they were.
+        const removed = new PgDialect().sqlToQuery(
+          tx.deleteWhere.mock.calls[0][0],
+        );
+        expect(removed.sql).toBe(
+          '("encrypted_deks"."owner_id" = $1 and "encrypted_deks"."plan_id" = $2 and "encrypted_deks"."dek_type" in ($3) and "encrypted_deks"."dek_type" <> $4)',
+        );
+        expect(removed.params).toEqual([
+          'user-123',
+          'plan-123',
+          'recovery',
+          'escrow',
+        ]);
+        expect(tx.copyValues).toHaveBeenCalledWith([
+          {
+            planId: 'plan-123',
+            ownerId: 'user-123',
+            recipientId: 'user-123',
+            dekType: 'recovery',
+            encryptedDek: 'wrapped-for-the-new-document',
+            keyVersion: 2,
+          },
+        ]);
+        expect(tx.eventValues).toHaveBeenCalledWith([
+          expect.objectContaining({ eventType: 'recovery_key_deregistered' }),
+          expect.objectContaining({ eventType: 'recovery_key_registered' }),
+        ]);
+      });
+
+      it('takes a recovery copy only for one of the owner’s active device keys', async () => {
+        const tx = mockRotateOnDeletedPlan([{ id: 'plan-123' }], []);
+
+        await expect(service.rotateDeks(newRecoveryCopy)).rejects.toThrow(
+          new BadRequestException(
+            'No active device key of yours has that key version',
+          ),
+        );
+
+        const lookup = new PgDialect().sqlToQuery(
+          tx.activeDeviceKeyWhere.mock.calls[0][0],
+        );
+        expect(lookup.sql).toBe(
+          '("user_keys"."user_id" = $1 and "user_keys"."key_version" = $2 and "user_keys"."key_type" = $3 and "user_keys"."is_active" = $4)',
+        );
+        expect(lookup.params).toEqual(['user-123', 2, 'device', true]);
+        expect(tx.deleteWhere).not.toHaveBeenCalled();
+        expect(tx.insert).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        ['a device copy', { dekType: 'device' as const }],
+        ['a contact copy', { dekType: 'contact' as const }],
+        ['a recovery copy for someone else', { recipientId: 'contact-user' }],
+      ])(
+        'refuses %s like a plan that does not exist, without looking further',
+        async (_name, change) => {
+          const tx = mockRotateOnDeletedPlan([{ id: 'plan-123' }]);
+
+          await expect(
+            service.rotateDeks({
+              planId: 'plan-123',
+              // A recovery copy alongside doesn't make the rest acceptable.
+              newDeks: [
+                ...newRecoveryCopy.newDeks,
+                { ...newRecoveryCopy.newDeks[0], ...change },
+              ],
+            }),
+          ).rejects.toThrow(new NotFoundException('Plan not found'));
+
+          // Only the live plan lookup ran.
+          expect(tx.select).toHaveBeenCalledTimes(1);
+          expect(tx.deleteWhere).not.toHaveBeenCalled();
+          expect(tx.insert).not.toHaveBeenCalled();
+        },
+      );
+
+      it('answers not-found when the plan is not the caller’s, is unknown, or is past its window', async () => {
+        const tx = mockRotateOnDeletedPlan([]);
+
+        await expect(service.rotateDeks(newRecoveryCopy)).rejects.toThrow(
+          new NotFoundException('Plan not found'),
+        );
+
+        expect(tx.deleteWhere).not.toHaveBeenCalled();
+        expect(tx.insert).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('adding a copy while the plan is deleted', () => {
+      const ownDeviceCopy: StoreEncryptedDekDto = {
+        planId: 'plan-123',
+        recipientId: 'user-123',
+        dekType: 'device',
+        encryptedDek: 'wrapped-for-the-new-device',
+        keyVersion: 2,
+      };
+
+      /**
+       * A transaction for storeEncryptedDek on a plan that isn't live.
+       *
+       * @param deletedPlanRows what the second lookup answers: the caller's own
+       *   plan, deleted and restorable or just restored
+       * @param insertedRows what the insert returns: empty when a copy for
+       *   that key was already stored
+       * @param activeDeviceKeyRows what the lookup of the owner's active
+       *   device key at the copy's key version answers
+       * @returns the mocks to assert on
+       */
+      function mockStoreOnDeletedPlan(
+        deletedPlanRows: unknown[],
+        insertedRows: unknown[] = [],
+        activeDeviceKeyRows: unknown[] = [{ id: 'key-2' }],
+      ) {
+        const deletedPlanLock = jest.fn((strength: string) => {
+          void strength;
+          return Promise.resolve(deletedPlanRows);
+        });
+        const deletedPlanWhere = jest.fn((condition: SQL) => {
+          void condition;
+          return { for: deletedPlanLock };
+        });
+        const livePlanLookup = mockLockingSelect([]);
+        const activeDeviceKeyWhere = jest.fn((condition: SQL) => {
+          void condition;
+          return Promise.resolve(activeDeviceKeyRows);
+        });
+        const select = jest
+          .fn()
+          // Call 1: the live plan lookup finds nothing.
+          .mockReturnValueOnce(livePlanLookup)
+          // Call 2: the caller's own deleted plan.
+          .mockReturnValueOnce({
+            from: jest.fn().mockReturnValue({ where: deletedPlanWhere }),
+          })
+          // Call 3: the owner's active device key at that key version.
+          .mockReturnValueOnce({
+            from: jest.fn().mockReturnValue({ where: activeDeviceKeyWhere }),
+          });
+        const onConflictDoNothing = jest.fn().mockReturnValue({
+          returning: jest.fn().mockResolvedValue(insertedRows),
+        });
+        const onConflictDoUpdate = jest.fn();
+        const values = jest
+          .fn()
+          .mockReturnValue({ onConflictDoNothing, onConflictDoUpdate });
+        const insert = jest.fn().mockReturnValue({ values });
+        mockDbService.rls.mockImplementation(async (cb) =>
+          cb({ select, insert }),
+        );
+        return {
+          select,
+          livePlanLock: livePlanLookup.lock,
+          deletedPlanWhere,
+          deletedPlanLock,
+          activeDeviceKeyWhere,
+          insert,
+          values,
+          onConflictDoNothing,
+          onConflictDoUpdate,
+        };
+      }
+
+      it('adds the owner’s own device copy to their plan in its recovery window', async () => {
+        const added = { id: 'dek-new', ...ownDeviceCopy, ownerId: 'user-123' };
+        const tx = mockStoreOnDeletedPlan([{ id: 'plan-123' }], [added]);
+
+        await expect(service.storeEncryptedDek(ownDeviceCopy)).resolves.toBe(
+          added,
+        );
+
+        // Found as the caller's own plan: deleted and still restorable, or
+        // live again because a restore finished while the lookup waited.
+        const lookup = new PgDialect().sqlToQuery(
+          tx.deletedPlanWhere.mock.calls[0][0],
+        );
+        expect(lookup.sql).toContain('"plans"."id" = $1');
+        expect(lookup.sql).toContain('"plans"."user_id" = $2');
+        expect(lookup.sql).toMatch(
+          /\("plans"\."deleted_at" is null or .*"plans"\."deleted_at" IS NOT NULL/i,
+        );
+        expect(lookup.sql).toContain('clock_timestamp()');
+        expect(lookup.params.slice(0, 2)).toEqual(['plan-123', 'user-123']);
+        // Both lookups hold the plan's row until the copy is written: no
+        // delete, restore or purge of the plan can land in between.
+        expect(tx.livePlanLock).toHaveBeenCalledWith('share');
+        expect(tx.deletedPlanLock).toHaveBeenCalledWith('share');
+        expect(tx.values).toHaveBeenCalledWith({
+          planId: 'plan-123',
+          ownerId: 'user-123',
+          recipientId: 'user-123',
+          dekType: 'device',
+          encryptedDek: 'wrapped-for-the-new-device',
+          keyVersion: 2,
+        });
+        // Add only: a stored copy is never overwritten.
+        expect(tx.onConflictDoNothing).toHaveBeenCalledTimes(1);
+        expect(tx.onConflictDoUpdate).not.toHaveBeenCalled();
+      });
+
+      it('adds a recovery copy the same way', async () => {
+        const recoveryCopy = { ...ownDeviceCopy, dekType: 'recovery' as const };
+        const tx = mockStoreOnDeletedPlan([{ id: 'plan-123' }], [recoveryCopy]);
+
+        await expect(service.storeEncryptedDek(recoveryCopy)).resolves.toBe(
+          recoveryCopy,
+        );
+
+        expect(tx.values).toHaveBeenCalledWith(
+          expect.objectContaining({ dekType: 'recovery' }),
+        );
+      });
+
+      it.each(['device', 'recovery'] as const)(
+        'takes a %s copy only for one of the owner’s active device keys',
+        async (dekType) => {
+          const tx = mockStoreOnDeletedPlan([{ id: 'plan-123' }], [], []);
+
+          await expect(
+            service.storeEncryptedDek({ ...ownDeviceCopy, dekType }),
+          ).rejects.toThrow(
+            new BadRequestException(
+              'No active device key of yours has that key version',
+            ),
+          );
+
+          // Looked up as the caller's own key, of that version, device type
+          // and still active.
+          const lookup = new PgDialect().sqlToQuery(
+            tx.activeDeviceKeyWhere.mock.calls[0][0],
+          );
+          expect(lookup.sql).toBe(
+            '("user_keys"."user_id" = $1 and "user_keys"."key_version" = $2 and "user_keys"."key_type" = $3 and "user_keys"."is_active" = $4)',
+          );
+          expect(lookup.params).toEqual(['user-123', 2, 'device', true]);
+          expect(tx.insert).not.toHaveBeenCalled();
+        },
+      );
+
+      it('answers 409 and replaces nothing when a copy for that key is already stored', async () => {
+        const tx = mockStoreOnDeletedPlan([{ id: 'plan-123' }], []);
+
+        await expect(service.storeEncryptedDek(ownDeviceCopy)).rejects.toThrow(
+          new ConflictException(
+            'This plan already has a key copy for that key',
+          ),
+        );
+
+        expect(tx.onConflictDoUpdate).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        ['a contact copy', { dekType: 'contact' as const }],
+        [
+          'a contact copy for someone else',
+          { dekType: 'contact' as const, recipientId: 'contact-user' },
+        ],
+        ['a device copy for someone else', { recipientId: 'contact-user' }],
+      ])(
+        'refuses %s like a plan that does not exist, without looking further',
+        async (_name, change) => {
+          const tx = mockStoreOnDeletedPlan([{ id: 'plan-123' }]);
+
+          await expect(
+            service.storeEncryptedDek({ ...ownDeviceCopy, ...change }),
+          ).rejects.toThrow(new NotFoundException('Plan not found'));
+
+          // Only the live plan lookup ran.
+          expect(tx.select).toHaveBeenCalledTimes(1);
+          expect(tx.insert).not.toHaveBeenCalled();
+          expect(
+            mockPushNotificationsService.sendToUser,
+          ).not.toHaveBeenCalled();
+        },
+      );
+
+      it('answers not-found when the plan is not the caller’s, is unknown, or is past its window', async () => {
+        const tx = mockStoreOnDeletedPlan([]);
+
+        await expect(service.storeEncryptedDek(ownDeviceCopy)).rejects.toThrow(
+          new NotFoundException('Plan not found'),
+        );
+
+        expect(tx.insert).not.toHaveBeenCalled();
       });
     });
   });

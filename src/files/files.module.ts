@@ -6,6 +6,7 @@ import { R2Service } from './r2.service';
 @Module({
   providers: [FilesService, R2Service],
   controllers: [FilesController],
-  exports: [FilesService],
+  // R2Service is exported for the plan purge job (src/plans).
+  exports: [FilesService, R2Service],
 })
 export class FilesModule {}

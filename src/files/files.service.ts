@@ -14,6 +14,10 @@ import {
   EntitlementsService,
   PENDING_UPLOAD_RESERVATION_MS,
 } from '../entitlements/entitlements.service';
+import {
+  FileParentRef,
+  PlanAccessService,
+} from '../plan-access/plan-access.service';
 import { File, entries, files, messages, wishes } from '../schema';
 import {
   CompleteUploadDto,
@@ -68,7 +72,36 @@ export class FilesService {
     private readonly config: ApiConfigService,
     private readonly r2: R2Service,
     private readonly entitlements: EntitlementsService,
+    private readonly planAccess: PlanAccessService,
   ) {}
+
+  /**
+   * Whether a record named in a file route must read as not there because
+   * its plan is deleted.
+   *
+   * RLS doesn't hide a deleted plan's entries, wishes, messages or files from
+   * the plan's owner or trusted contacts, and file routes have no plan in
+   * their path for PlanAccessGuard to refuse. Every route method below asks
+   * this first and then answers exactly as it does for an unknown record.
+   *
+   * @param ref - the entry, wish, message or file named in the route
+   * @returns true when the record's plan is deleted
+   */
+  private isHiddenByDeletedPlan(ref: FileParentRef): Promise<boolean> {
+    return this.planAccess.isInDeletedPlan(ref);
+  }
+
+  /**
+   * Refuse a file whose plan is deleted, with the unknown-file answer.
+   *
+   * @param id - the file named in the route
+   * @throws NotFoundException when the file's plan is deleted
+   */
+  private async assertFileNotInDeletedPlan(id: string): Promise<void> {
+    if (await this.isHiddenByDeletedPlan({ type: 'file', id })) {
+      throw new NotFoundException(`File with id ${id} not found`);
+    }
+  }
 
   /**
    * Initiate an R2 file upload for an entry, wish, or message.
@@ -80,6 +113,11 @@ export class FilesService {
   ): Promise<UploadInitResult> {
     const multipartThreshold = this.config.get('MULTIPART_THRESHOLD_BYTES');
     const isMultipart = dto.sizeBytes > multipartThreshold;
+
+    // A deleted plan takes no uploads; answer as for an unknown parent.
+    if (await this.isHiddenByDeletedPlan(parent)) {
+      throw this.parentNotFound(parent);
+    }
 
     return this.db.rls(async (tx) => {
       // Verify parent exists and user has access (RLS will enforce ownership)
@@ -189,6 +227,17 @@ export class FilesService {
   }
 
   /**
+   * The error for a file route whose entry, wish or message must read as
+   * not there. Same text as `verifyParentExists` answers for an unknown one.
+   */
+  private parentNotFound(parent: FileParent): NotFoundException {
+    const label = { entry: 'Entry', wish: 'Wish', message: 'Message' }[
+      parent.type
+    ];
+    return new NotFoundException(`${label} with id ${parent.id} not found`);
+  }
+
+  /**
    * Verify that a parent (entry, wish, or message) exists.
    * RLS will enforce ownership.
    */
@@ -247,6 +296,8 @@ export class FilesService {
     dto: CompleteUploadDto,
   ): Promise<FileResponseDto> {
     let rejection: { error: HttpException; storageKey: string } | null = null;
+
+    await this.assertFileNotInDeletedPlan(fileId);
 
     const file = await this.db.rls(async (tx) => {
       const existingFile = await this.findOneWithPillarCheck(
@@ -377,9 +428,14 @@ export class FilesService {
   }
 
   /**
-   * List files for an entry.
+   * List files for an entry. The route method: empty for an entry in a
+   * deleted plan, as for an unknown one.
    */
   async findAllForEntry(entryId: string): Promise<File[]> {
+    if (await this.isHiddenByDeletedPlan({ type: 'entry', id: entryId })) {
+      return [];
+    }
+
     return this.db.rls(async (tx) => {
       return (await tx
         .select()
@@ -390,7 +446,10 @@ export class FilesService {
 
   /**
    * Find files for multiple entries (batch fetch).
-   * Used when including files in entry list responses.
+   * Used when including files in entry responses.
+   *
+   * Internal: makes no deleted-plan check of its own. Callers pass ids they
+   * read from a plan PlanAccessGuard already allowed.
    */
   async findByEntryIds(entryIds: string[]): Promise<File[]> {
     if (entryIds.length === 0) return [];
@@ -405,9 +464,14 @@ export class FilesService {
   }
 
   /**
-   * List files for a wish.
+   * List files for a wish. The route method: empty for a wish in a
+   * deleted plan, as for an unknown one.
    */
   async findAllForWish(wishId: string): Promise<File[]> {
+    if (await this.isHiddenByDeletedPlan({ type: 'wish', id: wishId })) {
+      return [];
+    }
+
     return this.db.rls(async (tx) => {
       return (await tx
         .select()
@@ -418,7 +482,10 @@ export class FilesService {
 
   /**
    * Find files for multiple wishes (batch fetch).
-   * Used when including files in wish list responses.
+   * Used when including files in wish responses.
+   *
+   * Internal: makes no deleted-plan check of its own. Callers pass ids they
+   * read from a plan PlanAccessGuard already allowed.
    */
   async findByWishIds(wishIds: string[]): Promise<File[]> {
     if (wishIds.length === 0) return [];
@@ -433,9 +500,14 @@ export class FilesService {
   }
 
   /**
-   * List files for a message.
+   * List files for a message. The route method: empty for a message in a
+   * deleted plan, as for an unknown one.
    */
   async findAllForMessage(messageId: string): Promise<File[]> {
+    if (await this.isHiddenByDeletedPlan({ type: 'message', id: messageId })) {
+      return [];
+    }
+
     return this.db.rls(async (tx) => {
       return (await tx
         .select()
@@ -446,7 +518,10 @@ export class FilesService {
 
   /**
    * Find files for multiple messages (batch fetch).
-   * Used when including files in message list responses.
+   * Used when including files in message responses.
+   *
+   * Internal: makes no deleted-plan check of its own. Callers pass ids they
+   * read from a plan PlanAccessGuard already allowed.
    */
   async findByMessageIds(messageIds: string[]): Promise<File[]> {
     if (messageIds.length === 0) return [];
@@ -528,6 +603,8 @@ export class FilesService {
    * Checks pillar view access based on file's parent.
    */
   async findOne(id: string): Promise<File> {
+    await this.assertFileNotInDeletedPlan(id);
+
     return this.db.rls(async (tx) => {
       return this.findOneWithPillarCheck(tx, id, 'view');
     });
@@ -582,6 +659,8 @@ export class FilesService {
    * Checks pillar view access based on file's parent.
    */
   async getDownloadUrl(id: string): Promise<DownloadUrlResult> {
+    await this.assertFileNotInDeletedPlan(id);
+
     return this.db.rls(async (tx) => {
       const file = await this.findOneWithPillarCheck(tx, id, 'view');
 
@@ -604,6 +683,8 @@ export class FilesService {
     id: string,
     dto: CreateShareLinkDto,
   ): Promise<ShareLinkResult> {
+    await this.assertFileNotInDeletedPlan(id);
+
     return this.db.rls(async (tx) => {
       const file = await this.findOneWithPillarCheck(tx, id, 'modify');
 
@@ -639,6 +720,8 @@ export class FilesService {
    * Checks pillar modify access based on file's parent.
    */
   async revokeShareLink(id: string): Promise<File> {
+    await this.assertFileNotInDeletedPlan(id);
+
     return this.db.rls(async (tx) => {
       await this.findOneWithPillarCheck(tx, id, 'modify');
 
@@ -660,29 +743,40 @@ export class FilesService {
   /**
    * Access a file via share token (public endpoint).
    * Uses bypassRls since this is an unauthenticated request.
+   *
+   * A share link to a file in a deleted plan answers as an unknown link, and
+   * works again if the plan is restored before the link expires.
    */
   async accessSharedFile(token: string): Promise<DownloadUrlResult> {
-    return this.db.bypassRls(async (tx) => {
-      const [file] = await tx
+    // Step 1: find the file the link is for.
+    const file = await this.db.bypassRls(async (tx) => {
+      const [sharedFile] = await tx
         .select()
         .from(files)
         .where(
           and(eq(files.shareToken, token), eq(files.accessLevel, 'shareable')),
         );
-
-      if (!file) {
-        throw new NotFoundException('Share link not found or expired');
-      }
-
-      if (!file.shareExpiresAt || file.shareExpiresAt < new Date()) {
-        throw new NotFoundException('Share link not found or expired');
-      }
-
-      const downloadUrl = await this.r2.createPresignedDownloadUrl(
-        file.storageKey,
-      );
-      return { downloadUrl, expiresIn: 3600 };
+      return sharedFile;
     });
+
+    if (!file) {
+      throw new NotFoundException('Share link not found or expired');
+    }
+
+    if (!file.shareExpiresAt || file.shareExpiresAt < new Date()) {
+      throw new NotFoundException('Share link not found or expired');
+    }
+
+    // Step 2: nothing in a deleted plan is reachable, by link either.
+    if (await this.isHiddenByDeletedPlan({ type: 'file', id: file.id })) {
+      throw new NotFoundException('Share link not found or expired');
+    }
+
+    // Step 3: hand out a download URL.
+    const downloadUrl = await this.r2.createPresignedDownloadUrl(
+      file.storageKey,
+    );
+    return { downloadUrl, expiresIn: 3600 };
   }
 
   /**
@@ -691,6 +785,8 @@ export class FilesService {
    * Checks pillar modify access based on file's parent.
    */
   async remove(id: string): Promise<{ deleted: boolean }> {
+    await this.assertFileNotInDeletedPlan(id);
+
     return this.db.rls(async (tx) => {
       const file = await this.findOneWithPillarCheck(tx, id, 'modify');
 

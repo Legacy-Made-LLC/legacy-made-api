@@ -115,24 +115,43 @@ export class EntriesService {
   /**
    * Find a single entry by ID with files included.
    * RLS policy ensures only entries from user's plans are visible.
+   *
+   * @param planId - the plan in the route, already checked by PlanAccessGuard
+   * @param id - the entry; one from any other plan answers not found
    */
-  async findOne(id: string): Promise<EntryResponseDto> {
+  async findOne(planId: string, id: string): Promise<EntryResponseDto> {
     const entry = await this.db.rls(async (tx) => {
-      return this.findOneInTx(tx, id);
+      return this.findOneInTx(tx, planId, id);
     });
 
-    // Fetch files for this entry
-    const fileList = await this.filesService.findAllForEntry(id);
+    // Fetch files for this entry. It was just read from the route's plan,
+    // so the internal batch lookup is enough.
+    const fileList = await this.filesService.findByEntryIds([id]);
     const filesWithUrls = await this.filesService.toFileResponses(fileList);
 
     return this.toEntryResponse(entry, filesWithUrls);
   }
 
   /**
-   * Internal: Find entry within an existing transaction.
+   * Internal: Find an entry of one plan within an existing transaction.
+   *
+   * The plan filter matters: RLS alone would also return an entry from
+   * another plan the user can read, including a deleted plan, which no
+   * route may show. The route's plan is live (PlanAccessGuard checked it).
+   *
+   * @param planId - the plan in the route
+   * @param id - the entry
+   * @throws NotFoundException when the plan has no such entry
    */
-  private async findOneInTx(tx: DrizzleTransaction, id: string) {
-    const [entry] = await tx.select().from(entries).where(eq(entries.id, id));
+  private async findOneInTx(
+    tx: DrizzleTransaction,
+    planId: string,
+    id: string,
+  ) {
+    const [entry] = await tx
+      .select()
+      .from(entries)
+      .where(and(eq(entries.id, id), eq(entries.planId, planId)));
 
     if (!entry) {
       throw new NotFoundException(`Entry with id ${id} not found`);
@@ -145,9 +164,9 @@ export class EntriesService {
    * Update an entry.
    * RLS policy ensures user can only update entries in their own plans.
    */
-  async update(id: string, updateEntryDto: UpdateEntryDto) {
+  async update(planId: string, id: string, updateEntryDto: UpdateEntryDto) {
     return this.db.rls(async (tx) => {
-      const existing = await this.findOneInTx(tx, id);
+      const existing = await this.findOneInTx(tx, planId, id);
 
       const updatedMetadata = mergeMetadata(
         existing.metadata,
@@ -179,9 +198,9 @@ export class EntriesService {
    * Delete an entry.
    * RLS policy ensures user can only delete entries in their own plans.
    */
-  async remove(id: string) {
+  async remove(planId: string, id: string) {
     return this.db.rls(async (tx) => {
-      const existing = await this.findOneInTx(tx, id);
+      const existing = await this.findOneInTx(tx, planId, id);
       await tx.delete(entries).where(eq(entries.id, id));
       await this.activityLog.log(tx, {
         planId: existing.planId,

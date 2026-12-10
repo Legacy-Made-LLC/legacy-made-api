@@ -47,4 +47,36 @@ describe('MessagesController', () => {
   it('should be defined', () => {
     expect(controller).toBeDefined();
   });
+
+  describe('routes for one message', () => {
+    const planId = '0b9f6c1e-4d2a-4c57-9a55-3f1f1c2d7e10';
+    const id = '6a1d2f37-8f0b-4a8e-b0c9-52b1f2f3a4d5';
+
+    // The service matches the record against the route's plan, so every
+    // route must hand it the planId.
+    it('passes the route’s plan to findOne', async () => {
+      mockMessagesService.findOne.mockResolvedValue({ id });
+
+      await expect(controller.findOne(planId, id)).resolves.toEqual({ id });
+
+      expect(mockMessagesService.findOne).toHaveBeenCalledWith(planId, id);
+    });
+
+    it('passes the route’s plan to update', async () => {
+      const dto = { title: 'Changed' };
+      mockMessagesService.update.mockResolvedValue({ id });
+
+      await controller.update(planId, id, dto);
+
+      expect(mockMessagesService.update).toHaveBeenCalledWith(planId, id, dto);
+    });
+
+    it('passes the route’s plan to remove', async () => {
+      mockMessagesService.remove.mockResolvedValue({ deleted: true });
+
+      await controller.remove(planId, id);
+
+      expect(mockMessagesService.remove).toHaveBeenCalledWith(planId, id);
+    });
+  });
 });

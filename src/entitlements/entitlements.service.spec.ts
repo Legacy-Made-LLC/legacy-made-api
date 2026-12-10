@@ -3,7 +3,13 @@ import { getTableName, SQL, Table } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import { DbService, DrizzleTransaction } from '../db/db.service';
 import { ApiClsService } from '../lib/api-cls.service';
-import { plans, subscriptions, trustedContacts } from '../schema';
+import {
+  entries,
+  plans,
+  subscriptions,
+  trustedContacts,
+  wishes,
+} from '../schema';
 import {
   SUBSCRIPTION_GRACE_PERIOD_MS,
   TIER_CONFIG,
@@ -70,6 +76,8 @@ describe('EntitlementsService', () => {
    *   `.where()`
    * @param options.oldestPlanId - id for a query on plans that ends at
    *   `.limit()` (the user's oldest plan); null for a user with no plans
+   * @param options.oldestPlanDeletedAt - when that oldest plan was deleted;
+   *   null (the default) for a live plan
    * @param options.contactsOnPlan - count for a trusted_contacts query on any
    *   plan but the oldest
    * @param options.contactsOnOldestPlan - count for a trusted_contacts query
@@ -79,12 +87,14 @@ describe('EntitlementsService', () => {
     tier = 'free',
     ownedPlans = 0,
     oldestPlanId = OLDEST_PLAN_ID,
+    oldestPlanDeletedAt = null,
     contactsOnPlan = 0,
     contactsOnOldestPlan = contactsOnPlan,
   }: {
     tier?: SubscriptionTier;
     ownedPlans?: number;
     oldestPlanId?: string | null;
+    oldestPlanDeletedAt?: Date | null;
     contactsOnPlan?: number;
     contactsOnOldestPlan?: number;
   } = {}) => {
@@ -101,7 +111,9 @@ describe('EntitlementsService', () => {
       if (table === getTableName(plans)) {
         return [
           [{ count: ownedPlans }],
-          oldestPlanId ? [{ id: oldestPlanId }] : [],
+          oldestPlanId
+            ? [{ id: oldestPlanId, deletedAt: oldestPlanDeletedAt }]
+            : [],
         ];
       }
       if (table === getTableName(trustedContacts)) {
@@ -150,6 +162,18 @@ describe('EntitlementsService', () => {
     );
     if (!match) throw new Error(`No query on ${getTableName(table)}`);
     return new PgDialect().sqlToQuery(match.condition).params;
+  };
+
+  /** SQL text of the where clause of the query on `table`. */
+  const whereSqlFor = (
+    tx: ReturnType<typeof createUsageTx>,
+    table: Table,
+  ): string => {
+    const match = tx.whereConditions.find(
+      (entry) => entry.table === getTableName(table),
+    );
+    if (!match) throw new Error(`No query on ${getTableName(table)}`);
+    return new PgDialect().sqlToQuery(match.condition).sql;
   };
 
   const asTx = (tx: unknown) => tx as DrizzleTransaction;
@@ -1195,6 +1219,73 @@ describe('EntitlementsService', () => {
 
       expect(mockClsService.requireUserId).toHaveBeenCalled();
       expect(whereParamsFor(tx, plans)).toEqual(['test-user-id']);
+    });
+  });
+
+  describe('deleted plans (in their recovery window)', () => {
+    const LIVE_PLANS_ONLY = '"plans"."deleted_at" is null';
+
+    it('should not count a deleted plan toward the plan limit', async () => {
+      const tx = createUsageTx({ tier: 'family', ownedPlans: 2 });
+      mockDbService.rls.mockImplementation((callback) => callback(tx));
+
+      await service.canUseQuota('family_profiles');
+
+      expect(whereSqlFor(tx, plans)).toBe(
+        `("plans"."user_id" = $1 and ${LIVE_PLANS_ONLY})`,
+      );
+    });
+
+    it('should not count a deleted plan when a plan slot is required', async () => {
+      const tx = createUsageTx({ tier: 'family', ownedPlans: 2 });
+
+      await service.requirePlanSlotInTx(asTx(tx));
+
+      expect(whereSqlFor(tx, plans)).toContain(LIVE_PLANS_ONLY);
+    });
+
+    it.each([
+      ['entries', entries],
+      ['wishes', wishes],
+    ] as const)(
+      "should leave a deleted plan's %s out of the pooled count",
+      async (feature, table) => {
+        const tx = createUsageTx({ tier: 'free' });
+        mockDbService.rls.mockImplementation((callback) => callback(tx));
+
+        await service.canUseQuota(feature);
+
+        expect(whereSqlFor(tx, table)).toBe(
+          `("plans"."user_id" = $1 and ${LIVE_PLANS_ONLY})`,
+        );
+      },
+    );
+
+    it('should count no trusted contacts for a deleted plan', async () => {
+      const tx = createUsageTx({ tier: 'individual', contactsOnPlan: 1 });
+      mockDbService.rls.mockImplementation((callback) => callback(tx));
+
+      await service.canUseQuota('trusted_contacts', 'plan-1');
+
+      expect(whereSqlFor(tx, trustedContacts)).toContain(LIVE_PLANS_ONLY);
+    });
+
+    it('should report no trusted contacts when the oldest plan is deleted', async () => {
+      // An app from before multi-plan asks without a planId. Its one plan is
+      // the oldest, deleted or not, so a newer plan's count is never shown.
+      const tx = createUsageTx({
+        tier: 'individual',
+        oldestPlanDeletedAt: new Date('2026-12-01T00:00:00Z'),
+        contactsOnOldestPlan: 3,
+      });
+      mockDbService.rls.mockImplementation((callback) => callback(tx));
+
+      const result = await service.canUseQuota('trusted_contacts');
+
+      expect(result.allowed).toBe(true);
+      // The oldest plan is looked up among all plans, deleted ones included.
+      expect(whereSqlFor(tx, plans)).toBe('"plans"."user_id" = $1');
+      expect(tx.queriedTables).not.toContain(getTableName(trustedContacts));
     });
   });
 

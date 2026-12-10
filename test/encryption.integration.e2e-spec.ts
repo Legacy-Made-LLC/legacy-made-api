@@ -27,6 +27,7 @@ import { EncryptionService } from '../src/encryption/encryption.service';
 import { EntitlementsService } from '../src/entitlements/entitlements.service';
 import { KmsService } from '../src/encryption/kms.service';
 import { ApiClsService } from '../src/lib/api-cls.service';
+import { PlanAccessService } from '../src/plan-access/plan-access.service';
 import { PushNotificationsService } from '../src/push-notifications/push-notifications.service';
 import { ActivityLogService } from '../src/activity-log/activity-log.service';
 import { InvitationActionsService } from '../src/access-invitations/invitation-actions.service';
@@ -157,6 +158,7 @@ describeIfEnv('DEK copies integration', () => {
     cls = new MutableCls();
     const apiCls = cls as unknown as ApiClsService;
     db = new DbService(fakeConfig(appRoleUrl(DB_URL!)), apiCls);
+    const planAccess = new PlanAccessService(db, apiCls);
     // Nothing under test uses these three.
     encryption = new EncryptionService(
       db,
@@ -164,6 +166,7 @@ describeIfEnv('DEK copies integration', () => {
       {} as unknown as KmsService,
       {} as unknown as EmailService,
       {} as unknown as PushNotificationsService,
+      planAccess,
     );
     // The real contacts service; revoke and delete send nothing.
     contacts = new TrustedContactsService(
@@ -176,6 +179,7 @@ describeIfEnv('DEK copies integration', () => {
       {} as unknown as PushNotificationsService,
       // Revoke and delete never read the plan's contact limit.
       {} as unknown as EntitlementsService,
+      planAccess,
     );
     // Declining tells the owner by email and push; neither is under test.
     invitationActions = new InvitationActionsService(

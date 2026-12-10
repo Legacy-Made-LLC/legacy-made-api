@@ -192,14 +192,34 @@ export class R2Service {
   }
 
   /**
-   * Delete an object from R2.
+   * Delete an object from R2. Deleting a key that has no object is not an
+   * error.
+   *
+   * @param key - storage key of the object
+   * @param options.timeoutMs - give up after this many milliseconds, retries
+   *   included. Unset: no limit, as before. Background jobs set it so one
+   *   hung request can't stall them.
+   * @throws when the request fails, or once `timeoutMs` has passed
    */
-  async deleteObject(key: string): Promise<void> {
+  async deleteObject(
+    key: string,
+    options: { timeoutMs?: number } = {},
+  ): Promise<void> {
     const command = new DeleteObjectCommand({
       Bucket: this.bucket,
       Key: key,
     });
 
-    await this.client.send(command);
+    if (options.timeoutMs === undefined) {
+      await this.client.send(command);
+      return;
+    }
+
+    // An abort signal, not the handler's `requestTimeout`: that one only
+    // logs a warning unless the whole client opts in to
+    // `throwOnRequestTimeout`, and it starts again on every retry.
+    await this.client.send(command, {
+      abortSignal: AbortSignal.timeout(options.timeoutMs),
+    });
   }
 }

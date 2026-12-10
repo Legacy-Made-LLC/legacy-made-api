@@ -1,4 +1,4 @@
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { SQL } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
@@ -9,6 +9,7 @@ import { EmailService } from '../email/email.service';
 import { EncryptionService } from '../encryption/encryption.service';
 import { EntitlementException } from '../entitlements/entitlements.exception';
 import { EntitlementsService } from '../entitlements/entitlements.service';
+import { PlanAccessService } from '../plan-access/plan-access.service';
 import { PushNotificationsService } from '../push-notifications/push-notifications.service';
 import { InvitationTokenService } from './invitation-token.service';
 import { TrustedContactsService } from './trusted-contacts.service';
@@ -44,6 +45,11 @@ describe('TrustedContactsService', () => {
 
   const mockEntitlementsService = {
     requireQuotaInTx: jest.fn(),
+  };
+
+  // Default: the plan in the route is not deleted.
+  const mockPlanAccessService = {
+    isPlanDeleted: jest.fn().mockResolvedValue(false),
   };
 
   beforeEach(async () => {
@@ -83,6 +89,7 @@ describe('TrustedContactsService', () => {
           useValue: { get: jest.fn(() => 'https://app.test.com') },
         },
         { provide: EntitlementsService, useValue: mockEntitlementsService },
+        { provide: PlanAccessService, useValue: mockPlanAccessService },
       ],
     }).compile();
 
@@ -92,6 +99,7 @@ describe('TrustedContactsService', () => {
     mockEntitlementsService.requireQuotaInTx
       .mockReset()
       .mockResolvedValue(undefined);
+    mockPlanAccessService.isPlanDeleted.mockReset().mockResolvedValue(false);
   });
 
   it('should be defined', () => {
@@ -195,11 +203,19 @@ describe('TrustedContactsService', () => {
           }),
         };
 
-        // Override select for the first call (checking existing) vs second (plan info)
+        // Selects, in order: the caller's own live plan, the existing
+        // contact with this email, then the plan's owner for the email.
         let selectCallCount = 0;
         tx.select = jest.fn().mockImplementation(() => {
           selectCallCount++;
           if (selectCallCount === 1) {
+            return {
+              from: jest.fn().mockReturnValue({
+                where: jest.fn().mockResolvedValue([{ id: 'plan-1' }]),
+              }),
+            };
+          }
+          if (selectCallCount === 2) {
             return {
               from: jest.fn().mockReturnValue({
                 where: insertWhere,
@@ -247,8 +263,13 @@ describe('TrustedContactsService', () => {
         );
         expect(lock.sql).toBe('SELECT pg_advisory_xact_lock(hashtext($1))');
         expect(lock.params).toEqual(['trusted-contacts:plan-1']);
+        // After the own-plan check (the first select), before the lookup of
+        // an existing contact (the second).
+        const [ownPlanCheck, existingContactLookup] =
+          createTx.select.mock.invocationCallOrder;
+        expect(ownPlanCheck).toBeLessThan(firstCallOrder(createTx.execute));
         expect(firstCallOrder(createTx.execute)).toBeLessThan(
-          firstCallOrder(createTx.select),
+          existingContactLookup,
         );
       });
 
@@ -657,6 +678,137 @@ describe('TrustedContactsService', () => {
         "Sam Rivera invited you as a trusted contact for Linda Rivera's plan.",
         { type: 'invitation_received', planId: 'plan-1' },
       );
+    });
+  });
+
+  // Against a real database, for the owner and for the contact themselves:
+  // test/plan-delete.integration.e2e-spec.ts.
+  describe('a deleted plan', () => {
+    const PLAN_ID = 'deleted-plan-id';
+    const CONTACT_ID = 'contact-row-id';
+
+    beforeEach(() => {
+      mockPlanAccessService.isPlanDeleted.mockResolvedValue(true);
+    });
+
+    it('lists no contacts', async () => {
+      await expect(service.findAll(PLAN_ID)).resolves.toEqual([]);
+
+      expect(mockPlanAccessService.isPlanDeleted).toHaveBeenCalledWith(PLAN_ID);
+      expect(mockDbService.rls).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['findOne', () => service.findOne(CONTACT_ID, PLAN_ID)],
+      ['update', () => service.update(CONTACT_ID, PLAN_ID, { notes: 'New' })],
+      ['revoke', () => service.revoke(CONTACT_ID, PLAN_ID)],
+      ['delete', () => service.delete(CONTACT_ID, PLAN_ID)],
+      ['resendInvitation', () => service.resendInvitation(CONTACT_ID, PLAN_ID)],
+    ])(
+      '%s answers not-found before reading or changing anything',
+      async (_name, call) => {
+        await expect(call()).rejects.toThrow(
+          new NotFoundException('Trusted contact not found'),
+        );
+
+        expect(mockPlanAccessService.isPlanDeleted).toHaveBeenCalledWith(
+          PLAN_ID,
+        );
+        expect(mockDbService.rls).not.toHaveBeenCalled();
+        expect(
+          mockEncryptionService.deleteDekCopyForContact,
+        ).not.toHaveBeenCalled();
+        expect(mockEmailService.sendInvitation).not.toHaveBeenCalled();
+        expect(mockPushNotificationsService.sendToUser).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  describe("create, for a plan that is not the caller's own live plan", () => {
+    const newContact = {
+      email: 'new-contact@example.com',
+      firstName: 'Alex',
+      lastName: 'Rivera',
+      accessLevel: 'full_view' as const,
+      accessTiming: 'immediate' as const,
+    };
+
+    /**
+     * A transaction whose selects answer from `selectResults`, in order,
+     * and then with no rows.
+     *
+     * @returns the mocks to assert on: `where` sees every select's condition
+     */
+    function mockCreateTx(selectResults: unknown[][]) {
+      const where = jest.fn((condition: SQL) => {
+        void condition;
+        return Promise.resolve(selectResults.shift() ?? []);
+      });
+      const tx = {
+        execute: jest.fn().mockResolvedValue(undefined),
+        select: jest.fn().mockReturnThis(),
+        from: jest.fn().mockReturnThis(),
+        innerJoin: jest.fn().mockReturnThis(),
+        where,
+        insert: jest.fn().mockReturnThis(),
+        values: jest.fn().mockReturnThis(),
+        returning: jest.fn().mockResolvedValue([{ id: 'contact-row-id' }]),
+      };
+      mockDbService.rls.mockImplementation(async (cb) => cb(tx));
+      return tx;
+    }
+
+    it('answers not-found before it locks, counts or writes anything', async () => {
+      // The own-plan check finds no row: the plan is deleted, doesn't exist,
+      // or belongs to someone else. The service can't tell which.
+      const tx = mockCreateTx([[]]);
+
+      await expect(service.create('plan-id', newContact)).rejects.toThrow(
+        new NotFoundException('Plan not found'),
+      );
+
+      expect(tx.where).toHaveBeenCalledTimes(1);
+      const ownPlanCheck = new PgDialect().sqlToQuery(
+        tx.where.mock.calls[0][0],
+      );
+      expect(ownPlanCheck.sql).toBe(
+        `("plans"."id" = $1 and "plans"."user_id" = current_setting('app.user_id', true) and "plans"."deleted_at" is null)`,
+      );
+      expect(ownPlanCheck.params).toEqual(['plan-id']);
+      expect(tx.execute).not.toHaveBeenCalled();
+      expect(tx.insert).not.toHaveBeenCalled();
+      expect(mockEntitlementsService.requireQuotaInTx).not.toHaveBeenCalled();
+      expect(mockEmailService.sendInvitation).not.toHaveBeenCalled();
+    });
+
+    it('decides inside the transaction, without asking whether the plan is deleted first', async () => {
+      mockCreateTx([[]]);
+
+      await expect(service.create('plan-id', newContact)).rejects.toThrow(
+        NotFoundException,
+      );
+
+      // A separate "is it deleted?" lookup would answer a stranger
+      // differently for a deleted plan than for an unknown one.
+      expect(mockPlanAccessService.isPlanDeleted).not.toHaveBeenCalled();
+      expect(mockDbService.bypassRls).not.toHaveBeenCalled();
+    });
+
+    it('rolls back when the plan is deleted while the request runs', async () => {
+      // The own-plan check sees a live plan, no contact has this email, and
+      // by the time the owner is looked up the plan is deleted.
+      const tx = mockCreateTx([[{ id: 'plan-id' }], [], []]);
+
+      await expect(service.create('plan-id', newContact)).rejects.toThrow(
+        new NotFoundException('Plan not found'),
+      );
+
+      const planLookups = tx.where.mock.calls
+        .map(([condition]) => new PgDialect().sqlToQuery(condition).sql)
+        .filter((text) => text.includes('"plans"."id"'));
+      expect(planLookups).toHaveLength(2);
+      expect(planLookups[1]).toContain('"plans"."deleted_at" is null');
+      expect(mockEmailService.sendInvitation).not.toHaveBeenCalled();
     });
   });
 });

@@ -1,8 +1,9 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { render } from '@react-email/components';
 import { ContactProperties, LoopsClient } from 'loops';
-import { Resend } from 'resend';
+import { CreateEmailOptions, Resend } from 'resend';
 import { ApiConfigService } from '../config/api-config.service';
+import { redactText } from '../lib/sentry-redaction';
 import { AccessLevel } from '../lib/types/cls';
 import { DependentPlanSubject } from '../plans/plan-display';
 import { AccessAcceptedEmail } from './templates/access-accepted';
@@ -14,6 +15,9 @@ import { InvitationUponPassingEmail } from './templates/invitation-upon-passing'
 import { EscrowEnabledEmail } from './templates/escrow-enabled';
 import { EscrowRevokedEmail } from './templates/escrow-revoked';
 import { KeyRecoveryEmail } from './templates/key-recovery';
+import { PlanDeletedContactEmail } from './templates/plan-deleted-contact';
+import { PlanDeletedOwnerEmail } from './templates/plan-deleted-owner';
+import { PlanRestoredContactEmail } from './templates/plan-restored-contact';
 
 export interface SendInvitationEmailData {
   to: string;
@@ -87,6 +91,41 @@ export interface SendEscrowRevokedEmailData extends OwnerPlanEmailData {
   firstName: string;
   revokedAt: Date;
 }
+
+export interface SendPlanDeletedOwnerEmailData extends OwnerPlanEmailData {
+  to: string;
+  firstName: string;
+  /** When the plan stops being restorable and is removed for good. */
+  restoreUntil: Date;
+  /** IANA time zone to print `restoreUntil` in (the owner's, else 'UTC'). */
+  timeZone: string;
+}
+
+/**
+ * An email to an accepted trusted contact about the plan shared with them
+ * being deleted or restored. Never carries the owner's private called name.
+ */
+export interface SendPlanContactNoticeEmailData {
+  to: string;
+  contactFirstName: string;
+  /**
+   * The plan owner's full name. Omit when their account has none: the email
+   * then says "the plan's owner".
+   */
+  ownerName?: string;
+  accessTiming: 'immediate' | 'upon_passing';
+  /**
+   * Dependent plans only: first name of the person the plan is about.
+   * Omit for a self plan.
+   */
+  subjectFirstName?: string;
+}
+
+/**
+ * How long one send may wait on the email provider before it counts as
+ * failed, in milliseconds.
+ */
+export const EMAIL_SEND_TIMEOUT_MS = 15_000;
 
 export interface UpdateSubscriberPropertiesData {
   email: string;
@@ -395,6 +434,150 @@ export class EmailService {
         error,
       );
       throw error;
+    }
+  }
+
+  /**
+   * Tell a plan's owner that one of their plans was deleted, and until when
+   * it can be restored.
+   *
+   * Logs nothing, because all it knows about the recipient is the address.
+   * The caller logs the outcome by plan id.
+   *
+   * @throws when the email wasn't accepted (see `sendOrThrow`)
+   */
+  async sendPlanDeletedToOwner(
+    data: SendPlanDeletedOwnerEmailData,
+  ): Promise<void> {
+    const emailHtml = await render(
+      PlanDeletedOwnerEmail({
+        firstName: data.firstName,
+        restoreUntil: data.restoreUntil,
+        timeZone: data.timeZone,
+        supportEmail: this.supportEmail,
+        planSubjectName: data.planSubjectName,
+      }),
+    );
+
+    await this.sendOrThrow({
+      from: this.fromUpdates,
+      replyTo: this.supportEmail,
+      to: data.to,
+      // Static for every plan; see OwnerPlanEmailData.planSubjectName.
+      subject: 'A plan was deleted from your Legacy Made account',
+      html: emailHtml,
+    });
+  }
+
+  /**
+   * Tell an accepted trusted contact that a plan they are a trusted contact
+   * for was removed by its owner.
+   *
+   * Logs nothing, because all it knows about the recipient is the address.
+   * The caller logs the outcome by plan and contact id.
+   *
+   * @throws when the email wasn't accepted (see `sendOrThrow`)
+   */
+  async sendPlanDeletedToContact(
+    data: SendPlanContactNoticeEmailData,
+  ): Promise<void> {
+    const emailHtml = await render(
+      PlanDeletedContactEmail({
+        contactFirstName: data.contactFirstName,
+        ownerName: data.ownerName,
+        accessTiming: data.accessTiming,
+        subjectFirstName: data.subjectFirstName,
+      }),
+    );
+
+    await this.sendOrThrow({
+      from: this.fromUpdates,
+      replyTo: this.supportEmail,
+      to: data.to,
+      // The owner's name only, like the invitation subjects. The plan's
+      // subject is named in the body.
+      subject: data.ownerName
+        ? `${data.ownerName} removed a Legacy Made plan you're a trusted contact for`
+        : "A Legacy Made plan you're a trusted contact for was removed",
+      html: emailHtml,
+    });
+  }
+
+  /**
+   * Tell an accepted trusted contact that a plan they are a trusted contact
+   * for was restored by its owner.
+   *
+   * Logs nothing, because all it knows about the recipient is the address.
+   * The caller logs the outcome by plan and contact id.
+   *
+   * @throws when the email wasn't accepted (see `sendOrThrow`)
+   */
+  async sendPlanRestoredToContact(
+    data: SendPlanContactNoticeEmailData,
+  ): Promise<void> {
+    const emailHtml = await render(
+      PlanRestoredContactEmail({
+        contactFirstName: data.contactFirstName,
+        ownerName: data.ownerName,
+        accessTiming: data.accessTiming,
+        subjectFirstName: data.subjectFirstName,
+      }),
+    );
+
+    await this.sendOrThrow({
+      from: this.fromUpdates,
+      replyTo: this.supportEmail,
+      to: data.to,
+      // The owner's name only, like the invitation subjects. The plan's
+      // subject is named in the body.
+      subject: data.ownerName
+        ? `${data.ownerName} restored a Legacy Made plan you're a trusted contact for`
+        : "A Legacy Made plan you're a trusted contact for was restored",
+      html: emailHtml,
+    });
+  }
+
+  /**
+   * Send one email through Resend, and throw when it wasn't accepted.
+   *
+   * - The Resend SDK never rejects. A refused send, a rate limit and a
+   *   network failure all resolve with `error` set, so the result is checked.
+   * - The SDK's request has no time limit, so one is applied here. A send
+   *   that runs out of time is reported as failed, though the provider may
+   *   still deliver it.
+   * - The thrown message never holds an email address.
+   *
+   * @param email the message to send
+   * @throws when Resend answers with an error, or doesn't answer within
+   *   EMAIL_SEND_TIMEOUT_MS
+   */
+  private async sendOrThrow(email: CreateEmailOptions): Promise<void> {
+    let timer: NodeJS.Timeout | undefined;
+    const outOfTime = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(
+        () =>
+          reject(
+            new Error(
+              `The email provider did not answer within ${EMAIL_SEND_TIMEOUT_MS} ms`,
+            ),
+          ),
+        EMAIL_SEND_TIMEOUT_MS,
+      );
+    });
+
+    try {
+      const { error } = await Promise.race([
+        this.resend.emails.send(email),
+        outOfTime,
+      ]);
+      if (error) {
+        throw new Error(
+          `The email provider did not accept the email: ${error.name} ` +
+            `(status ${error.statusCode ?? 'none'}): ${redactText(error.message)}`,
+        );
+      }
+    } finally {
+      clearTimeout(timer);
     }
   }
 

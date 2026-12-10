@@ -99,6 +99,18 @@ export const configSchema = z.object({
   RC_ENTITLEMENT_ID_INDIVIDUAL: z.string().default('individual'),
   RC_ENTITLEMENT_ID_FAMILY: z.string().default('family'),
 
+  // PLAN DELETION
+  // Kill switch for the daily job that removes deleted plans for good
+  // (PlanPurgeService). On unless set to false or 0. Turn it off before
+  // rolling forward again after a rollback; see "Rolling back" in
+  // docs/plan-deletion.md.
+  PLAN_PURGE_ENABLED: z
+    .stringbool({
+      truthy: ['true', '1'],
+      falsy: ['false', '0'],
+    })
+    .default(true),
+
   // FEATURE FLAGS
   GRANT_LIFETIME_TO_NEW_USERS: z
     .stringbool({

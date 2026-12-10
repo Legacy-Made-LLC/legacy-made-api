@@ -6,12 +6,14 @@ import { ApiConfigService } from '../config/api-config.service';
 import { R2Service } from './r2.service';
 import { EntitlementsService } from '../entitlements/entitlements.service';
 import { EntitlementException } from '../entitlements/entitlements.exception';
+import { PlanAccessService } from '../plan-access/plan-access.service';
 
 describe('FilesService', () => {
   let service: FilesService;
   let mockDbService: any;
   let mockR2Service: any;
   let mockEntitlementsService: any;
+  let mockPlanAccessService: { isInDeletedPlan: jest.Mock };
 
   const mockFile = {
     id: 'file-123',
@@ -59,6 +61,11 @@ describe('FilesService', () => {
       requireViewPillarAccessInTx: jest.fn().mockResolvedValue(undefined),
     };
 
+    // Default: the record named in the route is not in a deleted plan.
+    mockPlanAccessService = {
+      isInDeletedPlan: jest.fn().mockResolvedValue(false),
+    };
+
     const mockApiConfigService = {
       get: jest.fn().mockImplementation((key: string) => {
         if (key === 'MULTIPART_THRESHOLD_BYTES') {
@@ -75,6 +82,7 @@ describe('FilesService', () => {
         { provide: ApiConfigService, useValue: mockApiConfigService },
         { provide: R2Service, useValue: mockR2Service },
         { provide: EntitlementsService, useValue: mockEntitlementsService },
+        { provide: PlanAccessService, useValue: mockPlanAccessService },
       ],
     }).compile();
 
@@ -759,6 +767,136 @@ describe('FilesService', () => {
       );
 
       loggerErrorSpy.mockRestore();
+    });
+  });
+
+  // Against a real database: test/plan-delete.integration.e2e-spec.ts.
+  describe('a record in a deleted plan', () => {
+    const upload = {
+      filename: 'test.pdf',
+      mimeType: 'application/pdf',
+      sizeBytes: 1024,
+      role: 'primary',
+      isEncrypted: false,
+    };
+
+    beforeEach(() => {
+      mockPlanAccessService.isInDeletedPlan.mockResolvedValue(true);
+      // RLS would still show the rows: the owner's transaction finds them.
+      mockDbService.rls.mockImplementation((cb: any) =>
+        cb({
+          select: jest.fn().mockReturnThis(),
+          from: jest.fn().mockReturnThis(),
+          where: jest.fn().mockResolvedValue([mockFile]),
+        }),
+      );
+    });
+
+    it.each([
+      ['entry', 'Entry with id parent-1 not found'],
+      ['wish', 'Wish with id parent-1 not found'],
+      ['message', 'Message with id parent-1 not found'],
+    ] as const)(
+      'refuses an upload to a deleted plan’s %s like an unknown one',
+      async (type, message) => {
+        await expect(
+          service.initiateUpload({ type, id: 'parent-1' }, upload),
+        ).rejects.toThrow(new NotFoundException(message));
+
+        expect(mockPlanAccessService.isInDeletedPlan).toHaveBeenCalledWith({
+          type,
+          id: 'parent-1',
+        });
+        expect(mockDbService.rls).not.toHaveBeenCalled();
+        expect(mockR2Service.createPresignedUploadUrl).not.toHaveBeenCalled();
+        expect(mockR2Service.createMultipartUpload).not.toHaveBeenCalled();
+      },
+    );
+
+    it('lists no files for a deleted plan’s entry, wish or message', async () => {
+      await expect(service.findAllForEntry('entry-1')).resolves.toEqual([]);
+      await expect(service.findAllForWish('wish-1')).resolves.toEqual([]);
+      await expect(service.findAllForMessage('message-1')).resolves.toEqual([]);
+
+      expect(mockPlanAccessService.isInDeletedPlan.mock.calls).toEqual([
+        [{ type: 'entry', id: 'entry-1' }],
+        [{ type: 'wish', id: 'wish-1' }],
+        [{ type: 'message', id: 'message-1' }],
+      ]);
+      expect(mockDbService.rls).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['findOne', () => service.findOne('file-123')],
+      ['getDownloadUrl', () => service.getDownloadUrl('file-123')],
+      [
+        'createShareLink',
+        () => service.createShareLink('file-123', { expiresInHours: 24 }),
+      ],
+      ['revokeShareLink', () => service.revokeShareLink('file-123')],
+      ['completeUpload', () => service.completeUpload('file-123', {})],
+      ['remove', () => service.remove('file-123')],
+    ])(
+      '%s answers not-found before reading or changing anything',
+      async (_name, call) => {
+        await expect(call()).rejects.toThrow(
+          new NotFoundException('File with id file-123 not found'),
+        );
+
+        expect(mockPlanAccessService.isInDeletedPlan).toHaveBeenCalledWith({
+          type: 'file',
+          id: 'file-123',
+        });
+        expect(mockDbService.rls).not.toHaveBeenCalled();
+        expect(mockR2Service.deleteObject).not.toHaveBeenCalled();
+        expect(mockR2Service.createPresignedDownloadUrl).not.toHaveBeenCalled();
+        expect(mockR2Service.completeMultipartUpload).not.toHaveBeenCalled();
+      },
+    );
+
+    it('answers a share link to the file like an unknown link, with no download URL', async () => {
+      const sharedFile = {
+        ...mockFile,
+        accessLevel: 'shareable',
+        shareToken: 'valid-token',
+        shareExpiresAt: new Date(Date.now() + 3600000),
+      };
+      mockDbService.bypassRls.mockImplementation((cb: any) =>
+        cb({
+          select: jest.fn().mockReturnThis(),
+          from: jest.fn().mockReturnThis(),
+          where: jest.fn().mockResolvedValue([sharedFile]),
+        }),
+      );
+
+      await expect(service.accessSharedFile('valid-token')).rejects.toThrow(
+        new NotFoundException('Share link not found or expired'),
+      );
+
+      expect(mockPlanAccessService.isInDeletedPlan).toHaveBeenCalledWith({
+        type: 'file',
+        id: 'file-123',
+      });
+      expect(mockR2Service.createPresignedDownloadUrl).not.toHaveBeenCalled();
+    });
+
+    it('still batch-loads files for callers that already checked the plan', async () => {
+      // findByEntryIds and its siblings are internal: PlanAccessGuard has
+      // refused a deleted plan before a caller gets here.
+      mockDbService.rls.mockImplementation((cb: any) =>
+        cb({
+          select: jest.fn().mockReturnThis(),
+          from: jest.fn().mockReturnThis(),
+          where: jest.fn().mockReturnThis(),
+          orderBy: jest.fn().mockResolvedValue([mockFile]),
+        }),
+      );
+
+      await expect(service.findByEntryIds(['entry-1'])).resolves.toEqual([
+        mockFile,
+      ]);
+
+      expect(mockPlanAccessService.isInDeletedPlan).not.toHaveBeenCalled();
     });
   });
 
