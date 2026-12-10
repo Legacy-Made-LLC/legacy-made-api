@@ -69,8 +69,11 @@ export class EntriesController {
    * Requires: important_info pillar view access (class-level)
    */
   @Get(':id')
-  findOne(@Param('id', ParseUUIDPipe) id: string) {
-    return this.entriesService.findOne(id);
+  findOne(
+    @Param('planId', ParseUUIDPipe) planId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.entriesService.findOne(planId, id);
   }
 
   /**
@@ -84,10 +87,11 @@ export class EntriesController {
   @RequiresPillar('important_info')
   @RequiresAccessLevel('full_edit')
   update(
+    @Param('planId', ParseUUIDPipe) planId: string,
     @Param('id', ParseUUIDPipe) id: string,
     @Body() updateEntryDto: UpdateEntryDto,
   ) {
-    return this.entriesService.update(id, updateEntryDto);
+    return this.entriesService.update(planId, id, updateEntryDto);
   }
 
   /**
@@ -100,7 +104,10 @@ export class EntriesController {
   @Delete(':id')
   @RequiresPillar('important_info')
   @RequiresAccessLevel('full_edit')
-  remove(@Param('id', ParseUUIDPipe) id: string) {
-    return this.entriesService.remove(id);
+  remove(
+    @Param('planId', ParseUUIDPipe) planId: string,
+    @Param('id', ParseUUIDPipe) id: string,
+  ) {
+    return this.entriesService.remove(planId, id);
   }
 }

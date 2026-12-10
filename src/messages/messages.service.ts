@@ -119,27 +119,43 @@ export class MessagesService {
   /**
    * Find a single message by ID with files included.
    * RLS policy ensures only messages from user's plans are visible.
+   *
+   * @param planId - the plan in the route, already checked by PlanAccessGuard
+   * @param id - the message; one from any other plan answers not found
    */
-  async findOne(id: string): Promise<MessageResponseDto> {
+  async findOne(planId: string, id: string): Promise<MessageResponseDto> {
     const message = await this.db.rls(async (tx) => {
-      return this.findOneInTx(tx, id);
+      return this.findOneInTx(tx, planId, id);
     });
 
-    // Fetch files for this message
-    const fileList = await this.filesService.findAllForMessage(id);
+    // Fetch files for this message. It was just read from the route's plan,
+    // so the internal batch lookup is enough.
+    const fileList = await this.filesService.findByMessageIds([id]);
     const filesWithUrls = await this.filesService.toFileResponses(fileList);
 
     return this.toMessageResponse(message, filesWithUrls);
   }
 
   /**
-   * Internal: Find message within an existing transaction.
+   * Internal: Find a message of one plan within an existing transaction.
+   *
+   * The plan filter matters: RLS alone would also return a message from
+   * another plan the user can read, including a deleted plan, which no
+   * route may show. The route's plan is live (PlanAccessGuard checked it).
+   *
+   * @param planId - the plan in the route
+   * @param id - the message
+   * @throws NotFoundException when the plan has no such message
    */
-  private async findOneInTx(tx: DrizzleTransaction, id: string) {
+  private async findOneInTx(
+    tx: DrizzleTransaction,
+    planId: string,
+    id: string,
+  ) {
     const [message] = await tx
       .select()
       .from(messages)
-      .where(eq(messages.id, id));
+      .where(and(eq(messages.id, id), eq(messages.planId, planId)));
 
     if (!message) {
       throw new NotFoundException(`Message with id ${id} not found`);
@@ -152,9 +168,9 @@ export class MessagesService {
    * Update a message.
    * RLS policy ensures user can only update messages in their own plans.
    */
-  async update(id: string, updateMessageDto: UpdateMessageDto) {
+  async update(planId: string, id: string, updateMessageDto: UpdateMessageDto) {
     return this.db.rls(async (tx) => {
-      const existing = await this.findOneInTx(tx, id);
+      const existing = await this.findOneInTx(tx, planId, id);
 
       const updatedMetadata = mergeMetadata(
         existing.metadata,
@@ -186,9 +202,9 @@ export class MessagesService {
    * Delete a message.
    * RLS policy ensures user can only delete messages in their own plans.
    */
-  async remove(id: string) {
+  async remove(planId: string, id: string) {
     return this.db.rls(async (tx) => {
-      const existing = await this.findOneInTx(tx, id);
+      const existing = await this.findOneInTx(tx, planId, id);
       await tx.delete(messages).where(eq(messages.id, id));
       await this.activityLog.log(tx, {
         planId: existing.planId,

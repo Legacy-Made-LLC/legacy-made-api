@@ -8,6 +8,7 @@ import { EncryptionService } from './encryption.service';
 import { DbService } from '../db/db.service';
 import { ApiClsService } from '../lib/api-cls.service';
 import { EmailService } from '../email/email.service';
+import { PlanAccessService } from '../plan-access/plan-access.service';
 import { PushNotificationsService } from '../push-notifications/push-notifications.service';
 import { KmsService } from './kms.service';
 import { SetupEncryptionDto } from './dto/setup-encryption.dto';
@@ -78,6 +79,11 @@ describe('EncryptionService', () => {
     sendToUser: jest.fn(),
   };
 
+  // Default: the plan in the request is not deleted.
+  const mockPlanAccessService = {
+    isPlanDeleted: jest.fn().mockResolvedValue(false),
+  };
+
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -90,6 +96,7 @@ describe('EncryptionService', () => {
           provide: PushNotificationsService,
           useValue: mockPushNotificationsService,
         },
+        { provide: PlanAccessService, useValue: mockPlanAccessService },
       ],
     }).compile();
 
@@ -1221,6 +1228,10 @@ describe('EncryptionService', () => {
       it('throws NotFoundException when escrow is not enabled', async () => {
         mockDbService.rls.mockImplementationOnce(async (cb) =>
           cb({
+            // The live-plan check finds the plan.
+            select: jest
+              .fn()
+              .mockReturnValue(mockSelectChain([{ id: 'plan-123' }])),
             delete: jest.fn().mockReturnValue({
               where: jest.fn().mockReturnValue({
                 returning: jest.fn().mockResolvedValue([]),
@@ -1232,6 +1243,28 @@ describe('EncryptionService', () => {
         await expect(service.revokeEscrow('plan-123')).rejects.toThrow(
           NotFoundException,
         );
+        expect(
+          mockEmailService.sendEscrowRevokedNotification,
+        ).not.toHaveBeenCalled();
+      });
+
+      it('answers "not enabled" for a deleted plan and keeps its escrow copy', async () => {
+        const deleteCopies = jest.fn();
+        const insertEvent = jest.fn();
+        mockDbService.rls.mockImplementationOnce(async (cb) =>
+          cb({
+            // The live-plan check finds nothing: the plan is deleted.
+            select: jest.fn().mockReturnValue(mockSelectChain([])),
+            delete: deleteCopies,
+            insert: insertEvent,
+          }),
+        );
+
+        await expect(service.revokeEscrow('plan-123')).rejects.toThrow(
+          'No escrow DEK found for this plan. Escrow not enabled.',
+        );
+        expect(deleteCopies).not.toHaveBeenCalled();
+        expect(insertEvent).not.toHaveBeenCalled();
         expect(
           mockEmailService.sendEscrowRevokedNotification,
         ).not.toHaveBeenCalled();
@@ -1254,12 +1287,14 @@ describe('EncryptionService', () => {
       ) {
         mockKmsService.decryptDek.mockResolvedValue(Buffer.from('dek'));
         mockDbService.rls
-          // 1st: log initiation, fetch the escrow DEK, then the plan's name
+          // 1st: check the plan is live, log initiation, fetch the escrow
+          // DEK, then the plan's name
           .mockImplementationOnce(async (cb) =>
             cb({
               insert: jest.fn().mockReturnValue({ values: jest.fn() }),
               select: jest
                 .fn()
+                .mockReturnValueOnce(mockSelectChain([{ id: 'plan-123' }]))
                 .mockReturnValueOnce(
                   mockSelectChain([{ id: 'dek-1', encryptedDek: 'ZGVr' }]),
                 )
@@ -1317,6 +1352,27 @@ describe('EncryptionService', () => {
         expect(mockEmailService.sendRecoveryNotification).toHaveBeenCalledWith(
           expect.objectContaining({ planSubjectName: 'Linda' }),
         );
+      });
+
+      it('answers "not enabled" for a deleted plan without asking KMS', async () => {
+        const insertEvent = jest.fn();
+        mockKmsService.decryptDek.mockClear();
+        mockDbService.rls.mockImplementationOnce(async (cb) =>
+          cb({
+            // The live-plan check finds nothing: the plan is deleted.
+            select: jest.fn().mockReturnValue(mockSelectChain([])),
+            insert: insertEvent,
+          }),
+        );
+
+        await expect(service.initiateRecovery(dto)).rejects.toThrow(
+          'No escrow DEK found. Escrow not enabled.',
+        );
+        expect(insertEvent).not.toHaveBeenCalled();
+        expect(mockKmsService.decryptDek).not.toHaveBeenCalled();
+        expect(
+          mockEmailService.sendRecoveryNotification,
+        ).not.toHaveBeenCalled();
       });
     });
 

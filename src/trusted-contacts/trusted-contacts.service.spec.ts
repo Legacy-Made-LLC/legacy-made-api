@@ -9,6 +9,7 @@ import { EmailService } from '../email/email.service';
 import { EncryptionService } from '../encryption/encryption.service';
 import { EntitlementException } from '../entitlements/entitlements.exception';
 import { EntitlementsService } from '../entitlements/entitlements.service';
+import { PlanAccessService } from '../plan-access/plan-access.service';
 import { PushNotificationsService } from '../push-notifications/push-notifications.service';
 import { InvitationTokenService } from './invitation-token.service';
 import { TrustedContactsService } from './trusted-contacts.service';
@@ -44,6 +45,11 @@ describe('TrustedContactsService', () => {
 
   const mockEntitlementsService = {
     requireQuotaInTx: jest.fn(),
+  };
+
+  // Default: the plan in the route is not deleted.
+  const mockPlanAccessService = {
+    isPlanDeleted: jest.fn().mockResolvedValue(false),
   };
 
   beforeEach(async () => {
@@ -83,6 +89,7 @@ describe('TrustedContactsService', () => {
           useValue: { get: jest.fn(() => 'https://app.test.com') },
         },
         { provide: EntitlementsService, useValue: mockEntitlementsService },
+        { provide: PlanAccessService, useValue: mockPlanAccessService },
       ],
     }).compile();
 

@@ -6,12 +6,14 @@ import { ApiConfigService } from '../config/api-config.service';
 import { R2Service } from './r2.service';
 import { EntitlementsService } from '../entitlements/entitlements.service';
 import { EntitlementException } from '../entitlements/entitlements.exception';
+import { PlanAccessService } from '../plan-access/plan-access.service';
 
 describe('FilesService', () => {
   let service: FilesService;
   let mockDbService: any;
   let mockR2Service: any;
   let mockEntitlementsService: any;
+  let mockPlanAccessService: { isInDeletedPlan: jest.Mock };
 
   const mockFile = {
     id: 'file-123',
@@ -59,6 +61,11 @@ describe('FilesService', () => {
       requireViewPillarAccessInTx: jest.fn().mockResolvedValue(undefined),
     };
 
+    // Default: the record named in the route is not in a deleted plan.
+    mockPlanAccessService = {
+      isInDeletedPlan: jest.fn().mockResolvedValue(false),
+    };
+
     const mockApiConfigService = {
       get: jest.fn().mockImplementation((key: string) => {
         if (key === 'MULTIPART_THRESHOLD_BYTES') {
@@ -75,6 +82,7 @@ describe('FilesService', () => {
         { provide: ApiConfigService, useValue: mockApiConfigService },
         { provide: R2Service, useValue: mockR2Service },
         { provide: EntitlementsService, useValue: mockEntitlementsService },
+        { provide: PlanAccessService, useValue: mockPlanAccessService },
       ],
     }).compile();
 

@@ -5,6 +5,7 @@ import { DbService } from '../db/db.service';
 import { ApiClsService } from '../lib/api-cls.service';
 import { AccessLevel } from '../lib/types/cls';
 import { getPermissionsForAccessLevel } from '../plan-access/plan-permissions';
+import { planIsLive } from '../plans/plans.constants';
 import { plans, trustedContacts, users } from '../schema';
 
 @Injectable()
@@ -23,6 +24,8 @@ export class SharedPlansService {
    * - plans/users RLS only allows own records
    *
    * Security: Explicitly filters by the authenticated user's clerk_user_id.
+   *
+   * A plan its owner deleted is left out until it is restored.
    */
   async findAll() {
     const userId = this.cls.requireUserId();
@@ -51,6 +54,7 @@ export class SharedPlansService {
         .innerJoin(users, eq(users.id, plans.userId))
         .where(
           and(
+            planIsLive(),
             eq(trustedContacts.accessTiming, 'immediate'),
             or(
               and(
@@ -81,6 +85,9 @@ export class SharedPlansService {
 
   /**
    * Get details of a specific shared plan including the user's access level.
+   *
+   * @throws NotFoundException when the plan isn't shared with the user, or
+   *   its owner deleted it
    */
   async findOne(planId: string) {
     const userId = this.cls.requireUserId();
@@ -111,6 +118,7 @@ export class SharedPlansService {
         .where(
           and(
             eq(trustedContacts.planId, planId),
+            planIsLive(),
             eq(trustedContacts.accessTiming, 'immediate'),
             or(
               and(
@@ -180,6 +188,9 @@ export class SharedPlansService {
 
   /**
    * Find a pending invitation for the given plan matching the current user's email.
+   *
+   * @throws NotFoundException when there is none, or the plan is deleted (the
+   *   invitation can't be accepted or declined until the plan is back)
    */
   private async findPendingInvitation(
     tx: Parameters<Parameters<DbService['bypassRls']>[0]>[0],
@@ -191,16 +202,19 @@ export class SharedPlansService {
       throw new NotFoundException('Invitation not found');
     }
 
-    const [trustedContact] = await tx
-      .select()
+    const [found] = await tx
+      .select({ trustedContact: trustedContacts })
       .from(trustedContacts)
+      .innerJoin(plans, eq(plans.id, trustedContacts.planId))
       .where(
         and(
           eq(trustedContacts.planId, planId),
           eq(trustedContacts.email, userEmail),
           eq(trustedContacts.accessStatus, 'pending'),
+          planIsLive(),
         ),
       );
+    const trustedContact = found?.trustedContact;
 
     if (!trustedContact) {
       throw new NotFoundException('Invitation not found');

@@ -2,7 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { and, count, eq, gt, inArray, ne, or, sum } from 'drizzle-orm';
 import { DbService, DrizzleTransaction } from '../db/db.service';
 import { ApiClsService } from '../lib/api-cls.service';
-import { oldestPlanFirst } from '../plans/plans.constants';
+import { oldestPlanFirst, planIsLive } from '../plans/plans.constants';
 import {
   entries,
   files,
@@ -529,6 +529,9 @@ export class EntitlementsService {
    *   one, the count on the user's oldest plan.
    * - family_profiles: plans the user owns beyond their first.
    *
+   * A deleted plan (one in its recovery window) counts toward none of them:
+   * its items, files and contacts are left out until it is restored.
+   *
    * @param planId - the plan the request is for, when there is one
    * @param scope - 'plan' counts the account-wide quotas in `planId` alone
    *   (see usageToReportInTx); the default counts them over the account
@@ -540,11 +543,12 @@ export class EntitlementsService {
     planId?: string,
     scope: 'account' | 'plan' = 'account',
   ): Promise<number> {
-    // Plans whose items count: every plan the user owns, or just this one.
+    // Plans whose items count: every live plan the user owns, or just this
+    // one. A deleted plan's items don't count.
     const inScope =
       scope === 'plan' && planId
-        ? and(eq(plans.userId, userId), eq(plans.id, planId))
-        : eq(plans.userId, userId);
+        ? and(eq(plans.userId, userId), eq(plans.id, planId), planIsLive())
+        : and(eq(plans.userId, userId), planIsLive());
 
     switch (feature) {
       case 'entries': {
@@ -574,7 +578,7 @@ export class EntitlementsService {
 
         if (planId) {
           // The join on plans.userId keeps a planId the user doesn't own
-          // from being counted.
+          // from being counted, and planIsLive() a deleted one.
           const [tcResult] = await tx
             .select({ count: count() })
             .from(trustedContacts)
@@ -583,6 +587,7 @@ export class EntitlementsService {
               and(
                 eq(plans.userId, userId),
                 eq(trustedContacts.planId, planId),
+                planIsLive(),
                 holdsSlot,
               ),
             );
@@ -592,13 +597,16 @@ export class EntitlementsService {
         // No plan in the request (GET /entitlements). Only app versions from
         // before multi-plan ask this way, and they only ever show the user's
         // oldest plan (the one GET /plans/me returns), so report that plan.
+        // Deleted plans are included in "oldest", as in GET /plans/me: when
+        // the oldest plan is deleted those apps have no plan to show, and
+        // the usage is 0 rather than a newer plan's count.
         const [oldestPlan] = await tx
-          .select({ id: plans.id })
+          .select({ id: plans.id, deletedAt: plans.deletedAt })
           .from(plans)
           .where(eq(plans.userId, userId))
           .orderBy(...oldestPlanFirst())
           .limit(1);
-        if (!oldestPlan) return 0;
+        if (!oldestPlan || oldestPlan.deletedAt) return 0;
 
         const [oldestPlanResult] = await tx
           .select({ count: count() })
@@ -679,7 +687,10 @@ export class EntitlementsService {
     );
   }
 
-  /** Number of plans a user owns. */
+  /**
+   * Number of live plans a user owns. A deleted plan (one in its recovery
+   * window) doesn't hold a plan slot.
+   */
   private async countOwnedPlansInTx(
     tx: DrizzleTransaction,
     userId: string,
@@ -687,7 +698,7 @@ export class EntitlementsService {
     const [result] = await tx
       .select({ count: count() })
       .from(plans)
-      .where(eq(plans.userId, userId));
+      .where(and(eq(plans.userId, userId), planIsLive()));
     return result?.count ?? 0;
   }
 

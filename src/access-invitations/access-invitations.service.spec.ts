@@ -268,12 +268,17 @@ describe('AccessInvitationsService', () => {
 
     /** Runs the revoke against a plan whose owner lookup returns `owner`. */
     function setupRevokeMock(owner: Record<string, unknown>) {
-      // Call 1: the caller's trusted contact. Call 2: the plan's owner.
+      // Call 1: the caller's trusted contact, joined to its live plan.
+      // Call 2: the plan's owner.
       const select = jest
         .fn()
         .mockReturnValueOnce({
           from: jest.fn().mockReturnValue({
-            where: jest.fn().mockResolvedValue([acceptedContact]),
+            innerJoin: jest.fn().mockReturnValue({
+              where: jest
+                .fn()
+                .mockResolvedValue([{ trustedContact: acceptedContact }]),
+            }),
           }),
         })
         .mockReturnValueOnce({

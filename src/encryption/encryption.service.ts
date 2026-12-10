@@ -5,12 +5,14 @@ import {
   ConflictException,
   NotFoundException,
 } from '@nestjs/common';
-import { eq, and, sql, desc, inArray, ne } from 'drizzle-orm';
+import { eq, and, sql, desc, inArray, isNotNull, ne } from 'drizzle-orm';
 import { DbService, DrizzleTransaction } from '../db/db.service';
 import { ApiClsService } from '../lib/api-cls.service';
 import { waitForUserRow } from '../lib/wait-for-user';
 import { EmailService } from '../email/email.service';
+import { PlanAccessService } from '../plan-access/plan-access.service';
 import { PushNotificationsService } from '../push-notifications/push-notifications.service';
+import { planIsLive } from '../plans/plans.constants';
 import {
   getPlanDisplay,
   OWNER_FACING_PLAN_COLUMNS,
@@ -66,7 +68,31 @@ export class EncryptionService {
     private readonly kms: KmsService,
     private readonly email: EmailService,
     private readonly pushNotifications: PushNotificationsService,
+    private readonly planAccess: PlanAccessService,
   ) {}
+
+  /**
+   * Whether the plan is a live one the current user can read as its owner.
+   *
+   * For owner-only key routes that never read the plan row (escrow off,
+   * recovery, deleting key copies). A deleted plan's key copies stay stored
+   * for a restore, and RLS still shows them to the owner, so these routes
+   * ask this and answer as they do when the plan has nothing for them.
+   *
+   * @param tx the current user's RLS transaction (plans RLS is owner-only)
+   * @param planId the plan named in the request
+   * @returns false for a deleted plan, and for one the user doesn't own
+   */
+  private async ownsLivePlanInTx(
+    tx: DrizzleTransaction,
+    planId: string,
+  ): Promise<boolean> {
+    const [livePlan] = await tx
+      .select({ id: plans.id })
+      .from(plans)
+      .where(and(eq(plans.id, planId), planIsLive()));
+    return !!livePlan;
+  }
 
   // =========================================================================
   // User Keys
@@ -91,11 +117,12 @@ export class EncryptionService {
     const userId = this.cls.requireUserId();
 
     return this.db.rls(async (tx) => {
-      // Verify plan ownership before inserting DEK
+      // Verify plan ownership before inserting DEK. A deleted plan can't be
+      // set up.
       const [plan] = await tx
         .select({ id: plans.id, e2eeEnabled: plans.e2eeEnabled })
         .from(plans)
-        .where(eq(plans.id, dto.planId));
+        .where(and(eq(plans.id, dto.planId), planIsLive()));
 
       if (!plan) {
         throw new NotFoundException('Plan not found');
@@ -565,7 +592,7 @@ export class EncryptionService {
           forLastName: plans.forLastName,
         })
         .from(plans)
-        .where(eq(plans.id, dto.planId));
+        .where(and(eq(plans.id, dto.planId), planIsLive()));
 
       if (!plan) {
         throw new NotFoundException('Plan not found');
@@ -636,9 +663,18 @@ export class EncryptionService {
   /**
    * Get my DEK copies from a specific owner for a specific plan (I am the recipient).
    * Returns an array (multiple copies at different keyVersions).
+   *
+   * Empty for a deleted plan, for the owner and for a trusted contact alike.
+   * The copies stay stored and come back with a restore.
    */
   async getMyEncryptedDeks(ownerId: string, planId: string) {
     const recipientId = this.cls.requireUserId();
+
+    // A trusted contact can't read the plans table under RLS, so this check
+    // can't be a join in the query below.
+    if (await this.planAccess.isPlanDeleted(planId)) {
+      return [];
+    }
 
     return this.db.rls(async (tx) => {
       return tx
@@ -657,21 +693,29 @@ export class EncryptionService {
   /**
    * List all DEK copies I own (I am the data owner).
    * Optionally filter by planId.
+   *
+   * Copies for a deleted plan are left out. They stay stored and are listed
+   * again after a restore.
    */
   async getEncryptedDeksForOwner(planId?: string) {
     const ownerId = this.cls.requireUserId();
 
     return this.db.rls(async (tx) => {
-      const conditions = [eq(encryptedDeks.ownerId, ownerId)];
+      const conditions = [eq(encryptedDeks.ownerId, ownerId), planIsLive()];
 
       if (planId) {
         conditions.push(eq(encryptedDeks.planId, planId));
       }
 
-      return tx
-        .select()
+      // The owner can read their own plans under RLS, so the join drops
+      // only the copies of deleted plans.
+      const rows = await tx
+        .select({ dek: encryptedDeks })
         .from(encryptedDeks)
+        .innerJoin(plans, eq(plans.id, encryptedDeks.planId))
         .where(and(...conditions));
+
+      return rows.map((row) => row.dek);
     });
   }
 
@@ -692,11 +736,12 @@ export class EncryptionService {
     const ownerId = this.cls.requireUserId();
 
     return this.db.rls(async (tx) => {
-      // Verify plan ownership before rotating DEKs
+      // Verify plan ownership before rotating DEKs. A deleted plan's copies
+      // can't be replaced.
       const [plan] = await tx
         .select({ id: plans.id })
         .from(plans)
-        .where(eq(plans.id, dto.planId));
+        .where(and(eq(plans.id, dto.planId), planIsLive()));
 
       if (!plan) {
         throw new NotFoundException('Plan not found');
@@ -823,6 +868,9 @@ export class EncryptionService {
   /**
    * Delete encrypted DEK copies by type and plan, optionally filtered by key version.
    * Does not touch the user_keys table.
+   *
+   * @throws NotFoundException for a deleted plan: its copies are kept as
+   *   they were, so a restore brings the plan back with the same keys
    */
   async deleteDeks(
     planId: string,
@@ -833,6 +881,16 @@ export class EncryptionService {
     const ownerId = this.cls.requireUserId();
 
     return this.db.rls(async (tx) => {
+      // A plan the user doesn't own still answers { deleted: true } below
+      // (nothing matches); only a deleted plan of their own is refused.
+      const [ownDeletedPlan] = await tx
+        .select({ id: plans.id })
+        .from(plans)
+        .where(and(eq(plans.id, planId), isNotNull(plans.deletedAt)));
+      if (ownDeletedPlan) {
+        throw new NotFoundException('Plan not found');
+      }
+
       const conditions = [
         eq(encryptedDeks.ownerId, ownerId),
         eq(encryptedDeks.planId, planId),
@@ -892,7 +950,7 @@ export class EncryptionService {
       const [plan] = await tx
         .select({ id: plans.id, ...OWNER_FACING_PLAN_COLUMNS })
         .from(plans)
-        .where(eq(plans.id, dto.planId));
+        .where(and(eq(plans.id, dto.planId), planIsLive()));
 
       if (!plan) {
         throw new NotFoundException('Plan not found');
@@ -958,6 +1016,14 @@ export class EncryptionService {
     const userId = this.cls.requireUserId();
 
     const { result, plan } = await this.db.rls(async (tx) => {
+      // A deleted plan keeps its escrow copy for a restore; it reads as a
+      // plan with recovery off.
+      if (!(await this.ownsLivePlanInTx(tx, planId))) {
+        throw new NotFoundException(
+          'No escrow DEK found for this plan. Escrow not enabled.',
+        );
+      }
+
       const deleted = await tx
         .delete(encryptedDeks)
         .where(
@@ -1011,6 +1077,15 @@ export class EncryptionService {
     try {
       // Single RLS transaction: log initiation, fetch escrow DEK, log completion
       const { escrowDek, plan } = await this.db.rls(async (tx) => {
+        // A deleted plan's key can't be recovered; it reads as a plan with
+        // recovery off. Nothing is logged, as for any plan without escrow
+        // (the throw rolls this transaction back).
+        if (!(await this.ownsLivePlanInTx(tx, dto.planId))) {
+          throw new NotFoundException(
+            'No escrow DEK found. Escrow not enabled.',
+          );
+        }
+
         await tx.insert(keyRecoveryEvents).values({
           userId,
           eventType: 'escrow_recovery_initiated' satisfies KeyRecoveryEventType,
@@ -1115,7 +1190,7 @@ export class EncryptionService {
       const [updated] = await tx
         .update(plans)
         .set({ e2eeEnabled: true })
-        .where(eq(plans.id, planId))
+        .where(and(eq(plans.id, planId), planIsLive()))
         .returning();
 
       if (!updated) {
@@ -1134,7 +1209,7 @@ export class EncryptionService {
       const [plan] = await tx
         .select({ id: plans.id, e2eeEnabled: plans.e2eeEnabled })
         .from(plans)
-        .where(eq(plans.id, planId));
+        .where(and(eq(plans.id, planId), planIsLive()));
 
       if (!plan) {
         throw new NotFoundException('Plan not found');
