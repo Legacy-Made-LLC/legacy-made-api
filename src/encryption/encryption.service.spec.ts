@@ -437,8 +437,12 @@ describe('EncryptionService', () => {
     /**
      * A transaction for one registration.
      * @param newestKeyVersion the user's highest key version; null for none
+     * @param keyVersionFloor the highest version of a key the user deleted
      */
-    const txForRegistration = (newestKeyVersion: number | null) => {
+    const txForRegistration = (
+      newestKeyVersion: number | null,
+      keyVersionFloor = 0,
+    ) => {
       const values = jest.fn().mockReturnValue({
         returning: jest.fn().mockResolvedValue([{ keyVersion: 0 }]),
       });
@@ -448,6 +452,7 @@ describe('EncryptionService', () => {
         values,
         // Select 1: the user row (waitForUserRow, before the transaction)
         // Select 2: the newest key version, read under the lock
+        // Select 3: the user's key version floor
         select: jest
           .fn()
           .mockReturnValueOnce(mockSelectRows([{ id: 'user-123' }]))
@@ -457,7 +462,8 @@ describe('EncryptionService', () => {
                 ? []
                 : [{ keyVersion: newestKeyVersion }],
             ),
-          ),
+          )
+          .mockReturnValueOnce(mockSelectRows([{ keyVersionFloor }])),
         insert: jest.fn().mockReturnValue({ values }),
       };
     };
@@ -472,6 +478,24 @@ describe('EncryptionService', () => {
         expect.objectContaining({ keyVersion: 3, keyType: 'device' }),
       );
     });
+
+    it.each([
+      ['the newest key was deleted', 2, 3, 4],
+      ['an older key was deleted', 5, 3, 6],
+      ['every key was deleted', null, 4, 5],
+    ])(
+      'never gives out a deleted key version again when %s',
+      async (_label, newestKeyVersion, keyVersionFloor, expectedVersion) => {
+        const tx = txForRegistration(newestKeyVersion, keyVersionFloor);
+        mockDbService.rls.mockImplementation(async (cb) => cb(tx));
+
+        await service.registerPublicKey({ publicKey: 'pk', keyType: 'device' });
+
+        expect(tx.values).toHaveBeenCalledWith(
+          expect.objectContaining({ keyVersion: expectedVersion }),
+        );
+      },
+    );
 
     it('takes the per-user lock before reading the key versions', async () => {
       const tx = txForRegistration(2);
@@ -549,12 +573,14 @@ describe('EncryptionService', () => {
       newestKeyVersion = null,
       sameKeyVersion = null,
       sameKeyLabel = 'Phone',
+      keyVersionFloor = 0,
     }: {
       plan?: { id: string; e2eeEnabled: boolean } | null;
       planHasDek?: boolean;
       newestKeyVersion?: number | null;
       sameKeyVersion?: number | null;
       sameKeyLabel?: string | null;
+      keyVersionFloor?: number;
     }) => {
       const keyValues = jest.fn().mockResolvedValue(undefined);
       // The label written to an already registered key
@@ -599,7 +625,8 @@ describe('EncryptionService', () => {
                 ? []
                 : [{ keyVersion: newestKeyVersion }],
             ),
-          ),
+          )
+          .mockReturnValueOnce(mockSelectRows([{ keyVersionFloor }])),
         // Insert 1: the key. Insert 2: the DEK copy.
         insert: jest
           .fn()
@@ -607,6 +634,15 @@ describe('EncryptionService', () => {
           .mockReturnValueOnce({ values: dekValues }),
       };
     };
+
+    it('never gives a new key the version of a deleted one', async () => {
+      const tx = txForSetup({ newestKeyVersion: 1, keyVersionFloor: 2 });
+      mockDbService.rls.mockImplementation(async (cb) => cb(tx));
+
+      const result = await service.setupEncryption(dto);
+
+      expect(result).toEqual({ keyVersion: 3, dekId: 'dek-1' });
+    });
 
     it('should register key and store DEK for owned plan', async () => {
       const tx = txForSetup({});

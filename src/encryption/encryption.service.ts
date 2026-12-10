@@ -140,7 +140,7 @@ export class EncryptionService {
 
       const keyVersion =
         registeredKey?.keyVersion ??
-        (await this.maxKeyVersionInTx(tx, userId)) + 1;
+        (await this.nextKeyVersionInTx(tx, userId));
 
       if (!registeredKey) {
         await tx.insert(userKeys).values({
@@ -203,7 +203,7 @@ export class EncryptionService {
           'No keys registered. Register a device key first.',
         );
       }
-      const nextVersion = maxVersion + 1;
+      const nextVersion = await this.nextKeyVersionInTx(tx, userId, maxVersion);
 
       const [key] = await tx
         .insert(userKeys)
@@ -263,9 +263,39 @@ export class EncryptionService {
   }
 
   /**
+   * The version for a key that is about to be registered.
+   *
+   * Higher than every key the user has and every device key they have
+   * deleted, so a version always names one key. Device linking looks a new
+   * device's key up by its version; if a deleted key's version were given
+   * out again, another session could delete that key, register its own and
+   * receive the plan keys meant for the new device.
+   *
+   * Call it after lockUserKeys.
+   *
+   * @param highestCurrentVersion the result of maxKeyVersionInTx, when the
+   *   caller already has it
+   */
+  private async nextKeyVersionInTx(
+    tx: DrizzleTransaction,
+    userId: string,
+    highestCurrentVersion?: number,
+  ): Promise<number> {
+    const highestCurrent =
+      highestCurrentVersion ?? (await this.maxKeyVersionInTx(tx, userId));
+    const [user] = await tx
+      .select({ keyVersionFloor: users.keyVersionFloor })
+      .from(users)
+      .where(eq(users.id, userId));
+    return Math.max(highestCurrent, user?.keyVersionFloor ?? 0) + 1;
+  }
+
+  /**
    * Delete a device key by version for the current user.
    * Only device keys can be deleted — recovery keys must be deregistered
    * through the DEK management endpoints (DELETE /encryption/deks).
+   *
+   * The version is retired: no later key gets it (see nextKeyVersionInTx).
    *
    * Also deletes, in the same transaction, the DEK copies wrapped for this
    * key: the user's own device copies and the copies other plan owners
@@ -275,6 +305,9 @@ export class EncryptionService {
     const userId = this.cls.requireUserId();
 
     return this.db.rls(async (tx) => {
+      // Serialized with key registration, which reads the floor set below.
+      await this.lockUserKeys(tx, userId);
+
       const deleted = await tx
         .delete(userKeys)
         .where(
@@ -291,6 +324,14 @@ export class EncryptionService {
           'Device key not found. Only device keys can be deleted via this endpoint.',
         );
       }
+
+      // The deleted key's version is never given out again.
+      await tx
+        .update(users)
+        .set({
+          keyVersionFloor: sql`GREATEST(${users.keyVersionFloor}, ${keyVersion})`,
+        })
+        .where(eq(users.id, userId));
 
       await this.deleteOwnDeviceCopiesInTx(tx, userId, keyVersion);
       await this.deleteSharedCopiesForKeyInTx(tx, userId, keyVersion);

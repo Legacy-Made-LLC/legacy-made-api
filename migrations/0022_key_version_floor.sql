@@ -1,0 +1,1 @@
+ALTER TABLE "users" ADD COLUMN "key_version_floor" integer DEFAULT 0 NOT NULL;

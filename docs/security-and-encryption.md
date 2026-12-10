@@ -154,7 +154,7 @@ Each user has one or more ECDH key pairs (P-256 curve). Public keys are stored s
 
 ### Multi-Key Model
 
-Each user can register multiple public keys. Each key has a server-assigned `keyVersion` (the highest existing version plus one, so a version can be used again after the newest key is deleted) and a `keyType`:
+Each user can register multiple public keys. Each key has a server-assigned `keyVersion` and a `keyType`. A version is never given out twice: the next one is one more than the highest the account has ever had, including keys that were deleted since (`users.key_version_floor` records the highest deleted version). Device linking names the new device by its key version, so a reused version would let another session put its own key where a deleted device's key was.
 
 | Key Type   | Purpose                                                                   |
 | ---------- | ------------------------------------------------------------------------- |
@@ -176,10 +176,13 @@ Each plan has its own DEK. Encrypted DEK copies are scoped to `(planId, ownerId,
 A user can own several plans: at most one of their own (`plan_type = 'self'`) and plans they manage for other people (`plan_type = 'dependent'`). Each has its own DEK.
 
 - `POST /plans` creates a plan. When the account has active device keys, the request must carry `deks`: the new plan's DEK wrapped for at least one of them (`{ encryptedDek, keyVersion }`), in practice the creating device's own key. Each copy must be for a different active device key. The plan and its copies are inserted in one transaction and the plan starts with `e2ee_enabled = true`, so no plan exists whose key lives only on one device's local store.
-- The app sends a copy for the creating device only. The list of an account's device keys is not proof that each key belongs to the owner: any signed-in session can register one (device linking registers the new device's key before the code is confirmed). A device therefore wraps a plan's DEK only for its own key, and the owner's other devices get a new plan's key the way they get any plan's key: device linking confirmed with the code, Legacy Made recovery, or the recovery document. The recovery document and device linking need something only the owner holds (the 12 words, a device that already has the key). Legacy Made recovery is different by design: when the owner has turned it on for a plan, a signed-in session is enough to get that plan's key back (`POST /encryption/recovery`), and each use sends the owner a security email.
+- The app sends a copy for the creating device only. The list of an account's device keys is not proof that each key belongs to the owner: any signed-in session can register one (device linking registers the new device's key before the code is confirmed). A device therefore wraps a plan's DEK only for its own key, and the owner's other devices get a new plan's key the way they get any plan's key: device linking confirmed with the code, Legacy Made recovery, or the recovery document. The recovery document needs something only the owner holds (the 12 words). Device linking needs a device that already has the key and the code shown on the new one; its limits are listed under T6. Legacy Made recovery is different by design: when the owner has turned it on for a plan, a signed-in session is enough to get that plan's key back (`POST /encryption/recovery`), and each use sends the owner a security email.
 - When the account has no active device key, the request carries no `deks` (an empty array counts as none; sending copies is a `400`). The plan is created without a key and the client sets one up afterwards:
   - Run the First Launch Flow below for that plan. It works whether the account has no keys at all (the first plan) or keys but no active device key (for example only a recovery key, or every device key deactivated).
-- `POST /encryption/deks` lets a signed-in session store a `device` copy for any of the account's device keys, and the server can't tell which key the copy wraps. The app therefore checks a copy it didn't make itself against the plan's encrypted data before using it, and refuses one that opens none of it. A plan with nothing encrypted yet can't be checked; closing that needs devices to confirm each other, which is not built.
+- `POST /encryption/deks` lets a signed-in session store a `device` copy under any positive `keyVersion`, whether or not the account has a key at that version, and the server can't tell which key a copy wraps. A copy on the server is therefore not proof of who made it:
+  - The app checks a key it didn't already hold against the plan's encrypted items before keeping it, and refuses one that opens none of them. This protects a device upgrading from a version before multi-plan: the key it already holds wins over a different server copy as long as it opens one of the plan's items.
+  - The check is not authentication. Item `metadata` is opaque to the server, so the same signed-in session can also add an item encrypted under its own key, and a device with no key of its own for the plan would then accept that key. A plan with nothing encrypted yet can't be checked at all.
+  - Closing this needs devices to confirm each other (a copy signed by a device the owner already trusts). That is not built.
 - A create that races a device being deactivated can leave a plan whose only copy is for the deactivated key. The owner then restores the plan with a recovery method, like any plan no active device holds.
 - That is the whole guarantee: a plan created without `deks` has no key until the client adds one, and a device key registered later gets its copy through the usual `POST /encryption/deks` flow.
 - Recovery-document and escrow copies for the new plan are added afterwards with `POST /encryption/deks` and `POST /encryption/escrow`. A recovery document made before the plan existed doesn't cover it.
@@ -196,7 +199,7 @@ A user can own several plans: at most one of their own (`plan_type = 'self'`) an
 
 1. Client calls `POST /encryption/keys` with `{ publicKey, keyType, deviceLabel? }`
 2. Server takes a per-user advisory lock and determines the next version
-3. Server inserts the new key with `keyVersion: maxExisting + 1`
+3. Server inserts the new key with the next `keyVersion`: one more than the highest version the account has ever had (see Multi-Key Model above; a deleted key's version is not reused)
 4. Client is responsible for re-encrypting DEK copies for the new key version
 
 ### A First Key Without a Plan
@@ -211,7 +214,7 @@ A user can have an account and no plan: someone who was only invited as a truste
 
 ### Key Deletion
 
-`DELETE /encryption/keys/:keyVersion` removes a **device** key and the DEK copies wrapped for it: the user's own `device` copies in the same transaction, then the `contact` copies other plan owners shared with that key. A recovery-document copy saved from that device is kept (it is wrapped with the document's words, not the device key). `PATCH /encryption/keys/:keyVersion/deactivate` removes the same copies and keeps the key row, marked inactive. Only `keyType: 'device'` keys can be deleted via this endpoint — recovery keys are managed through the DEK endpoints (`DELETE /encryption/deks`). Returns 404 if the key version does not exist or is not a device key.
+`DELETE /encryption/keys/:keyVersion` removes a **device** key, retires its version (it raises `users.key_version_floor`, under the same per-user lock key registration takes) and removes the DEK copies wrapped for it: the user's own `device` copies in the same transaction, then the `contact` copies other plan owners shared with that key. A recovery-document copy saved from that device is kept (it is wrapped with the document's words, not the device key). `PATCH /encryption/keys/:keyVersion/deactivate` removes the same copies and keeps the key row, marked inactive. Only `keyType: 'device'` keys can be deleted via this endpoint — recovery keys are managed through the DEK endpoints (`DELETE /encryption/deks`). Returns 404 if the key version does not exist or is not a device key.
 
 ### Key Rotation
 
@@ -317,12 +320,19 @@ If the user has opted into Legacy Made recovery, the new device authenticates vi
 
 Device linking uses a server-side signaling channel. No key material passes through the server.
 
-1. Existing device creates a session: `POST /encryption/device-link/session` — returns a `sessionCode` (random 16-byte base64url, expires in 5 minutes)
-2. New device scans QR code containing the session code
-3. Existing device deposits an encrypted payload: `POST /encryption/device-link/deposit`
-4. New device claims the payload: `POST /encryption/device-link/claim`
+1. New device registers its public key (`POST /encryption/keys`) and receives its `keyVersion`
+2. New device creates a session: `POST /encryption/device-link/session` — returns a `sessionCode` (random 16-byte base64url, expires in 5 minutes)
+3. New device deposits its identity (`userId` and `keyVersion`, not secret) into the session: `POST /encryption/device-link/deposit`, and shows the code
+4. The user types the code into the existing device, which claims the session: `POST /encryption/device-link/claim`
+5. Existing device looks up the public key at that `keyVersion` among the account's own active device keys, wraps each plan's DEK for it and stores the copies with `POST /encryption/deks`
+6. New device polls `GET /encryption/deks` for copies at its key version and unwraps them
 
-In the multi-key model, the payload typically contains device identifiers and public keys for the new device to register its own key pair. The existing device then re-encrypts DEK copies for the new key.
+What the code does and doesn't prove:
+
+- The code ties the existing device to a session of the same account and to a key version. It does not carry the new device's public key, so the existing device wraps for whatever key the server lists at that version.
+- Key versions are never reused, so deleting the new device's key and registering another can't put a different key at the version the code names. The existing device then finds no key and links nothing.
+- The new device accepts a `device` copy that appears at its key version. The server doesn't record who stored a copy, so this relies on the app's check against the plan's encrypted items (see Plans After the First) and has the same limit.
+- Both remaining gaps close when devices confirm each other: the code or QR carries a fingerprint of the new device's public key, and copies are signed by the sending device. That is not built.
 
 Expired sessions are cleaned up by a scheduled cron job (hourly).
 

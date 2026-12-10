@@ -580,6 +580,31 @@ describeIfEnv('DEK copies integration', () => {
       expect(await copiesOnServer()).toEqual(withoutTabletCopy);
     });
 
+    it('never gives a later key the version of a deleted device', async () => {
+      // The tablet (key 2) is the owner's newest key. Device linking looks a
+      // key up by its version, so the version must not come back as another
+      // key.
+      await encryption.deleteKey(2);
+
+      const nextKey = await encryption.registerPublicKey({
+        publicKey: 'another-device',
+        keyType: 'device',
+      });
+
+      expect(nextKey.keyVersion).toBe(3);
+    });
+
+    it('keeps counting from the newest key after a deactivation', async () => {
+      await encryption.deactivateKey(2);
+
+      const nextKey = await encryption.registerPublicKey({
+        publicKey: 'another-device',
+        keyType: 'device',
+      });
+
+      expect(nextKey.keyVersion).toBe(3);
+    });
+
     describe("when it is a trusted contact's device", () => {
       const withoutContactPhoneCopy = [
         `contact:${CONTACT}:2:for-contact-tablet`,

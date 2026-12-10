@@ -147,6 +147,10 @@ export const users = pgTable(
     // Why the user signed up: 'self' (planning for themselves) or 'other'
     // (helping someone else). Set once, from the type of their first plan.
     signupIntent: text('signup_intent'),
+    // The highest key version of any device key this user has deleted. A new
+    // key always gets a higher version, so a deleted key's version is never
+    // given out again (see EncryptionService.nextKeyVersionInTx).
+    keyVersionFloor: integer('key_version_floor').default(0).notNull(),
     createdAt: timestamp('created_at', { withTimezone: true })
       .defaultNow()
       .notNull(),
