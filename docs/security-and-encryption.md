@@ -187,6 +187,18 @@ A user can own several plans: at most one of their own (`plan_type = 'self'`) an
 - That is the whole guarantee: a plan created without `deks` has no key until the client adds one, and a device key registered later gets its copy through the usual `POST /encryption/deks` flow.
 - Recovery-document and escrow copies for the new plan are added afterwards with `POST /encryption/deks` and `POST /encryption/escrow`. A recovery document made before the plan existed doesn't cover it.
 - `GET /plans/me` (app versions before multi-plan) always returns the user's **oldest** plan. Those versions keep one DEK per device, so the plan they see must not change when the user adds a plan from a newer app.
+- It never changes when that plan is deleted either. `GET /plans/me` then answers `426` (`app_update_required`) instead of handing over a plan the device has no key for, and every plan returned to its owner carries `isOriginalPlan`, true only for that oldest plan. An app upgraded from a single-plan version tries its old key on that plan and no other. See Deleted Plans below.
+
+### Deleted Plans
+
+An owner can delete a plan. It then has a 30-day recovery window before it is removed for good. The full rules are in [`plan-deletion.md`](plan-deletion.md); this is what matters for keys.
+
+- **During the window nothing is removed.** Every DEK copy of the plan (device, contact, recovery, escrow) stays stored, so a restore brings the plan back with the same keys.
+- **The plan is invisible.** No route returns or changes its key copies: `GET /encryption/deks` and `GET /encryption/deks/mine/:ownerId` leave them out, and setup, `POST`/`PUT`/`DELETE /encryption/deks`, escrow, recovery and the plan status routes answer as they do for a plan that isn't there. Legacy Made recovery can't be run on a deleted plan.
+- **The gate is in the services, not in RLS.** RLS policies are unchanged and don't look at `plans.deleted_at`; the owner (and an accepted contact) could still read the rows at the database layer. Every service query that decides what a request may see filters on `deleted_at`.
+- **Key changes during the window skip the plan.** A device linked, a recovery document saved, or recovery turned on or off while the plan is deleted doesn't touch its copies. After a restore the plan has the copies it had when it was deleted, and the client adds any missing ones the usual way. The one exception: deleting or deactivating a device key removes that key's copies for every plan, deleted ones included.
+- **After the window** the purge job deletes the plan's stored files, then the plan row; its DEK copies go with it (cascade). If the plan had an escrow copy, an `escrow_revoked` event is recorded with `{ planId, reason: 'plan_purged' }`.
+- **The original plan.** `GET /plans/me` and `isOriginalPlan` are pinned to the account's oldest plan, counting deleted ones. Once a purge removes that plan, `users.plans_me_retired_at` is set: `GET /plans/me` answers `426` from then on and no plan has `isOriginalPlan`. A single-plan app's key belonged to a plan that no longer exists, so it must never be tried on another.
 
 ### First Launch Flow
 
@@ -451,7 +463,7 @@ Audit trail for all KMS recovery operations.
 | `event_type` | TEXT            | `'recovery_key_registered'`, `'recovery_key_deregistered'`, `'escrow_recovery_initiated'`, `'escrow_recovery_completed'`, `'escrow_recovery_failed'`, `'escrow_revoked'` |
 | `ip_address` | TEXT            | Nullable                                                                                                                                                                 |
 | `user_agent` | TEXT            | Nullable                                                                                                                                                                 |
-| `details`    | JSONB           | Nullable — e.g. `{ newPublicKey }` or `{ error }`                                                                                                                        |
+| `details`    | JSONB           | Nullable — e.g. `{ newPublicKey }`, `{ error }`, or `{ planId, reason: 'plan_purged' }` when a deleted plan with an escrow copy is removed for good                      |
 | `created_at` | TIMESTAMPTZ     |                                                                                                                                                                          |
 
 **RLS policies:**
@@ -483,6 +495,8 @@ The existing `files` table includes an `is_encrypted` boolean (`default: false`)
 ### `plans` Table — E2EE Addition
 
 The existing `plans` table includes an `e2ee_enabled` boolean (`default: false`) that tracks whether E2EE has been activated for the plan.
+
+`plans.deleted_at` (nullable) marks a plan its owner deleted. It is not part of any RLS policy; see Deleted Plans in T3.
 
 ---
 
@@ -560,6 +574,8 @@ Security is enforced at multiple independent layers. Bypassing one does not comp
 | **Layer 3 — Signed URLs** | R2 media is never publicly accessible. All reads require a time-limited presigned URL generated by the NestJS API after auth checks pass.                                            |
 | **Layer 4 — E2EE**        | Even if all prior layers were bypassed, all content is encrypted. Without the DEK, ciphertext is useless.                                                                            |
 | **Layer 5 — KMS**         | The recovery key is held in AWS KMS hardware. It cannot be extracted — only used via authenticated API calls, all of which are logged to CloudTrail.                                 |
+
+A deleted plan (see Deleted Plans in T3) is hidden by the API services, between layers 2 and 3. RLS does not hide it. New code that reads `plans`, or reads a plan's rows without going through `PlanAccessGuard`, must filter with `planIsLive()` (`src/plans/plans.constants.ts`) or ask `PlanAccessService`.
 
 ---
 

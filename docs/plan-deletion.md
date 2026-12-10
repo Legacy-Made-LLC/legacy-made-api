@@ -1,0 +1,162 @@
+# Deleting and Restoring a Plan
+
+How a plan is deleted, what "deleted" means for every other route, and how a deleted plan is removed for good.
+
+Code: `src/plans/` (`plans.service.ts`, `plan-purge.service.ts`, `original-plan.ts`, `plans.constants.ts`), gate in `src/plan-access/plan-access.service.ts`.
+
+---
+
+## 1. The rules
+
+- Only a plan's owner can delete it. A trusted contact can't.
+- Deleting removes nothing at once. The plan gets a 30-day recovery window (`PLAN_RECOVERY_WINDOW_DAYS` in `src/plans/plans.constants.ts`). Until it ends, the owner can restore the plan exactly as it was.
+- During the window the plan is invisible on every route except the three below.
+- When the window ends, a daily job removes the plan, everything in it and its stored files for good.
+
+A "day" is exactly 24 hours. The window is measured by the database clock (`clock_timestamp()`), never the API server's.
+
+---
+
+## 2. Endpoints
+
+| Method   | Path                     | Answer                                                                                               |
+| -------- | ------------------------ | ---------------------------------------------------------------------------------------------------- |
+| `DELETE` | `/plans/:planId`         | `200` with the plan, `deletedAt`, `purgeAt` and `isOriginalPlan`                                     |
+| `POST`   | `/plans/:planId/restore` | `200` with the live plan and `isOriginalPlan`                                                        |
+| `GET`    | `/plans/deleted`         | The owner's restorable plans, most recently deleted first, with the same fields as the delete answer |
+
+`purgeAt` is `deletedAt` plus the window: the moment the plan stops being restorable.
+
+**Delete**
+
+- Idempotent. Deleting a plan that is already deleted answers the same body and sends no emails.
+- `404` when the caller doesn't own the plan, or its window has already ended.
+- Deleting the account's only plan is allowed.
+
+**Restore**
+
+- Needs a free plan slot, checked with the same rule and the same per-user lock as `POST /plans`. No slot: the usual plan-limit error (`EntitlementException`, `QUOTA_EXCEEDED`, feature `family_profiles`).
+- `409` for a self plan when the account already has another live self plan.
+- `404` when the caller doesn't own the plan, the window has ended, or the plan was already removed.
+- Item, file and storage limits are **not** checked. Everything in the plan comes back, even if the account is then over a limit; the limits apply to the next thing the user adds.
+- Restoring a plan that isn't deleted answers the plan and sends no emails.
+
+**Rate limit:** delete and restore share one limit (`PLAN_DELETE_RESTORE_THROTTLE` in `plans.controller.ts`), sized from the most plans an account can own, so deleting or restoring every plan in one pass fits.
+
+---
+
+## 3. A deleted plan everywhere else
+
+**Row-level security is unchanged.** No policy looks at `deleted_at`, so the database still lets the owner and accepted contacts read a deleted plan's rows. The gate is in the services, and every query that reads `plans` to decide what a request may see or count must include `planIsLive()`.
+
+Why not RLS: the owner must still list and restore the plan, and the purge job must still reach it. A policy would need those exceptions; a service-level gate keeps them in one place.
+
+Where the gate is:
+
+| Route group                                                  | How a deleted plan is refused                                                                                                                                                        |
+| ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Anything under `/plans/:planId/...` behind `PlanAccessGuard` | `PlanAccessService.getPlanAccess` finds only live plans, so the guard answers `403`, the same as for a plan that doesn't exist. Owner and contacts alike.                            |
+| `PATCH /plans/:planId`, `GET /plans`                         | Live plans only.                                                                                                                                                                     |
+| Entries, wishes and messages by id                           | Looked up by id **and** the route's plan, so a record of a deleted plan can't be reached through another plan's route.                                                               |
+| Files (upload, download, share links)                        | `FilesService` checks the file's or parent record's plan (`isInDeletedPlan`) and answers `404`. Public share links stop working.                                                     |
+| Trusted contacts, invitations, shared plans                  | Lists leave the plan out; routes naming it answer `404`. A contact can't accept, decline or leave during the window, and an invitation link doesn't work until the plan is restored. |
+| Encryption (`/encryption/deks`, escrow, recovery, status)    | A deleted plan answers as an unknown one. Key copies are neither returned nor changed.                                                                                               |
+
+What stays as it is during the window, so a restore brings back the same plan:
+
+- Entries, wishes, messages, files and stored objects.
+- Trusted-contact rows and their status.
+- Every key copy (device, contact, recovery, escrow).
+
+One thing the gate can't undo: a download link issued before the delete stays valid until it expires (up to one hour).
+
+---
+
+## 4. Limits
+
+- A deleted plan holds no plan slot. A user at their plan limit can delete a plan and create another.
+- Its entries, wishes, files and storage are not counted in the pooled account limits.
+- Restore re-checks the plan limit only (see above).
+
+---
+
+## 5. `GET /plans/me` and `isOriginalPlan`
+
+App versions before multi-plan (1.4.0 and older) hold one key, and it belongs to the account's **original plan**: the oldest plan the account has ever had, counting deleted ones (ordered by `created_at`, then `id`).
+
+`GET /plans/me` never hands such an app a different plan:
+
+| State of the original plan | `GET /plans/me`                                          |
+| -------------------------- | -------------------------------------------------------- |
+| Live                       | Returns it                                               |
+| Deleted, in its window     | `426`, code `app_update_required`                        |
+| Restored                   | Returns it again                                         |
+| Removed for good           | `426` from then on, whatever plans the account has later |
+
+The `426` body has the same shape as an entitlement error: `{ "message": "Please update Legacy Made to keep using your plans.", "code": "app_update_required" }`.
+
+The last row is what `users.plans_me_retired_at` is for. The purge job sets it in the same transaction that removes the account's oldest plan. Without it, the next-oldest plan would look like the original one.
+
+**`isOriginalPlan`** tells newer apps the same thing. An app upgraded from 1.4.0 must try its old key on the original plan only.
+
+- On every plan returned to its owner: `GET /plans`, `GET /plans/deleted`, `GET /plans/me`, and the create, update, delete and restore answers.
+- True for at most one plan: the original plan, while `plans_me_retired_at` is null. It stays true on that plan while it is in its window (so it shows in `GET /plans/deleted`, and no live plan has it).
+- False on every plan once the original plan was removed for good.
+- An account whose first plan was created by a multi-plan app still has it true on that plan: it is the oldest.
+- Not on a trusted contact's view of a shared plan. It would say something about the owner's other plans.
+
+`/plans/me`, the purge job and the flag all read the oldest plan through `readOriginalPlanStateInTx` (`src/plans/original-plan.ts`), in one statement, so they can't disagree.
+
+---
+
+## 6. The purge job
+
+`PlanPurgeService.purgeExpiredPlans` runs in the API process once a day at 04:00 server time.
+
+For each plan whose window has ended, in its own transaction:
+
+1. Claim the plan row with `FOR UPDATE SKIP LOCKED`, re-checking that the window has ended. Several API instances can run the job at once; each plan is purged by one of them and none waits.
+2. Delete the plan's stored objects (files and their thumbnails).
+3. If the plan is the account's oldest, set `users.plans_me_retired_at`.
+4. If the plan had a Legacy Made recovery (escrow) copy, record an `escrow_revoked` event with `{ planId, reason: 'plan_purged' }`.
+5. Delete the plan row. The database cascades to entries, wishes, messages, files, progress, the activity log, trusted contacts and key copies.
+
+Failure handling:
+
+- A storage failure rolls the transaction back and leaves the plan for the next run. Objects already deleted stay deleted; deleting a missing object is not an error.
+- One plan failing doesn't stop the others.
+- Each run logs `deleted_plans_purged` with `purged`, `skipped` and `failed` counts. A failed plan logs `deleted_plan_purge_failed`.
+
+A restore and a purge of the same plan can't both win: both lock the plan row, and a plan past its window is not restorable even when a purge of it has failed.
+
+Nothing is emailed at purge time.
+
+After a purge, a few things still name the plan's id and now point at nothing: older `key_recovery_events.details.planId` values, invitation links (they answer `404`), and download links issued before the delete (they fail once the object is gone).
+
+---
+
+## 7. Emails
+
+| When          | To                            | Template                                                                          |
+| ------------- | ----------------------------- | --------------------------------------------------------------------------------- |
+| Plan deleted  | Owner                         | `plan-deleted-owner.tsx`: what was deleted, and the date it can be restored until |
+| Plan deleted  | Each accepted trusted contact | `plan-deleted-contact.tsx`                                                        |
+| Plan restored | Each accepted trusted contact | `plan-restored-contact.tsx`                                                       |
+
+- Sent after the change is committed. A failed email is logged and doesn't fail the request.
+- Pending, declined and revoked contacts get nothing.
+- A dependent plan's private name for its subject (`for_called_name`, such as "Mom") appears only in the email to the owner. Contacts see the subject's first name.
+- The restore-by date in the owner's email is in the owner's time zone (`user_preferences.timezone`, UTC when unset).
+- A repeated delete or restore sends nothing, so two requests at once produce one round of emails.
+
+---
+
+## 8. Schema
+
+Migration `0023_plan_delete.sql`:
+
+- `plans.deleted_at` (nullable timestamp). Null means live.
+- `users.plans_me_retired_at` (nullable timestamp). See section 5.
+- The one-self-plan-per-account unique index now covers live plans only (`WHERE plan_type = 'self' AND deleted_at IS NULL`), so a user can delete their own plan and start a new one. Restore checks for the conflict before the index would.
+
+`DbService` checks the index definition at boot and logs an error if it is missing or is the old one.
