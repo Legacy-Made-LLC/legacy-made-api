@@ -84,6 +84,22 @@ describe('TrustedContactsService', () => {
     expect(service).toBeDefined();
   });
 
+  /** Makes the invitee lookup find an existing account, so a push is sent. */
+  function mockInviteeHasAccount() {
+    mockDbService.bypassRls.mockImplementation(async (cb) => {
+      const tx = {
+        select: jest.fn().mockReturnValue({
+          from: jest.fn().mockReturnValue({
+            where: jest.fn().mockReturnValue({
+              limit: jest.fn().mockResolvedValue([{ id: 'invitee-1' }]),
+            }),
+          }),
+        }),
+      };
+      return cb(tx);
+    });
+  }
+
   describe('create', () => {
     const basePlan = {
       ownerId: 'owner-1',
@@ -102,13 +118,20 @@ describe('TrustedContactsService', () => {
       accessStatus: 'pending',
     };
 
-    function setupCreateMock(opts?: { existing?: boolean }) {
+    function setupCreateMock(opts?: {
+      existing?: boolean;
+      plan?: Record<string, unknown>;
+      contact?: Record<string, unknown>;
+    }) {
+      const plan = opts?.plan ?? basePlan;
+      const contact = { ...baseContact, ...opts?.contact };
+
       mockDbService.rls.mockImplementation(async (cb) => {
         const insertWhere = jest
           .fn()
           .mockResolvedValue(
             opts?.existing
-              ? [{ ...baseContact, accessStatus: 'revoked_by_owner' }]
+              ? [{ ...contact, accessStatus: 'revoked_by_owner' }]
               : [],
           );
 
@@ -117,13 +140,13 @@ describe('TrustedContactsService', () => {
             from: jest.fn().mockReturnValue({
               where: jest.fn().mockResolvedValue([]),
               innerJoin: jest.fn().mockReturnValue({
-                where: jest.fn().mockResolvedValue([basePlan]),
+                where: jest.fn().mockResolvedValue([plan]),
               }),
             }),
           }),
           insert: jest.fn().mockReturnValue({
             values: jest.fn().mockReturnValue({
-              returning: jest.fn().mockResolvedValue([baseContact]),
+              returning: jest.fn().mockResolvedValue([contact]),
               onConflictDoUpdate: jest.fn().mockReturnValue({
                 set: jest.fn(),
               }),
@@ -132,7 +155,7 @@ describe('TrustedContactsService', () => {
           update: jest.fn().mockReturnValue({
             set: jest.fn().mockReturnValue({
               where: jest.fn().mockReturnValue({
-                returning: jest.fn().mockResolvedValue([baseContact]),
+                returning: jest.fn().mockResolvedValue([contact]),
               }),
             }),
           }),
@@ -152,7 +175,7 @@ describe('TrustedContactsService', () => {
           return {
             from: jest.fn().mockReturnValue({
               innerJoin: jest.fn().mockReturnValue({
-                where: jest.fn().mockResolvedValue([basePlan]),
+                where: jest.fn().mockResolvedValue([plan]),
               }),
             }),
           };
@@ -196,6 +219,198 @@ describe('TrustedContactsService', () => {
       const result = await service.create('plan-1', dto);
       expect(result).toBeDefined();
       expect(result.email).toBe('contact@test.com');
+    });
+
+    describe('invitation wording', () => {
+      const dto = {
+        email: 'dana@test.com',
+        firstName: 'Dana',
+        lastName: 'Okafor',
+        accessLevel: 'full_view' as const,
+        accessTiming: 'immediate' as const,
+      };
+      const contact = {
+        email: 'dana@test.com',
+        firstName: 'Dana',
+        lastName: 'Okafor',
+      };
+      const selfPlan = {
+        ownerId: 'owner-1',
+        ownerFirstName: 'Sam',
+        ownerLastName: 'Rivera',
+        planType: 'self',
+        forName: null,
+        forLastName: null,
+      };
+      const dependentPlan = {
+        ...selfPlan,
+        planType: 'dependent',
+        forName: 'Linda',
+        forLastName: 'Rivera',
+      };
+
+      it('names only the owner in the email for a self plan', async () => {
+        setupCreateMock({ plan: selfPlan, contact });
+
+        await service.create('plan-1', dto);
+
+        expect(mockEmailService.sendInvitation).toHaveBeenCalledWith({
+          to: 'dana@test.com',
+          contactFirstName: 'Dana',
+          ownerName: 'Sam Rivera',
+          accessLevel: 'full_view',
+          accessTiming: 'immediate',
+          invitationUrl: 'https://app.test.com/invitations/mock-token',
+          dependentSubject: undefined,
+        });
+      });
+
+      it('names the person the plan is for in the email for a dependent plan', async () => {
+        setupCreateMock({ plan: dependentPlan, contact });
+
+        await service.create('plan-1', dto);
+
+        expect(mockEmailService.sendInvitation).toHaveBeenCalledWith(
+          expect.objectContaining({
+            ownerName: 'Sam Rivera',
+            dependentSubject: { fullName: 'Linda Rivera', firstName: 'Linda' },
+          }),
+        );
+      });
+
+      it('uses only the first name when a dependent plan has no last name', async () => {
+        setupCreateMock({
+          plan: { ...dependentPlan, forLastName: null },
+          contact,
+        });
+
+        await service.create('plan-1', dto);
+
+        expect(mockEmailService.sendInvitation).toHaveBeenCalledWith(
+          expect.objectContaining({
+            dependentSubject: { fullName: 'Linda', firstName: 'Linda' },
+          }),
+        );
+      });
+
+      it('keeps the push wording for a self plan', async () => {
+        setupCreateMock({ plan: selfPlan, contact });
+        mockInviteeHasAccount();
+
+        await service.create('plan-1', dto);
+
+        expect(mockPushNotificationsService.sendToUser).toHaveBeenCalledWith(
+          'invitee-1',
+          "You've Been Invited",
+          'Sam Rivera invited you as a trusted contact.',
+          { type: 'invitation_received', planId: 'plan-1' },
+        );
+      });
+
+      it('names whose plan it is in the push for a dependent plan', async () => {
+        setupCreateMock({ plan: dependentPlan, contact });
+        mockInviteeHasAccount();
+
+        await service.create('plan-1', dto);
+
+        expect(mockPushNotificationsService.sendToUser).toHaveBeenCalledWith(
+          'invitee-1',
+          "You've Been Invited",
+          "Sam Rivera invited you as a trusted contact for Linda Rivera's plan.",
+          { type: 'invitation_received', planId: 'plan-1' },
+        );
+      });
+    });
+  });
+
+  describe('resendInvitation', () => {
+    const pendingContact = {
+      id: 'tc-1',
+      planId: 'plan-1',
+      email: 'dana@test.com',
+      firstName: 'Dana',
+      lastName: 'Okafor',
+      accessLevel: 'full_edit',
+      accessTiming: 'upon_passing',
+      accessStatus: 'pending',
+    };
+
+    function setupResendMock(plan: Record<string, unknown>) {
+      mockDbService.rls.mockImplementation(async (cb) => {
+        const tx = {
+          // Call 1: the trusted contact. Call 2: the plan with its owner.
+          select: jest
+            .fn()
+            .mockReturnValueOnce({
+              from: jest.fn().mockReturnValue({
+                where: jest.fn().mockResolvedValue([pendingContact]),
+              }),
+            })
+            .mockReturnValueOnce({
+              from: jest.fn().mockReturnValue({
+                innerJoin: jest.fn().mockReturnValue({
+                  where: jest.fn().mockResolvedValue([plan]),
+                }),
+              }),
+            }),
+        };
+        return cb(tx);
+      });
+    }
+
+    it('keeps the self plan wording', async () => {
+      setupResendMock({
+        ownerFirstName: 'Sam',
+        ownerLastName: 'Rivera',
+        planType: 'self',
+        forName: null,
+        forLastName: null,
+      });
+      mockInviteeHasAccount();
+
+      await service.resendInvitation('tc-1', 'plan-1');
+
+      expect(mockEmailService.sendInvitation).toHaveBeenCalledWith({
+        to: 'dana@test.com',
+        contactFirstName: 'Dana',
+        ownerName: 'Sam Rivera',
+        accessLevel: 'full_edit',
+        accessTiming: 'upon_passing',
+        invitationUrl: 'https://app.test.com/invitations/mock-token',
+        dependentSubject: undefined,
+      });
+      expect(mockPushNotificationsService.sendToUser).toHaveBeenCalledWith(
+        'invitee-1',
+        "You've Been Invited",
+        'Sam Rivera invited you as a trusted contact.',
+        { type: 'invitation_received', planId: 'plan-1' },
+      );
+    });
+
+    it('names the person the plan is for on a dependent plan', async () => {
+      setupResendMock({
+        ownerFirstName: 'Sam',
+        ownerLastName: 'Rivera',
+        planType: 'dependent',
+        forName: 'Linda',
+        forLastName: 'Rivera',
+      });
+      mockInviteeHasAccount();
+
+      await service.resendInvitation('tc-1', 'plan-1');
+
+      expect(mockEmailService.sendInvitation).toHaveBeenCalledWith(
+        expect.objectContaining({
+          ownerName: 'Sam Rivera',
+          dependentSubject: { fullName: 'Linda Rivera', firstName: 'Linda' },
+        }),
+      );
+      expect(mockPushNotificationsService.sendToUser).toHaveBeenCalledWith(
+        'invitee-1',
+        "You've Been Invited",
+        "Sam Rivera invited you as a trusted contact for Linda Rivera's plan.",
+        { type: 'invitation_received', planId: 'plan-1' },
+      );
     });
   });
 });

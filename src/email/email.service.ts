@@ -4,6 +4,7 @@ import { ContactProperties, LoopsClient } from 'loops';
 import { Resend } from 'resend';
 import { ApiConfigService } from '../config/api-config.service';
 import { AccessLevel } from '../lib/types/cls';
+import { DependentPlanSubject } from '../plans/plan-display';
 import { AccessAcceptedEmail } from './templates/access-accepted';
 import { AccessDeclinedEmail } from './templates/access-declined';
 import { AccessRevokedByContactEmail } from './templates/access-revoked-by-contact';
@@ -21,9 +22,26 @@ export interface SendInvitationEmailData {
   accessLevel: AccessLevel;
   accessTiming: 'immediate' | 'upon_passing';
   invitationUrl: string;
+  /**
+   * Dependent plans only: the person the owner manages the plan for.
+   * Omit for a self plan.
+   */
+  dependentSubject?: DependentPlanSubject;
 }
 
-export interface SendAccessAcceptedEmailData {
+/**
+ * Fields shared by emails sent to a plan's owner about one of their plans.
+ */
+interface OwnerPlanEmailData {
+  /**
+   * Dependent plans only: what the owner calls the person the plan is about
+   * (the called name, else the first name). Omit for a self plan, where the
+   * email says "your". Only ever sent to the owner.
+   */
+  planSubjectName?: string;
+}
+
+export interface SendAccessAcceptedEmailData extends OwnerPlanEmailData {
   to: string;
   ownerFirstName: string;
   contactName: string;
@@ -31,21 +49,21 @@ export interface SendAccessAcceptedEmailData {
   acceptedAt: Date;
 }
 
-export interface SendAccessDeclinedEmailData {
+export interface SendAccessDeclinedEmailData extends OwnerPlanEmailData {
   to: string;
   ownerFirstName: string;
   contactName: string;
   declinedAt: Date;
 }
 
-export interface SendAccessRevokedEmailData {
+export interface SendAccessRevokedEmailData extends OwnerPlanEmailData {
   to: string;
   ownerFirstName: string;
   contactName: string;
   revokedAt: Date;
 }
 
-export interface SendRecoveryNotificationData {
+export interface SendRecoveryNotificationData extends OwnerPlanEmailData {
   to: string;
   firstName: string;
   ipAddress?: string;
@@ -53,13 +71,13 @@ export interface SendRecoveryNotificationData {
   recoveredAt: Date;
 }
 
-export interface SendEscrowEnabledEmailData {
+export interface SendEscrowEnabledEmailData extends OwnerPlanEmailData {
   to: string;
   firstName: string;
   enabledAt: Date;
 }
 
-export interface SendEscrowRevokedEmailData {
+export interface SendEscrowRevokedEmailData extends OwnerPlanEmailData {
   to: string;
   firstName: string;
   revokedAt: Date;
@@ -71,6 +89,16 @@ export interface UpdateSubscriberPropertiesData {
   firstName: string | null;
   lastName: string | null;
   signedUpAt?: Date | null;
+}
+
+/**
+ * Possessive for a plan in text sent to its owner.
+ *
+ * @param data email data; `planSubjectName` is set only for dependent plans
+ * @returns "your" for a self plan, or e.g. "Mom's" for a dependent plan
+ */
+function ownerPlanPossessive(data: OwnerPlanEmailData): string {
+  return data.planSubjectName ? `${data.planSubjectName}'s` : 'your';
 }
 
 @Injectable()
@@ -93,44 +121,55 @@ export class EmailService {
   }
 
   /**
-   * Send invitation email to trusted contact
+   * Send invitation email to trusted contact.
+   * For a dependent plan the email says who invited them and whose plan it is.
    */
   async sendInvitation(data: SendInvitationEmailData): Promise<void> {
     try {
       let emailHtml: string;
       let subject: string;
+      const { ownerName, dependentSubject } = data;
 
       if (data.accessTiming === 'upon_passing') {
         // Upon passing invitation
         emailHtml = await render(
           InvitationUponPassingEmail({
             contactFirstName: data.contactFirstName,
-            ownerName: data.ownerName,
+            ownerName,
             invitationUrl: data.invitationUrl,
+            dependentSubject,
           }),
         );
-        subject = `You've been designated as a trusted contact for ${data.ownerName}'s legacy plan`;
+        subject = dependentSubject
+          ? `${ownerName} named you a trusted contact for ${dependentSubject.fullName}'s legacy plan`
+          : `You've been designated as a trusted contact for ${ownerName}'s legacy plan`;
       } else if (data.accessLevel === 'full_edit') {
         // Immediate edit access
         emailHtml = await render(
           InvitationImmediateEditEmail({
             contactFirstName: data.contactFirstName,
-            ownerName: data.ownerName,
+            ownerName,
             invitationUrl: data.invitationUrl,
+            dependentSubject,
           }),
         );
-        subject = `You've been invited to help manage ${data.ownerName}'s Legacy Made plan`;
+        subject = dependentSubject
+          ? `${ownerName} invited you to help manage ${dependentSubject.fullName}'s Legacy Made plan`
+          : `You've been invited to help manage ${ownerName}'s Legacy Made plan`;
       } else {
         // Immediate view access (full_view or limited_view)
         emailHtml = await render(
           InvitationImmediateViewEmail({
             contactFirstName: data.contactFirstName,
-            ownerName: data.ownerName,
+            ownerName,
             accessLevel: data.accessLevel,
             invitationUrl: data.invitationUrl,
+            dependentSubject,
           }),
         );
-        subject = `You've been invited to view ${data.ownerName}'s Legacy Made plan`;
+        subject = dependentSubject
+          ? `${ownerName} invited you to view ${dependentSubject.fullName}'s Legacy Made plan`
+          : `You've been invited to view ${ownerName}'s Legacy Made plan`;
       }
 
       await this.resend.emails.send({
@@ -159,6 +198,7 @@ export class EmailService {
           contactName: data.contactName,
           accessLevel: data.accessLevel,
           acceptedAt: data.acceptedAt,
+          planSubjectName: data.planSubjectName,
         }),
       );
 
@@ -166,7 +206,7 @@ export class EmailService {
         from: this.fromUpdates,
         replyTo: this.supportEmail,
         to: data.to,
-        subject: `${data.contactName} accepted your invitation to access your Legacy Made plan`,
+        subject: `${data.contactName} accepted your invitation to access ${ownerPlanPossessive(data)} Legacy Made plan`,
         html: emailHtml,
       });
 
@@ -190,6 +230,7 @@ export class EmailService {
           ownerFirstName: data.ownerFirstName,
           contactName: data.contactName,
           declinedAt: data.declinedAt,
+          planSubjectName: data.planSubjectName,
         }),
       );
 
@@ -197,7 +238,7 @@ export class EmailService {
         from: this.fromUpdates,
         replyTo: this.supportEmail,
         to: data.to,
-        subject: `${data.contactName} declined your invitation to access your Legacy Made plan`,
+        subject: `${data.contactName} declined your invitation to access ${ownerPlanPossessive(data)} Legacy Made plan`,
         html: emailHtml,
       });
 
@@ -223,6 +264,7 @@ export class EmailService {
           ownerFirstName: data.ownerFirstName,
           contactName: data.contactName,
           revokedAt: data.revokedAt,
+          planSubjectName: data.planSubjectName,
         }),
       );
 
@@ -230,7 +272,7 @@ export class EmailService {
         from: this.fromUpdates,
         replyTo: this.supportEmail,
         to: data.to,
-        subject: `${data.contactName} has removed their access to your Legacy Made plan`,
+        subject: `${data.contactName} has removed their access to ${ownerPlanPossessive(data)} Legacy Made plan`,
         html: emailHtml,
       });
 
@@ -258,6 +300,7 @@ export class EmailService {
           userAgent: data.userAgent,
           recoveredAt: data.recoveredAt,
           supportEmail: this.supportEmail,
+          planSubjectName: data.planSubjectName,
         }),
       );
 
@@ -265,7 +308,9 @@ export class EmailService {
         from: this.fromUpdates,
         replyTo: this.supportEmail,
         to: data.to,
-        subject: 'Key recovery performed on your Legacy Made account',
+        subject: data.planSubjectName
+          ? `Key recovery performed for ${data.planSubjectName}'s Legacy Made plan`
+          : 'Key recovery performed on your Legacy Made account',
         html: emailHtml,
       });
 
@@ -291,6 +336,7 @@ export class EmailService {
           firstName: data.firstName,
           enabledAt: data.enabledAt,
           supportEmail: this.supportEmail,
+          planSubjectName: data.planSubjectName,
         }),
       );
 
@@ -298,7 +344,9 @@ export class EmailService {
         from: this.fromUpdates,
         replyTo: this.supportEmail,
         to: data.to,
-        subject: 'Legacy Made recovery has been turned on',
+        subject: data.planSubjectName
+          ? `Legacy Made recovery has been turned on for ${data.planSubjectName}'s plan`
+          : 'Legacy Made recovery has been turned on',
         html: emailHtml,
       });
 
@@ -324,6 +372,7 @@ export class EmailService {
           firstName: data.firstName,
           revokedAt: data.revokedAt,
           supportEmail: this.supportEmail,
+          planSubjectName: data.planSubjectName,
         }),
       );
 
@@ -331,7 +380,9 @@ export class EmailService {
         from: this.fromUpdates,
         replyTo: this.supportEmail,
         to: data.to,
-        subject: 'Legacy Made recovery has been turned off',
+        subject: data.planSubjectName
+          ? `Legacy Made recovery has been turned off for ${data.planSubjectName}'s plan`
+          : 'Legacy Made recovery has been turned off',
         html: emailHtml,
       });
 

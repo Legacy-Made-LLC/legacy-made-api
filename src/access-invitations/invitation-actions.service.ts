@@ -6,6 +6,7 @@ import { EmailService } from '../email/email.service';
 import { EncryptionService } from '../encryption/encryption.service';
 import { PushNotificationsService } from '../push-notifications/push-notifications.service';
 import { AccessLevel } from '../lib/types/cls';
+import { getPlanDisplay } from '../plans/plan-display';
 import {
   plans,
   trustedContacts,
@@ -127,6 +128,9 @@ export class InvitationActionsService {
         id: users.id,
         email: users.email,
         firstName: users.firstName,
+        planType: plans.planType,
+        forName: plans.forName,
+        forCalledName: plans.forCalledName,
       })
       .from(plans)
       .innerJoin(users, eq(plans.userId, users.id))
@@ -142,6 +146,10 @@ export class InvitationActionsService {
     const contactName =
       `${trustedContact.firstName} ${trustedContact.lastName}`.trim();
 
+    // Dependent plans: what the owner calls the plan's subject ("Mom").
+    // Everything below goes to the owner, so the called name is fine here.
+    const planSubjectName = getPlanDisplay(owner).ownerFacingName ?? undefined;
+
     // Send email notification
     if (owner.email) {
       try {
@@ -152,6 +160,7 @@ export class InvitationActionsService {
             contactName,
             accessLevel: trustedContact.accessLevel as AccessLevel,
             acceptedAt: new Date(),
+            planSubjectName,
           });
         } else {
           await this.emailService.sendAccessDeclined({
@@ -159,6 +168,7 @@ export class InvitationActionsService {
             ownerFirstName: owner.firstName ?? 'there',
             contactName,
             declinedAt: new Date(),
+            planSubjectName,
           });
         }
       } catch (error) {
@@ -177,9 +187,16 @@ export class InvitationActionsService {
     try {
       if (statusChange === 'accepted') {
         const dekShared = options?.dekAlreadyShared ?? false;
-        const message = dekShared
-          ? `${contactName} accepted your invitation and now has access to your plan.`
-          : `${contactName} accepted your invitation. Share your encryption key to grant access.`;
+        let message: string;
+        if (planSubjectName) {
+          message = dekShared
+            ? `${contactName} accepted your invitation and now has access to ${planSubjectName}'s plan.`
+            : `${contactName} accepted your invitation to ${planSubjectName}'s plan. Share your encryption key to grant access.`;
+        } else {
+          message = dekShared
+            ? `${contactName} accepted your invitation and now has access to your plan.`
+            : `${contactName} accepted your invitation. Share your encryption key to grant access.`;
+        }
 
         await this.pushNotifications.sendToUser(
           owner.id,
@@ -195,7 +212,9 @@ export class InvitationActionsService {
         await this.pushNotifications.sendToUser(
           owner.id,
           'Invitation Declined',
-          `${contactName} declined your invitation.`,
+          planSubjectName
+            ? `${contactName} declined your invitation to ${planSubjectName}'s plan.`
+            : `${contactName} declined your invitation.`,
           { type: 'invitation_declined', planId: trustedContact.planId },
         );
       }

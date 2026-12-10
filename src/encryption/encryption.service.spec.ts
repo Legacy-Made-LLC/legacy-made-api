@@ -13,6 +13,7 @@ import { KmsService } from './kms.service';
 import { SetupEncryptionDto } from './dto/setup-encryption.dto';
 import { EnableEscrowDto } from './dto/enable-escrow.dto';
 import { StoreEncryptedDekDto } from './dto/store-encrypted-dek.dto';
+import { InitiateRecoveryDto } from './dto/initiate-recovery.dto';
 
 /** Helper: creates a chainable mock that resolves to `result` at the terminal method. */
 function mockSelectChain(result: unknown[]) {
@@ -813,6 +814,312 @@ describe('EncryptionService', () => {
 
       const result = await service.resolveUserIdByEmail('nobody@test.com');
       expect(result).toBeNull();
+    });
+  });
+
+  // =========================================================================
+  // Plan naming in notifications (self vs dependent plans)
+  // =========================================================================
+
+  describe('plan naming in notifications', () => {
+    const selfPlan = {
+      id: 'plan-123',
+      planType: 'self',
+      forName: null,
+      forLastName: null,
+      forCalledName: null,
+    };
+
+    const dependentPlan = {
+      id: 'plan-123',
+      planType: 'dependent',
+      forName: 'Linda',
+      forLastName: 'Rivera',
+      forCalledName: 'Mom',
+    };
+
+    /** Makes the notification's user lookup return the plan's owner. */
+    function mockOwnerLookup() {
+      mockDbService.bypassRls.mockImplementation(async (cb) => {
+        const tx = {
+          select: jest
+            .fn()
+            .mockReturnValue(
+              mockSelectChain([{ email: 'sam@test.com', firstName: 'Sam' }]),
+            ),
+        };
+        return cb(tx);
+      });
+    }
+
+    describe('enableEscrow', () => {
+      const dto: EnableEscrowDto = {
+        planId: 'plan-123',
+        encryptedDek: 'client-rsa-oaep-ciphertext',
+      };
+
+      /** Runs enableEscrow against a plan row; see the two rls calls above. */
+      async function enableEscrowFor(plan: Record<string, unknown>) {
+        mockKmsService.decryptDek.mockResolvedValue(Buffer.from('dek'));
+        mockDbService.rls
+          .mockImplementationOnce(async (cb) =>
+            cb({ select: jest.fn().mockReturnValue(mockSelectChain([plan])) }),
+          )
+          .mockImplementationOnce(async (cb) =>
+            cb({
+              insert: jest.fn().mockReturnValue({
+                values: jest.fn().mockReturnValue({
+                  onConflictDoUpdate: jest.fn().mockReturnValue({
+                    returning: jest.fn().mockResolvedValue([{ id: 'dek-1' }]),
+                  }),
+                }),
+              }),
+            }),
+          );
+        mockOwnerLookup();
+
+        await service.enableEscrow(dto);
+        await flushPromises();
+      }
+
+      it('does not name the plan for a self plan', async () => {
+        await enableEscrowFor(selfPlan);
+
+        expect(
+          mockEmailService.sendEscrowEnabledNotification,
+        ).toHaveBeenCalledWith({
+          to: 'sam@test.com',
+          firstName: 'Sam',
+          enabledAt: expect.any(Date),
+          planSubjectName: undefined,
+        });
+      });
+
+      it("names a dependent plan by the owner's name for its subject", async () => {
+        await enableEscrowFor(dependentPlan);
+
+        expect(
+          mockEmailService.sendEscrowEnabledNotification,
+        ).toHaveBeenCalledWith(
+          expect.objectContaining({
+            to: 'sam@test.com',
+            planSubjectName: 'Mom',
+          }),
+        );
+      });
+    });
+
+    describe('revokeEscrow', () => {
+      /** Runs revokeEscrow; the plan lookup in the transaction returns `plan`. */
+      async function revokeEscrowFor(plan: Record<string, unknown>) {
+        mockDbService.rls.mockImplementationOnce(async (cb) =>
+          cb({
+            delete: jest.fn().mockReturnValue({
+              where: jest.fn().mockReturnValue({
+                returning: jest.fn().mockResolvedValue([{ id: 'dek-1' }]),
+              }),
+            }),
+            insert: jest.fn().mockReturnValue({ values: jest.fn() }),
+            select: jest.fn().mockReturnValue(mockSelectChain([plan])),
+          }),
+        );
+        mockOwnerLookup();
+
+        const result = await service.revokeEscrow('plan-123');
+        await flushPromises();
+        return result;
+      }
+
+      it('does not name the plan for a self plan', async () => {
+        const result = await revokeEscrowFor(selfPlan);
+
+        expect(result).toEqual({ revoked: true });
+        expect(
+          mockEmailService.sendEscrowRevokedNotification,
+        ).toHaveBeenCalledWith({
+          to: 'sam@test.com',
+          firstName: 'Sam',
+          revokedAt: expect.any(Date),
+          planSubjectName: undefined,
+        });
+      });
+
+      it("names a dependent plan by the owner's name for its subject", async () => {
+        const result = await revokeEscrowFor(dependentPlan);
+
+        expect(result).toEqual({ revoked: true });
+        expect(
+          mockEmailService.sendEscrowRevokedNotification,
+        ).toHaveBeenCalledWith(
+          expect.objectContaining({
+            to: 'sam@test.com',
+            planSubjectName: 'Mom',
+          }),
+        );
+      });
+
+      it('throws NotFoundException when escrow is not enabled', async () => {
+        mockDbService.rls.mockImplementationOnce(async (cb) =>
+          cb({
+            delete: jest.fn().mockReturnValue({
+              where: jest.fn().mockReturnValue({
+                returning: jest.fn().mockResolvedValue([]),
+              }),
+            }),
+          }),
+        );
+
+        await expect(service.revokeEscrow('plan-123')).rejects.toThrow(
+          NotFoundException,
+        );
+        expect(
+          mockEmailService.sendEscrowRevokedNotification,
+        ).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('initiateRecovery', () => {
+      const dto: InitiateRecoveryDto = {
+        planId: 'plan-123',
+        newPublicKey: 'new-public-key',
+      };
+
+      /** Runs initiateRecovery; the plan lookup in the transaction returns `plan`. */
+      async function initiateRecoveryFor(plan: Record<string, unknown>) {
+        mockKmsService.decryptDek.mockResolvedValue(Buffer.from('dek'));
+        mockDbService.rls
+          // 1st: log initiation, fetch the escrow DEK, then the plan's name
+          .mockImplementationOnce(async (cb) =>
+            cb({
+              insert: jest.fn().mockReturnValue({ values: jest.fn() }),
+              select: jest
+                .fn()
+                .mockReturnValueOnce(
+                  mockSelectChain([{ id: 'dek-1', encryptedDek: 'ZGVr' }]),
+                )
+                .mockReturnValueOnce(mockSelectChain([plan])),
+            }),
+          )
+          // 2nd: log completion
+          .mockImplementationOnce(async (cb) =>
+            cb({ insert: jest.fn().mockReturnValue({ values: jest.fn() }) }),
+          );
+        mockOwnerLookup();
+
+        const result = await service.initiateRecovery(dto);
+        await flushPromises();
+        return result;
+      }
+
+      it('does not name the plan for a self plan', async () => {
+        const result = await initiateRecoveryFor(selfPlan);
+
+        expect(result).toEqual({
+          dekPlaintext: Buffer.from('dek').toString('base64'),
+        });
+        expect(mockEmailService.sendRecoveryNotification).toHaveBeenCalledWith(
+          expect.objectContaining({
+            to: 'sam@test.com',
+            firstName: 'Sam',
+            planSubjectName: undefined,
+          }),
+        );
+      });
+
+      it("names a dependent plan by the owner's name for its subject", async () => {
+        await initiateRecoveryFor(dependentPlan);
+
+        expect(mockEmailService.sendRecoveryNotification).toHaveBeenCalledWith(
+          expect.objectContaining({
+            to: 'sam@test.com',
+            planSubjectName: 'Mom',
+          }),
+        );
+      });
+
+      it('falls back to the first name when the owner set no called name', async () => {
+        await initiateRecoveryFor({ ...dependentPlan, forCalledName: null });
+
+        expect(mockEmailService.sendRecoveryNotification).toHaveBeenCalledWith(
+          expect.objectContaining({ planSubjectName: 'Linda' }),
+        );
+      });
+    });
+
+    describe('storeEncryptedDek', () => {
+      const dto: StoreEncryptedDekDto = {
+        planId: 'plan-123',
+        recipientId: 'contact-user',
+        dekType: 'contact',
+        encryptedDek: 'enc',
+        keyVersion: 1,
+      };
+
+      /**
+       * Shares a contact DEK for `plan` and returns the columns the plan
+       * lookup selected.
+       */
+      async function shareDekFor(plan: Record<string, unknown>) {
+        const select = jest
+          .fn()
+          // Call 1: plan ownership check. Call 2: trusted contact check.
+          .mockReturnValueOnce(mockSelectChain([plan]))
+          .mockReturnValueOnce({
+            from: jest.fn().mockReturnValue({
+              where: jest.fn().mockReturnValue({
+                limit: jest.fn().mockResolvedValue([{ id: 'tc-1' }]),
+              }),
+            }),
+          });
+        mockDbService.rls.mockImplementationOnce(async (cb) =>
+          cb({
+            select,
+            insert: jest.fn().mockReturnValue({
+              values: jest.fn().mockReturnValue({
+                onConflictDoUpdate: jest.fn().mockReturnValue({
+                  returning: jest.fn().mockResolvedValue([{ id: 'dek-1' }]),
+                }),
+              }),
+            }),
+          }),
+        );
+        mockOwnerLookup();
+
+        await service.storeEncryptedDek(dto);
+        await flushPromises();
+
+        const [planColumns] = select.mock.calls[0] as [Record<string, unknown>];
+        return planColumns;
+      }
+
+      it("names the owner's plan for a self plan", async () => {
+        await shareDekFor(selfPlan);
+
+        expect(mockPushNotificationsService.sendToUser).toHaveBeenCalledWith(
+          'contact-user',
+          'Plan Access Granted',
+          "You now have access to Sam's plan.",
+          { type: 'dek_shared', planId: 'plan-123' },
+        );
+      });
+
+      it('names the person a dependent plan is for, not the owner', async () => {
+        await shareDekFor(dependentPlan);
+
+        expect(mockPushNotificationsService.sendToUser).toHaveBeenCalledWith(
+          'contact-user',
+          'Plan Access Granted',
+          "You now have access to Linda's plan.",
+          { type: 'dek_shared', planId: 'plan-123' },
+        );
+      });
+
+      it("does not load the owner's called name for the contact's push", async () => {
+        const planColumns = await shareDekFor(dependentPlan);
+
+        expect(planColumns).not.toHaveProperty('forCalledName');
+        expect(planColumns).not.toHaveProperty('forEmail');
+      });
     });
   });
 });

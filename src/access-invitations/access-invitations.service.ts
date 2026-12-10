@@ -10,6 +10,7 @@ import { ActivityLogService } from '../activity-log/activity-log.service';
 import { DbService, DrizzleTransaction } from '../db/db.service';
 import { EmailService } from '../email/email.service';
 import { ApiClsService } from '../lib/api-cls.service';
+import { getPlanDisplay } from '../plans/plan-display';
 import {
   plans,
   trustedContacts,
@@ -27,6 +28,12 @@ export interface InvitationDetails {
   id: string;
   planId: string;
   ownerName: string;
+  /** 'self' (the plan is about its owner) or 'dependent'. */
+  planType: string;
+  /** Dependent plans: first name of the person the plan is about. Else null. */
+  forName: string | null;
+  /** Dependent plans: that person's last name, when the owner gave one. */
+  forLastName: string | null;
   accessLevel: string;
   accessTiming: string;
   accessStatus: string;
@@ -63,6 +70,9 @@ export class AccessInvitationsService {
           planId: trustedContacts.planId,
           ownerFirstName: users.firstName,
           ownerLastName: users.lastName,
+          planType: plans.planType,
+          forName: plans.forName,
+          forLastName: plans.forLastName,
           accessLevel: trustedContacts.accessLevel,
           accessTiming: trustedContacts.accessTiming,
           accessStatus: trustedContacts.accessStatus,
@@ -88,6 +98,9 @@ export class AccessInvitationsService {
         id: result.id,
         planId: result.planId,
         ownerName: `${result.ownerFirstName} ${result.ownerLastName}`.trim(),
+        planType: result.planType,
+        forName: result.forName,
+        forLastName: result.forLastName,
         accessLevel: result.accessLevel,
         accessTiming: result.accessTiming,
         accessStatus: result.accessStatus,
@@ -207,6 +220,9 @@ export class AccessInvitationsService {
         .select({
           email: users.email,
           firstName: users.firstName,
+          planType: plans.planType,
+          forName: plans.forName,
+          forCalledName: plans.forCalledName,
         })
         .from(plans)
         .innerJoin(users, eq(plans.userId, users.id))
@@ -221,6 +237,8 @@ export class AccessInvitationsService {
             ownerFirstName: owner.firstName ?? 'there',
             contactName,
             revokedAt: new Date(),
+            // Sent to the owner, so their called name for the subject is fine.
+            planSubjectName: getPlanDisplay(owner).ownerFacingName ?? undefined,
           });
         } catch (error) {
           this.logger.error('Failed to send owner revoke notification', error);

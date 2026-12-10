@@ -32,3 +32,50 @@ export const ACCESS_LEVEL_INVITATION_DESCRIPTIONS: Record<
     'view all information in their legacy plan, including important entries, wishes, and messages',
   limited_view: 'view wishes and personal messages',
 };
+
+/**
+ * What an accepted contact can now do, for text sent to the plan's owner.
+ *
+ * @param accessLevel the contact's access level
+ * @param planSubjectName dependent plans only: what the owner calls the person
+ *   the plan is about ("Mom"). Omit for a self plan.
+ * @returns a clause such as "can now view and edit your plan", or
+ *   "can now view and edit Mom's plan" for a dependent plan
+ */
+export function describeGrantedAccess(
+  accessLevel: AccessLevel,
+  planSubjectName?: string,
+): string {
+  if (!planSubjectName) return ACCESS_LEVEL_DESCRIPTIONS[accessLevel];
+
+  const descriptions: Record<AccessLevel, string> = {
+    full_edit: `can now view and edit ${planSubjectName}'s plan`,
+    full_view: `can now view all information in ${planSubjectName}'s plan`,
+    limited_view: `can now view ${planSubjectName}'s wishes and messages`,
+  };
+  return descriptions[accessLevel];
+}
+
+/**
+ * What a contact is being invited to view, for invitation emails.
+ *
+ * @param accessLevel the view-only access level being offered
+ * @param subjectFirstName dependent plans only: first name of the person the
+ *   plan is about. Omit for a self plan.
+ * @returns a clause such as "view wishes and personal messages", or
+ *   "view Linda's wishes and personal messages" for a dependent plan
+ */
+export function describeInvitedAccess(
+  accessLevel: Exclude<AccessLevel, 'full_edit'>,
+  subjectFirstName?: string,
+): string {
+  if (!subjectFirstName) {
+    return ACCESS_LEVEL_INVITATION_DESCRIPTIONS[accessLevel];
+  }
+
+  const descriptions: Record<Exclude<AccessLevel, 'full_edit'>, string> = {
+    full_view: `view all information in ${subjectFirstName}'s legacy plan, including important entries, wishes, and messages`,
+    limited_view: `view ${subjectFirstName}'s wishes and personal messages`,
+  };
+  return descriptions[accessLevel];
+}

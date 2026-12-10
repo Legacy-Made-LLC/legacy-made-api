@@ -11,6 +11,11 @@ import { DbService } from '../db/db.service';
 import { EmailService } from '../email/email.service';
 import { EncryptionService } from '../encryption/encryption.service';
 import { AccessLevel } from '../lib/types/cls';
+import {
+  getPlanDisplay,
+  type DependentPlanSubject,
+  type PlanDisplayInput,
+} from '../plans/plan-display';
 import { PushNotificationsService } from '../push-notifications/push-notifications.service';
 import {
   encryptedDeks,
@@ -109,6 +114,9 @@ export class TrustedContactsService {
           ownerId: plans.userId,
           ownerFirstName: users.firstName,
           ownerLastName: users.lastName,
+          planType: plans.planType,
+          forName: plans.forName,
+          forLastName: plans.forLastName,
         })
         .from(plans)
         .innerJoin(users, eq(plans.userId, users.id))
@@ -128,7 +136,7 @@ export class TrustedContactsService {
         );
       }
 
-      const ownerName = `${plan.ownerFirstName} ${plan.ownerLastName}`.trim();
+      const { ownerName, dependentSubject } = this.invitationNames(plan);
 
       // Generate invitation token
       const invitationToken = this.invitationTokenService.generateToken({
@@ -150,6 +158,7 @@ export class TrustedContactsService {
             | 'immediate'
             | 'upon_passing',
           invitationUrl,
+          dependentSubject,
         });
 
         this.logger.log(
@@ -168,6 +177,7 @@ export class TrustedContactsService {
         trustedContact.email,
         ownerName,
         planId,
+        dependentSubject,
       );
 
       await this.activityLog.log(tx, {
@@ -404,6 +414,9 @@ export class TrustedContactsService {
         .select({
           ownerFirstName: users.firstName,
           ownerLastName: users.lastName,
+          planType: plans.planType,
+          forName: plans.forName,
+          forLastName: plans.forLastName,
         })
         .from(plans)
         .innerJoin(users, eq(plans.userId, users.id))
@@ -413,7 +426,7 @@ export class TrustedContactsService {
         throw new NotFoundException('Plan not found');
       }
 
-      const ownerName = `${plan.ownerFirstName} ${plan.ownerLastName}`.trim();
+      const { ownerName, dependentSubject } = this.invitationNames(plan);
 
       // Generate new invitation token
       const invitationToken = this.invitationTokenService.generateToken({
@@ -434,6 +447,7 @@ export class TrustedContactsService {
           | 'immediate'
           | 'upon_passing',
         invitationUrl,
+        dependentSubject,
       });
 
       // Send push notification if the invitee is already a user
@@ -441,6 +455,7 @@ export class TrustedContactsService {
         trustedContact.email,
         ownerName,
         planId,
+        dependentSubject,
       );
 
       this.logger.log(`Resent invitation to ${trustedContact.email}`);
@@ -448,13 +463,44 @@ export class TrustedContactsService {
   }
 
   /**
+   * Names used in an invitation's email and push notification.
+   *
+   * @param plan the plan's type and subject name, with its owner's name. Must
+   *   not carry `forCalledName`: invitations go to someone other than the owner.
+   * @returns the owner's full name, plus the plan's subject for a dependent
+   *   plan (undefined for a self plan)
+   */
+  private invitationNames(plan: Omit<PlanDisplayInput, 'forCalledName'>): {
+    ownerName: string;
+    dependentSubject?: DependentPlanSubject;
+  } {
+    const display = getPlanDisplay(plan);
+
+    return {
+      ownerName: display.ownerFullName,
+      dependentSubject: display.isDependent
+        ? {
+            fullName: display.subjectFullName,
+            firstName: display.subjectFirstName,
+          }
+        : undefined,
+    };
+  }
+
+  /**
    * Send a push notification to an invitee if they already have an account.
    * Errors are logged, not thrown (fire-and-forget).
+   *
+   * @param inviteeEmail email the invitation was sent to
+   * @param ownerName full name of the plan's owner, who sent the invitation
+   * @param planId plan the invitation is for
+   * @param dependentSubject dependent plans only: the person the plan is about
    */
   private async sendInvitationPushNotification(
     inviteeEmail: string,
     ownerName: string,
     planId: string,
+    dependentSubject?: DependentPlanSubject,
   ): Promise<void> {
     try {
       const [existingUser] = await this.db.bypassRls(async (tx) => {
@@ -469,7 +515,9 @@ export class TrustedContactsService {
         await this.pushNotifications.sendToUser(
           existingUser.id,
           "You've Been Invited",
-          `${ownerName} invited you as a trusted contact.`,
+          dependentSubject
+            ? `${ownerName} invited you as a trusted contact for ${dependentSubject.fullName}'s plan.`
+            : `${ownerName} invited you as a trusted contact.`,
           { type: 'invitation_received', planId },
         );
       }
