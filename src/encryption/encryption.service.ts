@@ -72,8 +72,18 @@ export class EncryptionService {
   // =========================================================================
 
   /**
-   * First-launch setup: register the first public key and store the initial
-   * owner DEK copy atomically. Throws ConflictException if any keys exist.
+   * First-launch setup: register a device key and store the plan's first
+   * owner DEK copy atomically.
+   *
+   * Allowed while the plan has no DEK copy and isn't marked encrypted:
+   * - an account with no keys gets key version 1
+   * - an account that has keys but a plan with no DEK gets the next version.
+   *   That happens when the first key was registered without a plan (see
+   *   registerPublicKey) and the plan is then set up from a device that
+   *   doesn't hold that key.
+   *
+   * @throws ConflictException when the plan is already set up: the device
+   *   needs recovery or linking, not a second DEK
    */
   async setupEncryption(dto: SetupEncryptionDto) {
     const userId = this.cls.requireUserId();
@@ -81,7 +91,7 @@ export class EncryptionService {
     return this.db.rls(async (tx) => {
       // Verify plan ownership before inserting DEK
       const [plan] = await tx
-        .select({ id: plans.id })
+        .select({ id: plans.id, e2eeEnabled: plans.e2eeEnabled })
         .from(plans)
         .where(eq(plans.id, dto.planId));
 
@@ -89,26 +99,31 @@ export class EncryptionService {
         throw new NotFoundException('Plan not found');
       }
 
-      // Serialized with a first key registered through registerPublicKey.
+      // Serialized with every other key registration for this user, and
+      // with a second setup of the same plan.
       await this.lockUserKeys(tx, userId);
 
-      const [existing] = await tx
-        .select({ id: userKeys.id })
-        .from(userKeys)
-        .where(eq(userKeys.userId, userId));
+      const [existingDek] = await tx
+        .select({ id: encryptedDeks.id })
+        .from(encryptedDeks)
+        .where(eq(encryptedDeks.planId, dto.planId))
+        .limit(1);
 
-      if (existing) {
+      // A plan marked encrypted with no copy left is not a fresh plan either.
+      if (existingDek || plan.e2eeEnabled) {
         throw new ConflictException(
           'Encryption already set up. Use POST /encryption/keys to add more keys.',
         );
       }
+
+      const keyVersion = (await this.maxKeyVersionInTx(tx, userId)) + 1;
 
       const [key] = await tx
         .insert(userKeys)
         .values({
           userId,
           publicKey: dto.publicKey,
-          keyVersion: 1,
+          keyVersion,
           keyType: 'device',
           deviceLabel: dto.deviceLabel,
         })
@@ -122,7 +137,7 @@ export class EncryptionService {
           recipientId: userId,
           dekType: 'device',
           encryptedDek: dto.encryptedDek,
-          keyVersion: 1,
+          keyVersion,
         })
         .returning();
 
@@ -131,10 +146,10 @@ export class EncryptionService {
   }
 
   /**
-   * Register a public key for the current user.
+   * Register a public key for the current user, with the next key version.
    *
-   * - An account that has keys gets one more, with the next key version
-   *   (SELECT ... FOR UPDATE prevents key_version races).
+   * - Registrations for one user run one at a time (advisory lock), so two
+   *   can't pick the same version.
    * - An account with no keys can register its first device key here, as
    *   version 1. That is for a user who owns no plan (someone invited as a
    *   trusted contact): a plan's owner needs the key to share the plan's DEK
@@ -146,33 +161,19 @@ export class EncryptionService {
   async registerPublicKey(dto: RegisterPublicKeyDto) {
     const userId = this.cls.requireUserId();
 
+    // The user row can lag sign-up, and a first key needs it. Wait with no
+    // transaction open, so the wait holds no connection and no lock.
+    await waitForUserRow(this.db, userId);
+
     return this.db.rls(async (tx) => {
-      // Lock rows and get max version to prevent race conditions
-      let rows = await tx.execute(
-        sql`SELECT key_version FROM user_keys WHERE user_id = ${userId} ORDER BY key_version DESC FOR UPDATE`,
-      );
+      await this.lockUserKeys(tx, userId);
 
-      if (!rows.rows.length) {
-        if (dto.keyType !== 'device') {
-          throw new NotFoundException(
-            'No keys registered. Register a device key first.',
-          );
-        }
-
-        // First key. There are no rows to lock yet, so parallel first
-        // requests are serialized with an advisory lock, then the keys are
-        // read again. The user row is awaited first (it can lag sign-up),
-        // before the lock, so the wait doesn't hold up other requests.
-        await waitForUserRow(tx, userId);
-        await this.lockUserKeys(tx, userId);
-        rows = await tx.execute(
-          sql`SELECT key_version FROM user_keys WHERE user_id = ${userId} ORDER BY key_version DESC FOR UPDATE`,
+      const maxVersion = await this.maxKeyVersionInTx(tx, userId);
+      if (maxVersion === 0 && dto.keyType !== 'device') {
+        throw new NotFoundException(
+          'No keys registered. Register a device key first.',
         );
       }
-
-      const maxVersion = rows.rows.length
-        ? (rows.rows[0].key_version as number)
-        : 0;
       const nextVersion = maxVersion + 1;
 
       const [key] = await tx
@@ -201,9 +202,9 @@ export class EncryptionService {
   }
 
   /**
-   * Serialize the creation of a user's first key for the rest of the
-   * transaction. Namespaced like the other advisory locks ('plans:<userId>',
-   * 'trusted-contacts:<planId>').
+   * Serialize key registration for one user for the rest of the transaction,
+   * so two registrations can't pick the same key version. Namespaced like
+   * the other advisory locks ('plans:<userId>', 'trusted-contacts:<planId>').
    */
   private async lockUserKeys(
     tx: DrizzleTransaction,
@@ -212,6 +213,24 @@ export class EncryptionService {
     await tx.execute(
       sql`SELECT pg_advisory_xact_lock(hashtext(${'user-keys:' + userId}))`,
     );
+  }
+
+  /**
+   * The user's highest key version, counting deactivated keys.
+   * Call it after lockUserKeys.
+   * @returns 0 when the user has no keys
+   */
+  private async maxKeyVersionInTx(
+    tx: DrizzleTransaction,
+    userId: string,
+  ): Promise<number> {
+    const [newestKey] = await tx
+      .select({ keyVersion: userKeys.keyVersion })
+      .from(userKeys)
+      .where(eq(userKeys.userId, userId))
+      .orderBy(desc(userKeys.keyVersion))
+      .limit(1);
+    return newestKey?.keyVersion ?? 0;
   }
 
   /**

@@ -187,15 +187,15 @@ export class TrustedContactsService {
     //   connection.
     const { trustedContact, ownerName, dependentSubject } = saved;
 
-    const invitationToken = this.invitationTokenService.generateToken({
-      trustedContactId: trustedContact.id,
-      planId: trustedContact.planId,
-      email: trustedContact.email,
-    });
-
-    const invitationUrl = `${this.invitationBaseUrl}/invitations/${invitationToken}`;
-
     try {
+      const invitationToken = this.invitationTokenService.generateToken({
+        trustedContactId: trustedContact.id,
+        planId: trustedContact.planId,
+        email: trustedContact.email,
+      });
+
+      const invitationUrl = `${this.invitationBaseUrl}/invitations/${invitationToken}`;
+
       await this.emailService.sendInvitation({
         to: trustedContact.email,
         contactFirstName: trustedContact.firstName,

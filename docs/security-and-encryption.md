@@ -202,9 +202,10 @@ A user can own several plans: at most one of their own (`plan_type = 'self'`) an
 A user can have an account and no plan: someone who was only invited as a trusted contact, or who deleted every plan. A plan's owner can only share the plan's DEK with a user who has a registered key, so such a user registers a device key on its own.
 
 1. Client calls `POST /encryption/keys` with `keyType: 'device'`
-2. Server finds no keys, waits for the user row (it can lag sign-up), takes a per-user advisory lock and inserts the key as `keyVersion: 1`
+2. Server waits for the user row (it can lag sign-up) with no transaction open, then takes a per-user advisory lock and inserts the key as `keyVersion: 1`. Every key registration for a user takes that lock, so two registrations can't pick the same version.
 3. A recovery key as the first key is refused (`404`)
-4. When that user later starts a plan, the account has an active device key, so `POST /plans` must carry `deks` (see Plans After the First). `POST /encryption/setup` answers `409` for them.
+4. When that user later starts a plan from an app with multi-plan support, the account has an active device key, so `POST /plans` must carry `deks` (see Plans After the First).
+5. An app version from before multi-plan gets its plan from `GET /plans/me` (no DEK) and calls `POST /encryption/setup`. Setup is allowed for a plan that has no DEK copy and isn't marked encrypted, even when the account already has keys: the device gets the next key version and the plan gets its first DEK copy. Setup answers `409` for a plan that is already set up.
 
 ### Key Deletion
 

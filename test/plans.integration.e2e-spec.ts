@@ -49,6 +49,7 @@ import { PlansService } from '../src/plans/plans.service';
 import { PushNotificationsService } from '../src/push-notifications/push-notifications.service';
 import {
   encryptedDeks,
+  entries,
   plans,
   subscriptions,
   trustedContacts,
@@ -172,12 +173,17 @@ describeIfEnv('Multi-plan integration', () => {
    * Give a plan `count` trusted contacts in one status.
    *
    * @param accessStatus - 'accepted' and 'pending' hold a slot; 'declined' and
-   *   'revoked' don't
+   *   the two revoked statuses don't
    */
   async function seedContacts(
     planId: string,
     count: number,
-    accessStatus: 'accepted' | 'pending' | 'declined' | 'revoked' = 'accepted',
+    accessStatus:
+      | 'accepted'
+      | 'pending'
+      | 'declined'
+      | 'revoked_by_owner'
+      | 'revoked_by_contact' = 'accepted',
   ): Promise<void> {
     await asOwner((tx) =>
       tx.insert(trustedContacts).values(
@@ -189,6 +195,19 @@ describeIfEnv('Multi-plan integration', () => {
           accessLevel: 'full_view',
           accessTiming: 'immediate',
           accessStatus,
+        })),
+      ),
+    );
+  }
+
+  /** Give a plan `count` entries. */
+  async function seedEntries(planId: string, count: number): Promise<void> {
+    await asOwner((tx) =>
+      tx.insert(entries).values(
+        Array.from({ length: count }, (_, i) => ({
+          planId,
+          taskKey: 'contacts.primary',
+          title: `Entry ${i}`,
         })),
       ),
     );
@@ -402,7 +421,7 @@ describeIfEnv('Multi-plan integration', () => {
       await seedUser('plan_test_me_contact');
       actAs('plan_test_me_owner');
       const sharedPlan = await createFor('Linda');
-      // An accepted contact can read the plan through RLS.
+      // An accepted contact with full access to the shared plan.
       await asOwner((tx) =>
         tx.insert(trustedContacts).values({
           planId: sharedPlan.id,
@@ -641,6 +660,64 @@ describeIfEnv('Multi-plan integration', () => {
       expect(await planUsage()).toBe(0);
     });
 
+    it("shows a trusted contact the shared plan's usage, not the owner's other plans", async () => {
+      await seedUser('plan_test_usage_owner', 'individual');
+      await seedUser('plan_test_usage_contact');
+      actAs('plan_test_usage_owner');
+      const ownPlan = await createPlan({ planType: 'self' });
+      const sharedPlan = await createFor('Linda');
+      await seedEntries(ownPlan.id, 7);
+      await seedEntries(sharedPlan.id, 1);
+
+      const entriesUsage = async () =>
+        (await entitlements.getEntitlementInfo(sharedPlan.id)).quotas.find(
+          (quota) => quota.feature === 'entries',
+        )?.current;
+
+      // The owner sees the account's total.
+      expect(await entriesUsage()).toBe(8);
+      expect(
+        (await entitlements.getQuotaStatus('entries', sharedPlan.id)).current,
+      ).toBe(8);
+
+      // A trusted contact sees only what is in the plan shared with them.
+      actAs('plan_test_usage_contact');
+      cls.set('planOwnerId', 'plan_test_usage_owner');
+
+      expect(await entriesUsage()).toBe(1);
+      expect(
+        (await entitlements.getQuotaStatus('entries', sharedPlan.id)).current,
+      ).toBe(1);
+    });
+
+    it("shows a trusted contact a full account as full, without the owner's total", async () => {
+      // Two plans from a paid subscription that has since ended: Free allows
+      // 5 entries across the account.
+      await seedUser('plan_test_full_owner', 'individual');
+      await seedUser('plan_test_full_contact');
+      actAs('plan_test_full_owner');
+      const ownPlan = await createPlan({ planType: 'self' });
+      const sharedPlan = await createFor('Linda');
+      await seedEntries(ownPlan.id, 7);
+      await seedEntries(sharedPlan.id, 1);
+      await asOwner((tx) =>
+        tx
+          .update(subscriptions)
+          .set({ tier: 'free', status: null, currentPeriodEnd: null })
+          .where(eq(subscriptions.userId, 'plan_test_full_owner')),
+      );
+
+      actAs('plan_test_full_contact');
+      cls.set('planOwnerId', 'plan_test_full_owner');
+
+      // 8 entries in the account, 1 in this plan: reported as the limit.
+      const status = await entitlements.getQuotaStatus(
+        'entries',
+        sharedPlan.id,
+      );
+      expect(status).toMatchObject({ limit: 5, current: 5, remaining: 0 });
+    });
+
     it('reports plans beyond the first as family_profiles usage', async () => {
       await seedUser('plan_test_limit_info', 'individual');
       actAs('plan_test_limit_info');
@@ -704,7 +781,8 @@ describeIfEnv('Multi-plan integration', () => {
       const linda = await createFor('Linda');
       await seedContacts(linda.id, 2, 'pending');
       await seedContacts(linda.id, 2, 'declined');
-      await seedContacts(linda.id, 1, 'revoked');
+      await seedContacts(linda.id, 1, 'revoked_by_owner');
+      await seedContacts(linda.id, 1, 'revoked_by_contact');
 
       // Two of three slots are used: the third invitation goes through.
       await expect(passInviteGuard(linda.id)).resolves.toBe(true);
@@ -937,7 +1015,7 @@ describeIfEnv('Multi-plan integration', () => {
       ).rejects.toBeInstanceOf(NotFoundException);
     });
 
-    it('refuses first-launch setup once a key exists', async () => {
+    it('refuses first-launch setup for a plan that already has a key', async () => {
       await seedUser('plan_test_first_key_setup', 'individual');
       actAs('plan_test_first_key_setup');
       await encryptionService.registerPublicKey(deviceKey('phone'));
@@ -952,6 +1030,54 @@ describeIfEnv('Multi-plan integration', () => {
           encryptedDek: 'wrapped',
         }),
       ).rejects.toBeInstanceOf(ConflictException);
+    });
+
+    it('lets a single-plan app version set up its plan after a key without a plan', async () => {
+      // A key registered without a plan on one device...
+      await seedUser('plan_test_first_key_old_app');
+      actAs('plan_test_first_key_old_app');
+      await encryptionService.registerPublicKey(deviceKey('phone'));
+
+      // ...then an app from before multi-plan signs in on another device: it
+      // gets its plan from GET /plans/me and runs first-launch setup.
+      const plan = await plansService.getOrCreate();
+      const setup = await encryptionService.setupEncryption({
+        planId: plan.id,
+        publicKey: 'public-key-old-app',
+        encryptedDek: 'wrapped-for-key-2',
+      });
+
+      expect(setup.keyVersion).toBe(2);
+      const copies = await asOwner((tx) =>
+        tx
+          .select({ keyVersion: encryptedDeks.keyVersion })
+          .from(encryptedDeks)
+          .where(eq(encryptedDeks.planId, plan.id)),
+      );
+      expect(copies).toEqual([{ keyVersion: 2 }]);
+
+      // A second setup of the same plan is refused.
+      await expect(
+        encryptionService.setupEncryption({
+          planId: plan.id,
+          publicKey: 'public-key-third',
+          encryptedDek: 'wrapped-again',
+        }),
+      ).rejects.toBeInstanceOf(ConflictException);
+    });
+
+    it('gives keys added at once to an account with keys different versions', async () => {
+      await seedUser('plan_test_more_keys_race');
+      actAs('plan_test_more_keys_race');
+      await encryptionService.registerPublicKey(deviceKey('phone'));
+
+      const keys = await Promise.all(
+        ['tablet', 'laptop', 'watch'].map((label) =>
+          encryptionService.registerPublicKey(deviceKey(label)),
+        ),
+      );
+
+      expect(keys.map((key) => key.keyVersion).sort()).toEqual([2, 3, 4]);
     });
   });
 

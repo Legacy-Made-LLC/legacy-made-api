@@ -84,7 +84,7 @@ export class WishesService {
           .from(wishes)
           .where(and(...conditions))
           .orderBy(wishes.sortOrder),
-        this.entitlementsService.getQuotaStatusInTx(tx, 'wishes'),
+        this.entitlementsService.getQuotaStatusInTx(tx, 'wishes', planId),
       ]);
 
       return { wishList: data, quota: quotaStatus };

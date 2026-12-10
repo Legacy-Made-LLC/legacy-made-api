@@ -39,6 +39,17 @@ describe('plan name fields', () => {
       ['美玲', 'Chinese'],
       ['محمد', 'Arabic'],
       ['Mary Ann', 'an inner space'],
+      ['علی\u200cرضا', 'Persian with a zero-width non-joiner'],
+      ['ප්\u200dරියා', 'Sinhala with a zero-width joiner'],
+      ['Mom 👩\u200d👧', 'a joined emoji'],
+      ['Nana 👵🏽', 'an emoji with a skin tone'],
+      [
+        'Gran 🏴\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}',
+        'a flag made of tag characters',
+      ],
+      ['Awww. Grandma', 'a word that ends in "www."'],
+      ['J.R.R. Tolkien', 'initials'],
+      ['St. John', 'an abbreviation'],
     ])('accepts %s (%s) in every name field', (value) => {
       for (const field of NAME_FIELDS) {
         expect(
@@ -48,6 +59,22 @@ describe('plan name fields', () => {
           [field]: value,
         });
       }
+    });
+
+    it('stores a run of spaces inside a name as one space', () => {
+      const plan = createPlanSchema.parse(
+        dependentWith('forName', 'Mary   Ann'),
+      );
+
+      expect(plan).toMatchObject({ forName: 'Mary Ann' });
+    });
+
+    it('trims and lowercases the email', () => {
+      const plan = createPlanSchema.parse(
+        dependentWith('forEmail', ' Linda@Example.com '),
+      );
+
+      expect(plan).toMatchObject({ forEmail: 'linda@example.com' });
     });
 
     it('trims the ends before checking, so a pasted trailing line break is fine', () => {
@@ -67,16 +94,25 @@ describe('plan name fields', () => {
       ['Linda\tRivera', 'a tab', INVISIBLE],
       ['Linda\u0000', 'NUL', INVISIBLE],
       ['Linda\u001b[31m', 'an escape character', INVISIBLE],
-      ['‮adniL', 'a right-to-left override', INVISIBLE],
-      ['Lin​da', 'a zero-width space', INVISIBLE],
-      ['Lin‍da', 'a zero-width joiner', INVISIBLE],
-      ['Lin⁠da', 'a word joiner', INVISIBLE],
-      ['Lin﻿da', 'a byte order mark inside the value', INVISIBLE],
+      ['\u202eadniL', 'a right-to-left override', INVISIBLE],
+      ['Lin\u200bda', 'a zero-width space', INVISIBLE],
+      ['Linda\u2028Smith', 'a line separator', INVISIBLE],
+      ['Linda\u2029Smith', 'a paragraph separator', INVISIBLE],
+      ['Lin\u{e0001}da', 'a language tag', INVISIBLE],
+      ['Lin\u2060da', 'a word joiner', INVISIBLE],
+      ['Lin\ufeffda', 'a byte order mark inside the value', INVISIBLE],
       ['https://evil.example', 'an https link', LINK],
       ['see HTTP://evil.example', 'an uppercase scheme', LINK],
       ['ftp://files', 'another scheme', LINK],
       ['www.evil.example', 'a www host', LINK],
       ['Visit WWW.Evil.Example', 'an uppercase www host', LINK],
+      ['evil.com', 'a bare domain', LINK],
+      ['Visit Evil.COM/login now', 'a bare domain in a sentence', LINK],
+      ['bit.ly/x', 'a short link', LINK],
+      ['mailto:a@b.example', 'a mailto link', LINK],
+      ['http:evil.example', 'a scheme without slashes', LINK],
+      ['w\u200dww.evil.example', 'a www host split by a joiner', LINK],
+      ['evil\u200c.com', 'a bare domain split by a joiner', LINK],
     ])('rejects %j (%s) in every name field', (value, _label, message) => {
       for (const field of NAME_FIELDS) {
         expect(

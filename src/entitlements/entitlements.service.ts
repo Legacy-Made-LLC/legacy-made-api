@@ -38,6 +38,14 @@ import {
  */
 export const PENDING_UPLOAD_RESERVATION_MS = 24 * 60 * 60 * 1000;
 
+/** Quotas counted over every plan a user owns, not per plan. */
+const ACCOUNT_WIDE_QUOTAS: ReadonlySet<QuotaFeature> = new Set([
+  'entries',
+  'wishes',
+  'legacy_messages',
+  'storage_mb',
+]);
+
 /** Shown when an account already owns every plan its tier includes. */
 const PLAN_LIMIT_MESSAGE =
   "You've reached the number of plans your subscription includes.";
@@ -219,19 +227,49 @@ export class EntitlementsService {
   }
 
   /**
-   * Usage to show for a quota, given the real count.
+   * Usage to put in a response for a quota.
    *
-   * A trusted contact looking at an owner's plan is shown the owner's
-   * entitlements. How many plans the owner has is none of the contact's
-   * business, so `family_profiles` reads as 0 there.
+   * The plan's owner sees the real usage. A trusted contact looking at the
+   * owner's plan is shown the owner's entitlements, and must not learn about
+   * the owner's other plans from them:
+   * - `family_profiles` reads as 0.
+   * - An account-wide quota (entries, wishes, legacy_messages, storage_mb)
+   *   reads as what is in this plan. When the owner's account is full it is
+   *   raised to the limit, so the contact still sees nothing can be added.
+   * - `trusted_contacts` is already this plan's count.
    *
-   * @param feature - the quota being reported
-   * @param current - the real usage
-   * @returns the usage to put in a response
+   * @param tx - transaction that can read the entitlement user's rows
+   * @param userId - the user whose entitlements apply (the plan's owner)
+   * @param limit - the tier's limit for the quota; -1 means unlimited
+   * @param planId - the plan the request is for, when there is one
+   * @returns the usage to report
    */
-  private reportedUsage(feature: QuotaFeature, current: number): number {
-    if (feature === 'family_profiles' && this.isCheckingPlanOwner()) return 0;
-    return current;
+  private async usageToReportInTx(
+    tx: DrizzleTransaction,
+    userId: string,
+    feature: QuotaFeature,
+    limit: number,
+    planId?: string,
+  ): Promise<number> {
+    if (!this.isCheckingPlanOwner()) {
+      return this.countUsageInTx(tx, userId, feature, planId);
+    }
+    if (feature === 'family_profiles') return 0;
+    if (!planId || !ACCOUNT_WIDE_QUOTAS.has(feature)) {
+      return this.countUsageInTx(tx, userId, feature, planId);
+    }
+
+    const planUsage = await this.countUsageInTx(
+      tx,
+      userId,
+      feature,
+      planId,
+      'plan',
+    );
+    if (limit === -1) return planUsage;
+
+    const accountUsage = await this.countUsageInTx(tx, userId, feature, planId);
+    return accountUsage >= limit ? Math.max(planUsage, limit) : planUsage;
   }
 
   // ---------------------------------------------------------------------------
@@ -470,20 +508,29 @@ export class EntitlementsService {
    * - family_profiles: plans the user owns beyond their first.
    *
    * @param planId - the plan the request is for, when there is one
+   * @param scope - 'plan' counts the account-wide quotas in `planId` alone
+   *   (see usageToReportInTx); the default counts them over the account
    */
   private async countUsageInTx(
     tx: DrizzleTransaction,
     userId: string,
     feature: QuotaFeature,
     planId?: string,
+    scope: 'account' | 'plan' = 'account',
   ): Promise<number> {
+    // Plans whose items count: every plan the user owns, or just this one.
+    const inScope =
+      scope === 'plan' && planId
+        ? and(eq(plans.userId, userId), eq(plans.id, planId))
+        : eq(plans.userId, userId);
+
     switch (feature) {
       case 'entries': {
         const [result] = await tx
           .select({ count: count() })
           .from(entries)
           .innerJoin(plans, eq(entries.planId, plans.id))
-          .where(eq(plans.userId, userId));
+          .where(inScope);
         return result?.count ?? 0;
       }
 
@@ -492,7 +539,7 @@ export class EntitlementsService {
           .select({ count: count() })
           .from(wishes)
           .innerJoin(plans, eq(wishes.planId, plans.id))
-          .where(eq(plans.userId, userId));
+          .where(inScope);
         return result?.count ?? 0;
       }
 
@@ -548,7 +595,7 @@ export class EntitlementsService {
           .select({ count: count() })
           .from(messages)
           .innerJoin(plans, eq(messages.planId, plans.id))
-          .where(eq(plans.userId, userId));
+          .where(inScope);
         return msgResult?.count ?? 0;
       }
 
@@ -569,19 +616,19 @@ export class EntitlementsService {
               .from(files)
               .innerJoin(entries, eq(files.entryId, entries.id))
               .innerJoin(plans, eq(entries.planId, plans.id))
-              .where(and(eq(plans.userId, userId), countsTowardStorage)),
+              .where(and(inScope, countsTowardStorage)),
             tx
               .select({ totalBytes: sum(files.sizeBytes) })
               .from(files)
               .innerJoin(wishes, eq(files.wishId, wishes.id))
               .innerJoin(plans, eq(wishes.planId, plans.id))
-              .where(and(eq(plans.userId, userId), countsTowardStorage)),
+              .where(and(inScope, countsTowardStorage)),
             tx
               .select({ totalBytes: sum(files.sizeBytes) })
               .from(files)
               .innerJoin(messages, eq(files.messageId, messages.id))
               .innerJoin(plans, eq(messages.planId, plans.id))
-              .where(and(eq(plans.userId, userId), countsTowardStorage)),
+              .where(and(inScope, countsTowardStorage)),
           ]);
 
         const entryBytes = Number(entryFilesResult?.totalBytes ?? 0);
@@ -810,8 +857,8 @@ export class EntitlementsService {
    * returns the plan OWNER's entitlements via bypassRls. Otherwise returns
    * the current user's entitlements.
    *
-   * In trusted-contact context `family_profiles` usage reads as 0, so a
-   * contact can't learn how many plans the owner has (see reportedUsage).
+   * In trusted-contact context the usage says nothing about the owner's
+   * other plans (see usageToReportInTx).
    *
    * @param planId - the plan the request is for. Per-plan quotas
    *   (trusted_contacts) report that plan's usage; without it they report the
@@ -852,17 +899,18 @@ export class EntitlementsService {
       const quotas = await Promise.all(
         (Object.keys(config.quotas) as QuotaFeature[]).map(async (feature) => {
           const limit = config.quotas[feature];
-          const current = await this.countUsageInTx(
+          const current = await this.usageToReportInTx(
             tx,
             userId,
             feature,
+            limit,
             planId,
           );
           return {
             feature,
             displayName: QUOTA_DISPLAY_NAMES[feature],
             limit,
-            current: this.reportedUsage(feature, current),
+            current,
             unlimited: limit === -1,
           };
         }),
@@ -926,24 +974,33 @@ export class EntitlementsService {
   /**
    * Get quota status for a specific feature.
    * Returns limit, current usage, and remaining count.
+   *
+   * @param planId - the plan the request is for, when there is one
    */
-  async getQuotaStatus(feature: QuotaFeature): Promise<{
+  async getQuotaStatus(
+    feature: QuotaFeature,
+    planId?: string,
+  ): Promise<{
     limit: number;
     current: number;
     remaining: number | null;
     unlimited: boolean;
   }> {
     return this.db.rls(async (tx) => {
-      return this.getQuotaStatusInTx(tx, feature);
+      return this.getQuotaStatusInTx(tx, feature, planId);
     });
   }
 
   /**
    * Get quota status within an existing transaction.
+   *
+   * @param planId - the plan the request is for. A trusted contact is shown
+   *   usage for that plan only (see usageToReportInTx).
    */
   async getQuotaStatusInTx(
     tx: DrizzleTransaction,
     feature: QuotaFeature,
+    planId?: string,
   ): Promise<{
     limit: number;
     current: number;
@@ -953,9 +1010,8 @@ export class EntitlementsService {
     const tier = await this.getTierInTx(tx);
     const config = TIER_CONFIG[tier];
     const limit = config.quotas[feature];
-    const current = this.reportedUsage(
-      feature,
-      await this.getUsageInTx(tx, feature),
+    const current = await this.withEntitlementTx(tx, (effectiveTx, userId) =>
+      this.usageToReportInTx(effectiveTx, userId, feature, limit, planId),
     );
     const unlimited = limit === -1;
 

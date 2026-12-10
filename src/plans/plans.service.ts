@@ -61,16 +61,17 @@ export class PlansService {
    * the first read finds none.
    */
   async getOrCreate(): Promise<Plan> {
-    return this.db.rls(async (tx) => {
-      // Step 1: the usual case. The plan exists; no lock needed to read it.
-      const existingPlan = await this.findOldestPlanInTx(tx);
-      if (existingPlan) {
-        return existingPlan;
-      }
+    // Step 1: the usual case. The plan exists; no lock needed to read it.
+    const existingPlan = await this.db.rls((tx) => this.findOldestPlanInTx(tx));
+    if (existingPlan) {
+      return existingPlan;
+    }
 
-      // Step 2: no plan yet. Wait for the user row before taking the lock, so
-      // the wait doesn't hold up the user's other requests.
-      await this.waitForUser(tx);
+    // Step 2: no plan yet. The user row can lag sign-up; wait for it with
+    // no transaction open, so the wait holds no connection and no lock.
+    await this.waitForUser();
+
+    return this.db.rls(async (tx) => {
       await this.lockUserPlans(tx);
 
       // Step 3: read again under the lock. A concurrent first request may
@@ -113,10 +114,11 @@ export class PlansService {
     const userId = this.cls.requireUserId();
     const { deks, ...planFields } = dto;
 
+    // The user row can lag sign-up. Wait for it with no transaction open, so
+    // the wait holds no connection and no lock.
+    const user = await this.waitForUser();
+
     return this.db.rls(async (tx) => {
-      // Wait for the user row before taking the lock, so the wait doesn't
-      // hold up the user's other requests.
-      const user = await this.waitForUser(tx);
       await this.lockUserPlans(tx);
 
       // Step 1: one self plan per account.
@@ -258,12 +260,11 @@ export class PlansService {
   /**
    * Wait for the current user's row. A just-created user may not be synced
    * yet, because the Clerk webhook that inserts it can lag the first request.
+   * Call it with no transaction open.
    * @returns the user's id and email
    */
-  private waitForUser(
-    tx: DrizzleTransaction,
-  ): Promise<{ id: string; email: string | null }> {
-    return waitForUserRow(tx, this.cls.requireUserId());
+  private waitForUser(): Promise<{ id: string; email: string | null }> {
+    return waitForUserRow(this.db, this.cls.requireUserId());
   }
 
   /** Store why the user signed up, the first time they get a plan. */

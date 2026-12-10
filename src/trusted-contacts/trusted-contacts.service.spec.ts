@@ -279,6 +279,36 @@ describe('TrustedContactsService', () => {
         expect(mockEmailService.sendInvitation).not.toHaveBeenCalled();
       });
 
+      it('should send the invitation only after the transaction has ended', async () => {
+        setupCreateMock();
+        let transactionEnded = false;
+        const runTransaction = mockDbService.rls.getMockImplementation();
+        mockDbService.rls.mockImplementation(async (work: unknown) => {
+          const result: unknown = await runTransaction?.(work);
+          transactionEnded = true;
+          return result;
+        });
+        let endedBeforeEmail: boolean | undefined;
+        mockEmailService.sendInvitation.mockImplementationOnce(() => {
+          endedBeforeEmail = transactionEnded;
+          return Promise.resolve();
+        });
+
+        await service.create('plan-1', dto);
+
+        expect(endedBeforeEmail).toBe(true);
+      });
+
+      it('should send nothing when the transaction fails', async () => {
+        setupCreateMock();
+        const rolledBack = new Error('insert failed');
+        mockDbService.rls.mockRejectedValueOnce(rolledBack);
+
+        await expect(service.create('plan-1', dto)).rejects.toBe(rolledBack);
+
+        expect(mockEmailService.sendInvitation).not.toHaveBeenCalled();
+      });
+
       it.each(['declined', 'revoked_by_owner', 'revoked_by_contact'])(
         'should re-check the limit before re-inviting a %s contact',
         async (existingStatus) => {
