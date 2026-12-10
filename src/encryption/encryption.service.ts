@@ -281,29 +281,15 @@ export class EncryptionService {
    * Also deletes, in the same transaction, the DEK copies wrapped for this
    * key: the user's own device copies and the copies other plan owners
    * shared with it. A recovery-document copy saved from this device stays.
+   *
+   * The Report Lost endpoint reaches this through LostDeviceService, which
+   * ends the user's other sign-in sessions first.
    */
   async deactivateKey(keyVersion: number) {
     const userId = this.cls.requireUserId();
 
     return this.db.rls(async (tx) => {
-      const [key] = await tx
-        .select()
-        .from(userKeys)
-        .where(
-          and(eq(userKeys.userId, userId), eq(userKeys.keyVersion, keyVersion)),
-        );
-
-      if (!key) {
-        throw new NotFoundException('Key not found');
-      }
-
-      if (key.keyType !== 'device') {
-        throw new BadRequestException('Only device keys can be deactivated');
-      }
-
-      if (!key.isActive) {
-        throw new ConflictException('Key is already deactivated');
-      }
+      await this.requireActiveDeviceKeyInTx(tx, userId, keyVersion);
 
       const [updated] = await tx
         .update(userKeys)
@@ -318,6 +304,61 @@ export class EncryptionService {
 
       return updated;
     });
+  }
+
+  /**
+   * Check that deactivateKey would accept this key, without changing
+   * anything. Lets a caller refuse a bad request before it does work that
+   * cannot be undone.
+   *
+   * @param keyVersion - the current user's key to check
+   * @throws NotFoundException, BadRequestException or ConflictException, as
+   *   deactivateKey does
+   */
+  async assertKeyCanBeDeactivated(keyVersion: number): Promise<void> {
+    const userId = this.cls.requireUserId();
+
+    await this.db.rls((tx) =>
+      this.requireActiveDeviceKeyInTx(tx, userId, keyVersion),
+    );
+  }
+
+  /**
+   * Read one of the user's keys and refuse it unless it is an active device
+   * key.
+   *
+   * @param tx - the caller's RLS transaction
+   * @param keyVersion - the user's key to read
+   * @returns the key row
+   * @throws NotFoundException when the user has no key with that version
+   * @throws BadRequestException when it is not a device key
+   * @throws ConflictException when it is already deactivated
+   */
+  private async requireActiveDeviceKeyInTx(
+    tx: DrizzleTransaction,
+    userId: string,
+    keyVersion: number,
+  ) {
+    const [key] = await tx
+      .select()
+      .from(userKeys)
+      .where(
+        and(eq(userKeys.userId, userId), eq(userKeys.keyVersion, keyVersion)),
+      );
+
+    if (!key) {
+      throw new NotFoundException('Key not found');
+    }
+
+    if (key.keyType !== 'device') {
+      throw new BadRequestException('Only device keys can be deactivated');
+    }
+
+    if (!key.isActive) {
+      throw new ConflictException('Key is already deactivated');
+    }
+
+    return key;
   }
 
   /**

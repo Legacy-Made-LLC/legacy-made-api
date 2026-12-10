@@ -207,6 +207,66 @@ describe('EncryptionService', () => {
   });
 
   // =========================================================================
+  // assertKeyCanBeDeactivated
+  // =========================================================================
+
+  describe('assertKeyCanBeDeactivated', () => {
+    /** A transaction that finds `keys` and fails the test on any write. */
+    const readOnlyTxFinding = (keys: unknown[]) => {
+      const tx = {
+        select: jest.fn().mockReturnValue(mockSelectChain(keys)),
+        update: jest.fn(),
+        delete: jest.fn(),
+        execute: jest.fn(),
+      };
+      mockDbService.rls.mockImplementation(
+        async (cb: (tx: unknown) => unknown) => cb(tx),
+      );
+      return tx;
+    };
+    const deviceKey = {
+      id: 'key-1',
+      userId: 'user-123',
+      keyVersion: 2,
+      keyType: 'device',
+      isActive: true,
+    };
+
+    it('accepts an active device key and changes nothing', async () => {
+      const tx = readOnlyTxFinding([deviceKey]);
+
+      await expect(
+        service.assertKeyCanBeDeactivated(2),
+      ).resolves.toBeUndefined();
+
+      expect(tx.update).not.toHaveBeenCalled();
+      expect(tx.delete).not.toHaveBeenCalled();
+      expect(tx.execute).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['a key the user does not have', [], NotFoundException],
+      [
+        'a key that is not a device key',
+        [{ ...deviceKey, keyType: 'recovery' }],
+        BadRequestException,
+      ],
+      [
+        'a key that is already deactivated',
+        [{ ...deviceKey, isActive: false }],
+        ConflictException,
+      ],
+    ])('refuses %s, as deactivateKey does', async (_case, keys, refusal) => {
+      readOnlyTxFinding(keys);
+
+      await expect(service.assertKeyCanBeDeactivated(2)).rejects.toThrow(
+        refusal,
+      );
+      await expect(service.deactivateKey(2)).rejects.toThrow(refusal);
+    });
+  });
+
+  // =========================================================================
   // getMyKeys with active filter
   // =========================================================================
 

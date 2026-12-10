@@ -3,6 +3,12 @@ import { ThrottlerModule } from '@nestjs/throttler';
 import { EncryptionController } from './encryption.controller';
 import { EncryptionService } from './encryption.service';
 import { DeviceLinkingService } from './device-linking.service';
+import { LostDeviceService } from './lost-device.service';
+import { DeactivateKeyDto } from './dto/deactivate-key.dto';
+import { BadRequestException } from '@nestjs/common';
+import { ROUTE_ARGS_METADATA } from '@nestjs/common/constants';
+import { RouteParamtypes } from '@nestjs/common/enums/route-paramtypes.enum';
+import { ZodValidationPipe } from 'nestjs-zod';
 import { ApiClsService } from '../lib/api-cls.service';
 
 describe('EncryptionController', () => {
@@ -31,6 +37,10 @@ describe('EncryptionController', () => {
     claimSession: jest.fn(),
   };
 
+  const mockLostDeviceService = {
+    reportLost: jest.fn(),
+  };
+
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
       imports: [
@@ -43,11 +53,82 @@ describe('EncryptionController', () => {
       providers: [
         { provide: EncryptionService, useValue: mockEncryptionService },
         { provide: DeviceLinkingService, useValue: mockDeviceLinkingService },
+        { provide: LostDeviceService, useValue: mockLostDeviceService },
         { provide: ApiClsService, useValue: { get: jest.fn() } },
       ],
     }).compile();
 
     controller = module.get<EncryptionController>(EncryptionController);
+  });
+
+  describe('Report Lost', () => {
+    const deactivatedKey = { keyVersion: 2, isActive: false };
+    /** The request body as the app's validation pipe hands it over. */
+    const validated = (body: unknown) =>
+      new ZodValidationPipe().transform(body, {
+        type: 'body',
+        metatype: DeactivateKeyDto,
+      }) as DeactivateKeyDto;
+
+    beforeEach(() => {
+      mockLostDeviceService.reportLost.mockReset();
+      mockLostDeviceService.reportLost.mockResolvedValue(deactivatedKey);
+    });
+
+    it('signs the other devices out when the body says the user was told', async () => {
+      await expect(
+        controller.deactivateKey(2, validated({ signOutOtherDevices: true })),
+      ).resolves.toBe(deactivatedKey);
+
+      expect(mockLostDeviceService.reportLost).toHaveBeenCalledWith(2, {
+        signOutOtherDevices: true,
+      });
+    });
+
+    it.each([
+      ['an empty body, as app versions before 1.5.0 send', {}],
+      ['no body at all', undefined],
+      ['the flag set to false', { signOutOtherDevices: false }],
+      ['a field it does not know', { signOutEveryone: true }],
+    ])('only deactivates the key for %s', async (_name, body) => {
+      await controller.deactivateKey(2, validated(body));
+
+      expect(mockLostDeviceService.reportLost).toHaveBeenCalledWith(2, {
+        signOutOtherDevices: false,
+      });
+    });
+
+    it('reads the flag from the request body', () => {
+      // Nest records each handler argument as `<kind>:<position>`.
+      const handlerArguments = Object.keys(
+        Reflect.getMetadata(
+          ROUTE_ARGS_METADATA,
+          EncryptionController,
+          'deactivateKey',
+        ) as Record<string, unknown>,
+      );
+
+      expect(handlerArguments).toContain(`${RouteParamtypes.BODY}:1`);
+    });
+
+    it.each([
+      ['the text "true"', { signOutOtherDevices: 'true' }],
+      ['the number 1', { signOutOtherDevices: 1 }],
+      ['a body that is not an object', 'signOutOtherDevices'],
+    ])('refuses %s instead of guessing', (_name, body) => {
+      expect(() => validated(body)).toThrow(BadRequestException);
+    });
+  });
+
+  it('rate-limits Report Lost, since each call reaches Clerk', () => {
+    const limitOf = (throttler: 'short' | 'medium') =>
+      Reflect.getMetadata(
+        `THROTTLER:LIMIT${throttler}`,
+        EncryptionController.prototype.deactivateKey,
+      ) as number;
+
+    expect(limitOf('short')).toBe(3);
+    expect(limitOf('medium')).toBe(10);
   });
 
   it('should be defined', () => {

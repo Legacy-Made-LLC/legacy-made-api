@@ -32,6 +32,6 @@ import { AuthService } from './auth.service';
     },
   ],
   controllers: [AuthController],
-  exports: [ClsModule, ApiClsService],
+  exports: [ClsModule, ApiClsService, CLERK_CLIENT],
 })
 export class AuthModule {}

@@ -26,6 +26,12 @@ import { DbService } from '../src/db/db.service';
 import { EmailService } from '../src/email/email.service';
 import { EncryptionService } from '../src/encryption/encryption.service';
 import { KmsService } from '../src/encryption/kms.service';
+import type { ClerkClient } from '@clerk/express';
+import {
+  ServiceUnavailableException,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { LostDeviceService } from '../src/encryption/lost-device.service';
 import { ApiClsService } from '../src/lib/api-cls.service';
 import { PushNotificationsService } from '../src/push-notifications/push-notifications.service';
 import { ActivityLogService } from '../src/activity-log/activity-log.service';
@@ -575,6 +581,132 @@ describeIfEnv('DEK copies integration', () => {
       await encryption.deleteKey(2);
 
       expect(await copiesOnServer()).toEqual(withoutTabletCopy);
+    });
+
+    describe('reported lost', () => {
+      /** The sign-in the report is sent from (the owner's phone). */
+      const PHONE_SESSION = 'sess_phone';
+      /** What the app sends once the user was told others are signed out. */
+      const SIGN_OUT = { signOutOtherDevices: true };
+      let endedSessions: string[];
+      let clerkIsDown: boolean;
+      let lostDevice: LostDeviceService;
+
+      /** The owner's keys as `version:active|inactive`, sorted. */
+      const ownerKeys = async (): Promise<string[]> => {
+        const rows = await asOwner((tx) =>
+          tx.select().from(userKeys).where(eq(userKeys.userId, OWNER)),
+        );
+        return rows
+          .map(
+            (row) =>
+              `${row.keyVersion}:${row.isActive ? 'active' : 'inactive'}`,
+          )
+          .sort();
+      };
+
+      beforeEach(() => {
+        endedSessions = [];
+        clerkIsDown = false;
+        // Clerk with the phone and the tablet signed in, and an old session.
+        const clerk = {
+          sessions: {
+            getSessionList: ({ offset }: { offset: number }) => {
+              if (clerkIsDown) {
+                return Promise.reject(new Error('Clerk is down'));
+              }
+              const sessions = [
+                { id: PHONE_SESSION, status: 'active' },
+                { id: 'sess_tablet', status: 'active' },
+                { id: 'sess_old', status: 'ended' },
+              ].filter((session) => !endedSessions.includes(session.id));
+              return Promise.resolve({
+                data: sessions.slice(offset),
+                totalCount: sessions.length,
+              });
+            },
+            revokeSession: (sessionId: string) => {
+              endedSessions.push(sessionId);
+              return Promise.resolve({ id: sessionId });
+            },
+          },
+        } as unknown as ClerkClient;
+        lostDevice = new LostDeviceService(
+          clerk,
+          cls as unknown as ApiClsService,
+          encryption,
+        );
+        cls.set('sessionId', PHONE_SESSION);
+      });
+
+      it('signs nobody out unless the request asks for it', async () => {
+        const key = await lostDevice.reportLost(2, {
+          signOutOtherDevices: false,
+        });
+
+        expect(key).toMatchObject({ keyVersion: 2, isActive: false });
+        expect(endedSessions).toEqual([]);
+        expect(await ownerKeys()).toEqual(['1:active', '2:inactive']);
+        expect(await copiesOnServer()).toEqual(withoutTabletCopy);
+      });
+
+      it("ends the tablet's session, deactivates its key and removes its copy", async () => {
+        const key = await lostDevice.reportLost(2, SIGN_OUT);
+
+        expect(key).toMatchObject({ keyVersion: 2, isActive: false });
+        expect(endedSessions).toEqual(['sess_tablet']);
+        expect(await ownerKeys()).toEqual(['1:active', '2:inactive']);
+        expect(await copiesOnServer()).toEqual(withoutTabletCopy);
+      });
+
+      it('changes nothing when Clerk cannot be reached, so the report can be sent again', async () => {
+        clerkIsDown = true;
+        await expect(lostDevice.reportLost(2, SIGN_OUT)).rejects.toThrow(
+          ServiceUnavailableException,
+        );
+
+        expect(await ownerKeys()).toEqual(['1:active', '2:active']);
+        expect(await copiesOnServer()).toHaveLength(5);
+
+        clerkIsDown = false;
+        await lostDevice.reportLost(2, SIGN_OUT);
+
+        expect(endedSessions).toEqual(['sess_tablet']);
+        expect(await ownerKeys()).toEqual(['1:active', '2:inactive']);
+      });
+
+      it('signs nobody out for a key that was already reported lost', async () => {
+        await lostDevice.reportLost(2, SIGN_OUT);
+        endedSessions = [];
+
+        await expect(lostDevice.reportLost(2, SIGN_OUT)).rejects.toThrow(
+          'Key is already deactivated',
+        );
+
+        expect(endedSessions).toEqual([]);
+      });
+
+      it('changes nothing when the report comes from a session that has ended', async () => {
+        // Its last token still passes the API's own check for a minute.
+        cls.set('sessionId', 'sess_old');
+
+        await expect(lostDevice.reportLost(2, SIGN_OUT)).rejects.toThrow(
+          UnauthorizedException,
+        );
+
+        expect(endedSessions).toEqual([]);
+        expect(await ownerKeys()).toEqual(['1:active', '2:active']);
+        expect(await copiesOnServer()).toHaveLength(5);
+      });
+
+      it("signs nobody out for a key that is not the owner's", async () => {
+        await expect(lostDevice.reportLost(7, SIGN_OUT)).rejects.toThrow(
+          'Key not found',
+        );
+
+        expect(endedSessions).toEqual([]);
+        expect(await copiesOnServer()).toHaveLength(5);
+      });
     });
 
     describe('the version of a deleted key', () => {
