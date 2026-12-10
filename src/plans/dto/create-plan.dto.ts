@@ -1,12 +1,27 @@
 import { z } from 'zod';
 import { PLAN_RELATIONSHIPS } from '../plans.constants';
 
+/** Region codes of the flags written with tag characters. */
+const TAG_FLAG_REGIONS = ['gbeng', 'gbsct', 'gbwls'];
+
 /**
- * The flags of England, Scotland and Wales: the black flag emoji, a run of
- * tag characters (U+E0020 to U+E007E) and the cancel tag (U+E007F). Tag
- * characters are invisible, so they are allowed only in this shape.
+ * A region code as tag characters: each ASCII character moved up to the tag
+ * block (U+E0000 + its code).
  */
-const FLAG_TAG_SEQUENCE = /\u{1F3F4}[\u{E0020}-\u{E007E}]+\u{E007F}/gu;
+const asTagCharacters = (regionCode: string) =>
+  [...regionCode]
+    .map((char) => String.fromCodePoint(0xe0000 + char.charCodeAt(0)))
+    .join('');
+
+/**
+ * The flags of England, Scotland and Wales: the black flag emoji, the region
+ * code in tag characters, and the cancel tag (U+E007F). Tag characters are
+ * invisible, so they are allowed only in these three sequences.
+ */
+const FLAG_TAG_SEQUENCE = new RegExp(
+  `\u{1F3F4}(?:${TAG_FLAG_REGIONS.map(asTagCharacters).join('|')})\u{E007F}`,
+  'gu',
+);
 
 /**
  * Characters a name can't contain:
@@ -24,7 +39,7 @@ const FLAG_TAG_SEQUENCE = /\u{1F3F4}[\u{E0020}-\u{E007E}]+\u{E007F}/gu;
 const FORBIDDEN_NAME_CHARACTER =
   /[\p{Cc}\u2028\u2029\u115F\u1160\u3164\uFFA0\u2800]|(?![\u200C\u200D])\p{Cf}/u;
 
-/** A name needs something to look at: a letter, number, symbol or mark. */
+/** A name needs something to look at: a letter, number, symbol or punctuation. */
 const VISIBLE_CHARACTER = /[\p{L}\p{N}\p{S}\p{P}]/u;
 
 /** Invisible characters allowed in names. Removed before looking for a link. */
@@ -33,26 +48,35 @@ const INVISIBLE_ALLOWED = /[\u200C\u200D\u{E0020}-\u{E007F}]/gu;
 /**
  * Signs of a link, in any letter case. Mail apps turn most of these into
  * links without being asked.
- * - a URL scheme: "://", or "http:", "mailto:", "tel:" and the like
+ * - a URL scheme: "://", or "http:", "mailto:", "tel:" and the like, with
+ *   something right after the colon
  * - a host that starts with "www."
  * - an email address: "sam@example.org"
- * - a host with a path: "example.dev/login", "1.2.3.4/x"
+ * - a host with a path: "example.dev/login" (the last label ends in two or
+ *   more letters), or an IPv4 address with a path: "1.2.3.4/x"
  * - a bare domain with a common ending: "example.com"
+ * - a bare domain ending in "co", "ly" or "me" after two or more
+ *   characters: "bit.ly", "example.co"
  *
- * Not links: "Awww. Grandma", "St. John", "J.R.R. Tolkien", "Dr.Coleman",
- * "N.Comăneci" (a domain ending must not run on into more letters) and
- * "T.Ly" (endings that are also surnames, such as "ly", "co" and "ai", are
- * left out).
+ * Not links:
+ * - "Awww. Grandma", "St. John", "J.R.R. Tolkien"
+ * - "Dr.Coleman", "N.Comăneci": a domain ending must not run on into more
+ *   letters
+ * - "T.Ly", "J.Co": an initial and a surname that is also a domain ending
+ * - "Tel: Oma", "Dad's file: house": a word and a colon, then a space
+ * - "Mom 3.5/5", "Jan.1/2026": numbers around a slash
  *
  * This lowers the odds of a link in an email; it can't rule every form out.
  */
 const LINK_PARTS = [
   /:\/\//,
-  /\b(?:https?|mailto|ftp|tel|sms|javascript|data|file):/,
+  /\b(?:https?|mailto|ftp|tel|sms|javascript|data|file):\S/,
   /\bwww\./,
   /[^\s@]@[^\s@]+\.[^\s@]/,
-  /[\p{L}\p{N}]\.[\p{L}\p{N}-]+\/\S/u,
-  /[\p{L}\p{N}]\.(?:com|net|org|info|biz|xyz|app|link|site|online|io|shop)(?!\p{L})/u,
+  /[\p{L}\p{N}]\.[\p{L}\p{N}-]*\p{L}{2}\/\S/u,
+  /\b\d{1,3}(?:\.\d{1,3}){3}\/\S/,
+  /[\p{L}\p{N}]\.(?:com|net|org|info|biz|xyz|app|link|site|online|io|shop|ru|cn|top)(?!\p{L})/u,
+  /[\p{L}\p{N}-]{2}\.(?:co|ly|me)(?!\p{L})/u,
 ];
 const LINK_MARKER = new RegExp(
   LINK_PARTS.map((part) => part.source).join('|'),
@@ -91,9 +115,9 @@ export function looksLikeLink(value: string): boolean {
  * Steps:
  * 1. Trim, and refuse the characters in FORBIDDEN_NAME_CHARACTER.
  * 2. Store runs of spaces inside the name as one space.
- * 3. Check the result: 1 to `maxLength` characters (UTF-16 units, so an
- *    emoji counts as two or more), at least one visible character, and
- *    nothing that reads as a link.
+ * 3. Check the result: at most `maxLength` characters (UTF-16 units, so an
+ *    emoji counts as two or more), at least one visible character (which
+ *    also refuses a blank name), and nothing that reads as a link.
  *
  * Everything else is allowed: apostrophes, hyphens, periods, digits, "&",
  * emoji, any script.
@@ -112,7 +136,6 @@ export function displayNameSchema(maxLength: number) {
     .pipe(
       z
         .string()
-        .min(1)
         .max(maxLength)
         .refine((value) => VISIBLE_CHARACTER.test(value), {
           error: 'Names need at least one visible character',

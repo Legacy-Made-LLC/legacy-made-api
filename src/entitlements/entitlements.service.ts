@@ -258,6 +258,10 @@ export class EntitlementsService {
    *   raised to the limit, so the contact still sees nothing can be added.
    * - `trusted_contacts` is already this plan's count.
    *
+   * Known and accepted: a contact who may add to the plan can still work out
+   * how much room the owner's account has left, by adding until a request is
+   * refused. Hiding that would mean accepting items over the limit.
+   *
    * @param tx - transaction that can read the entitlement user's rows
    * @param userId - the user whose entitlements apply (the plan's owner)
    * @param limit - the tier's limit for the quota; -1 means unlimited

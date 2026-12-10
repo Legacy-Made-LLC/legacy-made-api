@@ -55,6 +55,10 @@ describe('plan name fields', () => {
       ['M.Ruíz', 'an initial joined to a short surname'],
       ['T.Ly', 'a surname that is also a domain ending'],
       ['J.Co', 'another surname that is also a domain ending'],
+      ['Tel: Oma', 'a word that is also a scheme, then a space'],
+      ["Dad's file: house & taxes", 'another scheme word in a sentence'],
+      ['Mom 3.5/5', 'a score'],
+      ['Jan.1/2026', 'a date'],
       ['Mom @ home', 'an at sign between words'],
       ['Mom/Dad', 'a slash'],
       ['♥', 'a symbol alone'],
@@ -113,6 +117,11 @@ describe('plan name fields', () => {
       ['Lin\u{e0041}da', 'a tag character outside a flag', INVISIBLE],
       ['evil\u{e0020}.com', 'a tag character inside a domain', INVISIBLE],
       ['🏴\u{e0067}\u{e0062}', 'a flag with no closing tag', INVISIBLE],
+      [
+        '🏴\u{e0065}\u{e0076}\u{e0069}\u{e006c}\u{e007f}',
+        'tag characters that spell something other than a flag',
+        INVISIBLE,
+      ],
       ['\u3164', 'a Hangul filler, which renders as blank', INVISIBLE],
       ['Linda\u2800', 'a blank Braille pattern', INVISIBLE],
       ['\u200d', 'a joiner alone', VISIBLE],
@@ -126,6 +135,13 @@ describe('plan name fields', () => {
       ['evil.com', 'a bare domain', LINK],
       ['Visit Evil.COM/login now', 'a bare domain in a sentence', LINK],
       ['bit.ly/x', 'a short link', LINK],
+      ['bit.ly', 'a short-link host alone', LINK],
+      ['evil.co', 'a bare .co domain', LINK],
+      ['join us at evil.me', 'a bare .me domain', LINK],
+      ['evil.ru', 'a bare .ru domain', LINK],
+      ['evil.cn', 'a bare .cn domain', LINK],
+      ['evil.top', 'a bare .top domain', LINK],
+      ['tel:5550100', 'a phone link without a plus', LINK],
       ['mailto:a@b.example', 'a mailto link', LINK],
       ['http:evil.example', 'a scheme without slashes', LINK],
       ['w\u200dww.evil.example', 'a www host split by a joiner', LINK],
@@ -168,6 +184,14 @@ describe('plan name fields', () => {
       const spaced = `A${' '.repeat(70)}B`;
 
       expect(displayNameSchema(40).parse(spaced)).toBe('A B');
+    });
+
+    it('gives a blank name one message', () => {
+      for (const blank of ['', '   ']) {
+        expect(
+          messagesFor(createPlanSchema, dependentWith('forName', blank)),
+        ).toEqual([VISIBLE]);
+      }
     });
 
     it('still rejects blank and overlong names', () => {

@@ -118,8 +118,13 @@ export class EncryptionService {
       }
 
       // A device whose key is already registered doesn't get a second row.
+      // Only an active device key counts; the newest wins if there are two.
       const [registeredKey] = await tx
-        .select({ keyVersion: userKeys.keyVersion })
+        .select({
+          id: userKeys.id,
+          keyVersion: userKeys.keyVersion,
+          deviceLabel: userKeys.deviceLabel,
+        })
         .from(userKeys)
         .where(
           and(
@@ -129,6 +134,7 @@ export class EncryptionService {
             eq(userKeys.isActive, true),
           ),
         )
+        .orderBy(desc(userKeys.keyVersion))
         .limit(1);
 
       const keyVersion =
@@ -143,6 +149,12 @@ export class EncryptionService {
           keyType: 'device',
           deviceLabel: dto.deviceLabel,
         });
+      } else if (!registeredKey.deviceLabel && dto.deviceLabel) {
+        // A key registered without a label takes the one sent now.
+        await tx
+          .update(userKeys)
+          .set({ deviceLabel: dto.deviceLabel })
+          .where(eq(userKeys.id, registeredKey.id));
       }
 
       const [dek] = await tx

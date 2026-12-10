@@ -527,19 +527,26 @@ describe('EncryptionService', () => {
      * @param newestKeyVersion the user's highest key version; null for none
      * @param sameKeyVersion the version of this device's key when it is
      *   already registered; null when it isn't
+     * @param sameKeyLabel the label stored with that key; null for none
      */
     const txForSetup = ({
       plan = { id: 'plan-123', e2eeEnabled: false },
       planHasDek = false,
       newestKeyVersion = null,
       sameKeyVersion = null,
+      sameKeyLabel = 'Phone',
     }: {
       plan?: { id: string; e2eeEnabled: boolean } | null;
       planHasDek?: boolean;
       newestKeyVersion?: number | null;
       sameKeyVersion?: number | null;
+      sameKeyLabel?: string | null;
     }) => {
       const keyValues = jest.fn().mockResolvedValue(undefined);
+      // The label written to an already registered key
+      const labelSet = jest.fn().mockReturnValue({
+        where: jest.fn().mockResolvedValue(undefined),
+      });
       const dekValues = jest.fn().mockReturnValue({
         returning: jest.fn().mockResolvedValue([{ id: 'dek-1' }]),
       });
@@ -548,6 +555,8 @@ describe('EncryptionService', () => {
         execute: jest.fn().mockResolvedValue({ rows: [] }),
         keyValues,
         dekValues,
+        labelSet,
+        update: jest.fn().mockReturnValue({ set: labelSet }),
         // Select 1: the plan. Select 2: a DEK copy for the plan.
         // Select 3: this device's key, if already registered.
         // Select 4: the newest key version (skipped when select 3 finds one).
@@ -559,7 +568,15 @@ describe('EncryptionService', () => {
           )
           .mockReturnValueOnce(
             mockSelectRows(
-              sameKeyVersion === null ? [] : [{ keyVersion: sameKeyVersion }],
+              sameKeyVersion === null
+                ? []
+                : [
+                    {
+                      id: 'key-row-1',
+                      keyVersion: sameKeyVersion,
+                      deviceLabel: sameKeyLabel,
+                    },
+                  ],
             ),
           )
           .mockReturnValueOnce(
@@ -652,6 +669,22 @@ describe('EncryptionService', () => {
       expect(tx.dekValues).toHaveBeenCalledWith(
         expect.objectContaining({ keyVersion: 2 }),
       );
+      // The key already has a label, so it is left alone.
+      expect(tx.update).not.toHaveBeenCalled();
+    });
+
+    it('labels an already registered key that has no label', async () => {
+      const tx = txForSetup({
+        newestKeyVersion: 1,
+        sameKeyVersion: 1,
+        sameKeyLabel: null,
+      });
+      tx.insert = jest.fn().mockReturnValueOnce({ values: tx.dekValues });
+      mockDbService.rls.mockImplementation(async (cb) => cb(tx));
+
+      await service.setupEncryption(dto);
+
+      expect(tx.labelSet).toHaveBeenCalledWith({ deviceLabel: 'My Phone' });
     });
   });
 

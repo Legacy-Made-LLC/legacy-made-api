@@ -177,8 +177,7 @@ A user can own several plans: at most one of their own (`plan_type = 'self'`) an
 
 - `POST /plans` creates a plan. When the account has active device keys, the request must carry `deks`: the new plan's DEK wrapped for **each** of them (`{ encryptedDek, keyVersion }`). The plan and its copies are inserted in one transaction and the plan starts with `e2ee_enabled = true`, so it has a copy for every device key that was active when it was created.
 - When the account has no active device key, the request carries no `deks` (an empty array counts as none; sending copies is a `400`). The plan is created without a key and the client sets one up afterwards:
-  - No keys at all (the first plan): run the First Launch Flow below for that plan.
-  - Keys, but no active device key (for example only a recovery key, or every device key deactivated): `POST /encryption/setup` answers `409` here. Register this device's key with `POST /encryption/keys`, then store the plan's DEK with `POST /encryption/deks`.
+  - Run the First Launch Flow below for that plan. It works whether the account has no keys at all (the first plan) or keys but no active device key (for example only a recovery key, or every device key deactivated).
 - That is the whole guarantee: a plan created without `deks` has no key until the client adds one, and a device key registered later gets its copy through the usual `POST /encryption/deks` flow.
 - Recovery-document and escrow copies for the new plan are added afterwards with `POST /encryption/deks` and `POST /encryption/escrow`. A recovery document made before the plan existed doesn't cover it.
 - `GET /plans/me` (app versions before multi-plan) always returns the user's **oldest** plan. Those versions keep one DEK per device, so the plan they see must not change when the user adds a plan from a newer app.
@@ -186,8 +185,8 @@ A user can own several plans: at most one of their own (`plan_type = 'self'`) an
 ### First Launch Flow
 
 1. Client calls `POST /encryption/setup` with `{ publicKey, planId, encryptedDek, deviceLabel? }`
-2. Server verifies zero existing keys (throws `409 Conflict` if any exist)
-3. Server atomically inserts the key (`keyVersion: 1`, `keyType: 'device'`) and the owner's DEK copy
+2. Server verifies the plan has no key yet: `409 Conflict` when it has any DEK copy or is already marked `e2ee_enabled`. Two devices racing to set up the same plan are serialized (per-user advisory lock), so exactly one wins; the other gets the `409` and must obtain the plan's DEK through recovery or device linking instead of uploading its own.
+3. Server atomically stores the owner's DEK copy and, unless this public key is already registered as an active device key, inserts the key (`keyType: 'device'`, next `keyVersion`; `1` for the account's first key). A registered key is reused, so one device never gets two key rows.
 4. Client is walked through backup options (escrow, downloadable file, or recovery phrase)
 
 ### Adding Subsequent Keys
@@ -478,13 +477,13 @@ All endpoints are under the `/encryption` controller and require Clerk authentic
 
 ### Setup & Keys
 
-| Method   | Path                           | Body / Params                                       | Description                                                                                                                              |
-| -------- | ------------------------------ | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `POST`   | `/encryption/setup`            | `{ publicKey, planId, encryptedDek, deviceLabel? }` | First-launch atomic setup. Creates first key (`keyVersion: 1`, `keyType: 'device'`) and owner DEK copy. 409 if keys exist. Rate-limited. |
-| `POST`   | `/encryption/keys`             | `{ publicKey, keyType, deviceLabel? }`              | Register additional key. Requires existing keys. Server assigns next `keyVersion`. Rate-limited.                                         |
-| `DELETE` | `/encryption/keys/:keyVersion` |                                                     | Delete a device key and all its DEK copies. Recovery keys cannot be deleted here.                                                        |
-| `GET`    | `/encryption/keys/me`          |                                                     | Get all keys for current user. Returns array (empty if none).                                                                            |
-| `GET`    | `/encryption/keys/:userId`     |                                                     | Get another user's public keys. Returns array with `keyType` and `deviceLabel`.                                                          |
+| Method   | Path                           | Body / Params                                       | Description                                                                                                                                                                                                             |
+| -------- | ------------------------------ | --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `POST`   | `/encryption/setup`            | `{ publicKey, planId, encryptedDek, deviceLabel? }` | Atomic setup of a plan with no key. Stores the owner's DEK copy and registers the device key (or reuses it when already registered and active). 409 if the plan already has a DEK copy or `e2ee_enabled`. Rate-limited. |
+| `POST`   | `/encryption/keys`             | `{ publicKey, keyType, deviceLabel? }`              | Register additional key. Requires existing keys. Server assigns next `keyVersion`. Rate-limited.                                                                                                                        |
+| `DELETE` | `/encryption/keys/:keyVersion` |                                                     | Delete a device key and all its DEK copies. Recovery keys cannot be deleted here.                                                                                                                                       |
+| `GET`    | `/encryption/keys/me`          |                                                     | Get all keys for current user. Returns array (empty if none).                                                                                                                                                           |
+| `GET`    | `/encryption/keys/:userId`     |                                                     | Get another user's public keys. Returns array with `keyType` and `deviceLabel`.                                                                                                                                         |
 
 ### Encrypted DEKs
 
@@ -506,6 +505,8 @@ All endpoints are under the `/encryption` controller and require Clerk authentic
 | `DELETE` | `/encryption/escrow?planId=<uuid>` |                            | Revoke KMS escrow for a plan. Deletes escrow DEK copy. Logs event, sends email. Rate-limited.             |
 | `POST`   | `/encryption/recovery`             | `{ planId, newPublicKey }` | Initiate recovery. Returns DEK plaintext. Logs event, sends email. Rate-limited.                          |
 | `GET`    | `/encryption/recovery/events`      |                            | Get recovery audit history.                                                                               |
+
+The three per-plan routes above (`POST` and `DELETE /encryption/escrow`, `POST /encryption/recovery`) and `PUT /encryption/deks` are called once per owned plan. Their rate limits are sized from the most plans an account can own (`MAX_PLANS_PER_ACCOUNT`), so one pass over every plan fits; raise them together if a tier ever allows more plans.
 
 ### Device Linking
 

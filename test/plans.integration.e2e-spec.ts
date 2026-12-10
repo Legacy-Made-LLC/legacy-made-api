@@ -690,6 +690,8 @@ describeIfEnv('Multi-plan integration', () => {
       await seedEntries(sharedPlan.id, 1);
       await seedWishesAndMessages(ownPlan.id, 4);
       await seedWishesAndMessages(sharedPlan.id, 2);
+      await seedContacts(ownPlan.id, 2);
+      await seedContacts(sharedPlan.id, 1);
 
       const usageOf = async (feature: string, planId?: string) =>
         (await entitlements.getEntitlementInfo(planId)).quotas.find(
@@ -716,7 +718,10 @@ describeIfEnv('Multi-plan integration', () => {
         (await entitlements.getQuotaStatus('entries', sharedPlan.id)).current,
       ).toBe(1);
 
-      // With no plan in the request, none of the owner's plans is counted.
+      expect(await usageOf('trusted_contacts', sharedPlan.id)).toBe(1);
+
+      // With no plan in the request, none of the owner's plans is counted
+      // (not even the oldest one's two contacts).
       expect(await usageOf('entries')).toBe(0);
       expect(await usageOf('trusted_contacts')).toBe(0);
     });
@@ -1151,6 +1156,86 @@ describeIfEnv('Multi-plan integration', () => {
           .where(eq(userKeys.userId, 'plan_test_first_key_same_device')),
       );
       expect(keys).toEqual([{ keyVersion: 1 }]);
+    });
+
+    it('registers a new key when the matching key is deactivated or a recovery key', async () => {
+      await seedUser('plan_test_setup_key_filter');
+      actAs('plan_test_setup_key_filter');
+      const phone = deviceKey('phone');
+      await encryptionService.registerPublicKey(phone);
+      // The same public key again as a recovery key, then the device key
+      // is deactivated.
+      await asOwner(async (tx) => {
+        await tx.insert(userKeys).values({
+          userId: 'plan_test_setup_key_filter',
+          publicKey: phone.publicKey,
+          keyVersion: 2,
+          keyType: 'recovery',
+        });
+        await tx
+          .update(userKeys)
+          .set({ isActive: false })
+          .where(
+            and(
+              eq(userKeys.userId, 'plan_test_setup_key_filter'),
+              eq(userKeys.keyVersion, 1),
+            ),
+          );
+      });
+
+      const plan = await plansService.getOrCreate();
+      const setup = await encryptionService.setupEncryption({
+        planId: plan.id,
+        publicKey: phone.publicKey,
+        encryptedDek: 'wrapped-for-key-3',
+      });
+
+      // Neither existing row is reused: the plan's copy goes to a new key.
+      expect(setup.keyVersion).toBe(3);
+      const keys = await asOwner((tx) =>
+        tx
+          .select({
+            keyVersion: userKeys.keyVersion,
+            keyType: userKeys.keyType,
+            isActive: userKeys.isActive,
+          })
+          .from(userKeys)
+          .where(eq(userKeys.userId, 'plan_test_setup_key_filter'))
+          .orderBy(userKeys.keyVersion),
+      );
+      expect(keys).toEqual([
+        { keyVersion: 1, keyType: 'device', isActive: false },
+        { keyVersion: 2, keyType: 'recovery', isActive: true },
+        { keyVersion: 3, keyType: 'device', isActive: true },
+      ]);
+    });
+
+    it('gives a key registered without a label the one sent at setup', async () => {
+      await seedUser('plan_test_setup_key_label');
+      actAs('plan_test_setup_key_label');
+      await encryptionService.registerPublicKey({
+        publicKey: 'public-key-unlabeled',
+        keyType: 'device',
+      });
+
+      const plan = await plansService.getOrCreate();
+      await encryptionService.setupEncryption({
+        planId: plan.id,
+        publicKey: 'public-key-unlabeled',
+        encryptedDek: 'wrapped-for-key-1',
+        deviceLabel: 'Pixel 9',
+      });
+
+      const keys = await asOwner((tx) =>
+        tx
+          .select({
+            keyVersion: userKeys.keyVersion,
+            deviceLabel: userKeys.deviceLabel,
+          })
+          .from(userKeys)
+          .where(eq(userKeys.userId, 'plan_test_setup_key_label')),
+      );
+      expect(keys).toEqual([{ keyVersion: 1, deviceLabel: 'Pixel 9' }]);
     });
 
     it('gives keys added at once to an account with keys different versions', async () => {

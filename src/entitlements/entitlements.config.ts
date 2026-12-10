@@ -82,6 +82,16 @@ export const TIER_CONFIG: Record<SubscriptionTier, TierConfig> = {
   },
 };
 
+/**
+ * The most plans one account can own on any tier: the first plan plus the
+ * largest `family_profiles` quota. Per-plan rate limits are sized from it.
+ */
+export const MAX_PLANS_PER_ACCOUNT =
+  1 +
+  Math.max(
+    ...Object.values(TIER_CONFIG).map((tier) => tier.quotas.family_profiles),
+  );
+
 /** Tiers the paywall compares, in display order. Family isn't on sale. */
 export const PAYWALL_TIERS: SubscriptionTier[] = ['free', 'individual'];
 
