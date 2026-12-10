@@ -322,6 +322,80 @@ describe('PlansService', () => {
         });
       });
     });
+
+    describe('deks sent with an active device key', () => {
+      const accountKeys = [
+        { keyVersion: 1, keyType: 'device', isActive: true },
+        { keyVersion: 2, keyType: 'device', isActive: true },
+        { keyVersion: 3, keyType: 'device', isActive: false },
+        { keyVersion: 4, keyType: 'recovery', isActive: true },
+      ];
+      const createWithDeks = (
+        deks?: { encryptedDek: string; keyVersion: number }[],
+      ) => {
+        mockTx.queueSelects([userRow], accountKeys);
+        return service.create({ planType: 'dependent', forName: 'Pat', deks });
+      };
+
+      it.each([
+        ['no deks', undefined],
+        ['an empty deks array', []],
+      ])('should refuse %s', async (_label, deks) => {
+        await expect(createWithDeks(deks)).rejects.toThrow(
+          "deks must include a copy of the new plan key wrapped for this device's key",
+        );
+        expect(mockTx.insert).not.toHaveBeenCalled();
+      });
+
+      it('should accept one copy, for one of several active device keys', async () => {
+        await expect(
+          createWithDeks([{ encryptedDek: 'wrapped', keyVersion: 2 }]),
+        ).resolves.toEqual({ id: 'test-plan-id' });
+
+        // The plan is marked encrypted and gets exactly the copy sent.
+        expect(mockTx.values).toHaveBeenCalledWith({
+          planType: 'dependent',
+          forName: 'Pat',
+          e2eeEnabled: true,
+        });
+        expect(mockTx.values).toHaveBeenCalledWith([
+          expect.objectContaining({
+            planId: 'test-plan-id',
+            ownerId: USER_ID,
+            recipientId: USER_ID,
+            dekType: 'device',
+            encryptedDek: 'wrapped',
+            keyVersion: 2,
+          }),
+        ]);
+      });
+
+      it.each([
+        ['a deactivated device key', 3],
+        ['a recovery key', 4],
+        ['a key version the account does not have', 9],
+      ])('should refuse a copy for %s', async (_label, keyVersion) => {
+        await expect(
+          createWithDeks([
+            { encryptedDek: 'wrapped', keyVersion: 1 },
+            { encryptedDek: 'wrapped', keyVersion },
+          ]),
+        ).rejects.toThrow(
+          `deks: key version ${keyVersion} is not one of your active device keys`,
+        );
+        expect(mockTx.insert).not.toHaveBeenCalled();
+      });
+
+      it('should refuse two copies for the same key', async () => {
+        await expect(
+          createWithDeks([
+            { encryptedDek: 'wrapped', keyVersion: 1 },
+            { encryptedDek: 'wrapped again', keyVersion: 1 },
+          ]),
+        ).rejects.toThrow('deks: key version 1 appears more than once');
+        expect(mockTx.insert).not.toHaveBeenCalled();
+      });
+    });
   });
 
   describe('update', () => {

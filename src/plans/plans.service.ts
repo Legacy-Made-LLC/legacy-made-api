@@ -98,8 +98,8 @@ export class PlansService {
    * - The first plan is always allowed; more need a free `family_profiles`
    *   slot on the user's tier.
    * - A user with active device keys must send the new plan's DEK wrapped for
-   *   each of them, so the plan starts with a copy for every one of those
-   *   devices.
+   *   at least one of them (the app sends one copy, for the device creating
+   *   the plan), so the plan never starts with a key no server copy holds.
    * - A user with no active device key sends none. The plan is created without
    *   a key and the client sets one up afterwards with POST /encryption/setup,
    *   which works while the plan has no DEK copy.

@@ -168,17 +168,19 @@ Keys also carry an optional `deviceLabel` (e.g. "iPhone 15") for user-facing ide
 Each plan has its own DEK. Encrypted DEK copies are scoped to `(planId, ownerId, recipientId, keyVersion, dekType)`. This means:
 
 - Revoking a contact from Plan A does not affect their DEK copies for Plan B
-- Each device key version gets its own DEK copy per plan
-- A user with 3 devices and 2 plans will have 6 owner DEK copies (3 keys x 2 plans)
+- A device key version has its own DEK copy for each plan that device has unlocked
+- A device has no copy for a plan until it has received that plan's DEK: a plan created on one device has a copy for that device only, and the owner's other devices get theirs by device linking or a recovery method
 
 ### Plans After the First
 
 A user can own several plans: at most one of their own (`plan_type = 'self'`) and plans they manage for other people (`plan_type = 'dependent'`). Each has its own DEK.
 
 - `POST /plans` creates a plan. When the account has active device keys, the request must carry `deks`: the new plan's DEK wrapped for at least one of them (`{ encryptedDek, keyVersion }`), in practice the creating device's own key. Each copy must be for a different active device key. The plan and its copies are inserted in one transaction and the plan starts with `e2ee_enabled = true`, so no plan exists whose key lives only on one device's local store.
-- The app sends a copy for the creating device only. The list of an account's device keys is not proof that each key belongs to the owner: any signed-in session can register one (device linking registers the new device's key before the code is confirmed). A device therefore wraps a plan's DEK only for its own key, and the owner's other devices get a new plan's key the way they get any plan's key: device linking confirmed with the code, Legacy Made recovery, or the recovery document. Recovery never depends on account sign-in alone.
+- The app sends a copy for the creating device only. The list of an account's device keys is not proof that each key belongs to the owner: any signed-in session can register one (device linking registers the new device's key before the code is confirmed). A device therefore wraps a plan's DEK only for its own key, and the owner's other devices get a new plan's key the way they get any plan's key: device linking confirmed with the code, Legacy Made recovery, or the recovery document. The recovery document and device linking need something only the owner holds (the 12 words, a device that already has the key). Legacy Made recovery is different by design: when the owner has turned it on for a plan, a signed-in session is enough to get that plan's key back (`POST /encryption/recovery`), and each use sends the owner a security email.
 - When the account has no active device key, the request carries no `deks` (an empty array counts as none; sending copies is a `400`). The plan is created without a key and the client sets one up afterwards:
   - Run the First Launch Flow below for that plan. It works whether the account has no keys at all (the first plan) or keys but no active device key (for example only a recovery key, or every device key deactivated).
+- `POST /encryption/deks` lets a signed-in session store a `device` copy for any of the account's device keys, and the server can't tell which key the copy wraps. The app therefore checks a copy it didn't make itself against the plan's encrypted data before using it, and refuses one that opens none of it. A plan with nothing encrypted yet can't be checked; closing that needs devices to confirm each other, which is not built.
+- A create that races a device being deactivated can leave a plan whose only copy is for the deactivated key. The owner then restores the plan with a recovery method, like any plan no active device holds.
 - That is the whole guarantee: a plan created without `deks` has no key until the client adds one, and a device key registered later gets its copy through the usual `POST /encryption/deks` flow.
 - Recovery-document and escrow copies for the new plan are added afterwards with `POST /encryption/deks` and `POST /encryption/escrow`. A recovery document made before the plan existed doesn't cover it.
 - `GET /plans/me` (app versions before multi-plan) always returns the user's **oldest** plan. Those versions keep one DEK per device, so the plan they see must not change when the user adds a plan from a newer app.
