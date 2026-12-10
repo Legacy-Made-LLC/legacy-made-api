@@ -1238,6 +1238,33 @@ describeIfEnv('Multi-plan integration', () => {
       expect(keys).toEqual([{ keyVersion: 1, deviceLabel: 'Pixel 9' }]);
     });
 
+    it('uses the newest row when a device key was registered twice', async () => {
+      await seedUser('plan_test_setup_key_twice');
+      actAs('plan_test_setup_key_twice');
+      for (const deviceLabel of ['first', 'second']) {
+        await encryptionService.registerPublicKey({
+          publicKey: 'public-key-twice',
+          keyType: 'device',
+          deviceLabel,
+        });
+      }
+
+      const plan = await plansService.getOrCreate();
+      await encryptionService.setupEncryption({
+        planId: plan.id,
+        publicKey: 'public-key-twice',
+        encryptedDek: 'wrapped-for-the-key',
+      });
+
+      const copies = await asOwner((tx) =>
+        tx
+          .select({ keyVersion: encryptedDeks.keyVersion })
+          .from(encryptedDeks)
+          .where(eq(encryptedDeks.planId, plan.id)),
+      );
+      expect(copies).toEqual([{ keyVersion: 2 }]);
+    });
+
     it('gives keys added at once to an account with keys different versions', async () => {
       await seedUser('plan_test_more_keys_race');
       actAs('plan_test_more_keys_race');

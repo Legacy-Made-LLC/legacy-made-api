@@ -46,37 +46,78 @@ const VISIBLE_CHARACTER = /[\p{L}\p{N}\p{S}\p{P}]/u;
 const INVISIBLE_ALLOWED = /[\u200C\u200D\u{E0020}-\u{E007F}]/gu;
 
 /**
+ * Titles and suffixes written with a period. "Dr.Ly" and "Mrs.Co" are a
+ * title joined to a surname, not a domain.
+ */
+const TITLES = 'dr|mr|mrs|ms|mx|jr|sr|st|prof|rev';
+
+/**
+ * Domain endings that are links even with one character before them:
+ * "x.com".
+ */
+const CLASSIC_ENDINGS = 'com|net|org|info|biz|xyz';
+
+/**
+ * Domain endings that are also surnames or ordinary words, so they count
+ * only after two or more characters: "bit.ly" is a link, "T.Ly" is a name.
+ */
+const SHORT_ENDINGS =
+  'co|ly|me|io|ru|cn|cc|tv|gl|uk|us|top|app|dev|pro|vip|zip|link|site|shop|club|online';
+
+/**
  * Signs of a link, in any letter case. Mail apps turn most of these into
  * links without being asked.
  * - a URL scheme: "://", or "http:", "mailto:", "tel:" and the like, with
  *   something right after the colon
  * - a host that starts with "www."
  * - an email address: "sam@example.org"
- * - a host with a path: "example.dev/login" (the last label ends in two or
- *   more letters), or an IPv4 address with a path: "1.2.3.4/x"
- * - a bare domain with a common ending: "example.com"
- * - a bare domain ending in "co", "ly" or "me" after two or more
- *   characters: "bit.ly", "example.co"
+ * - a host followed by a path, query, fragment, or port and path:
+ *   "example.de/login", "example.de?x=1", "example.dev:8080/x" (the last
+ *   label ends in two or more letters). The same after an IPv4 address:
+ *   "1.2.3.4/x"
+ * - a host whose last label is punycode: "example.xn--p1ai"
+ * - a bare domain with a classic ending: "example.com", "x.com"
+ * - a bare domain with one of SHORT_ENDINGS after two or more characters:
+ *   "bit.ly", "example.co", "example.dev"
  *
  * Not links:
  * - "Awww. Grandma", "St. John", "J.R.R. Tolkien"
  * - "Dr.Coleman", "N.Comăneci": a domain ending must not run on into more
  *   letters
- * - "T.Ly", "J.Co": an initial and a surname that is also a domain ending
+ * - "T.Ly", "J.Co", "A.Ru", "D.Link": an initial and a surname that is
+ *   also a domain ending
+ * - "Dr.Ly", "Mrs.Co": a title and such a surname
  * - "Tel: Oma", "Dad's file: house": a word and a colon, then a space
  * - "Mom 3.5/5", "Jan.1/2026": numbers around a slash
+ * - "Dr.Who?": a question mark with nothing after it
+ *
+ * Known trade-offs:
+ * - Refused although they could be names: two or more characters joined to
+ *   a short ending with no space ("AJ.Ly", "Li.Ru"), and names joined by a
+ *   slash after a period ("Mr.Smith/Mrs.Smith"). A space after the period
+ *   makes them pass.
+ * - Still accepted: bare domains on endings not listed, such as most
+ *   two-letter country endings ("example.de"). Listing every ending would
+ *   refuse many real names ("Kim.Vu", "Ann.Li").
  *
  * This lowers the odds of a link in an email; it can't rule every form out.
  */
 const LINK_PARTS = [
   /:\/\//,
-  /\b(?:https?|mailto|ftp|tel|sms|javascript|data|file):\S/,
+  /\b(?:https?|mailto|ftp|tel|sms|javascript|data|file|skype|sip|facetime|callto|geo|magnet):\S/,
   /\bwww\./,
   /[^\s@]@[^\s@]+\.[^\s@]/,
-  /[\p{L}\p{N}]\.[\p{L}\p{N}-]*\p{L}{2}\/\S/u,
-  /\b\d{1,3}(?:\.\d{1,3}){3}\/\S/,
-  /[\p{L}\p{N}]\.(?:com|net|org|info|biz|xyz|app|link|site|online|io|shop|ru|cn|top)(?!\p{L})/u,
-  /[\p{L}\p{N}-]{2}\.(?:co|ly|me)(?!\p{L})/u,
+  /[\p{L}\p{N}]\.[\p{L}\p{N}-]*\p{L}{2}(?:[/?#]\S|:\d{1,5}\/)/u,
+  /[\p{L}\p{N}]\.xn--[\p{L}\p{N}]/u,
+  /\b\d{1,3}(?:\.\d{1,3}){3}(?:[/?#]\S|:\d{1,5}\/)/,
+  new RegExp(`[\\p{L}\\p{N}]\\.(?:${CLASSIC_ENDINGS})(?!\\p{L})`, 'u'),
+  // A whole label of two or more characters that isn't a title, then the
+  // ending. The label starts at the start of the name or after a character
+  // that can't be part of one.
+  new RegExp(
+    `(?:^|[^\\p{L}\\p{N}-])(?!(?:${TITLES})\\.)[\\p{L}\\p{N}-]{2,}\\.(?:${SHORT_ENDINGS})(?!\\p{L})`,
+    'u',
+  ),
 ];
 const LINK_MARKER = new RegExp(
   LINK_PARTS.map((part) => part.source).join('|'),
