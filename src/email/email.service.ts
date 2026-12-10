@@ -14,6 +14,9 @@ import { InvitationUponPassingEmail } from './templates/invitation-upon-passing'
 import { EscrowEnabledEmail } from './templates/escrow-enabled';
 import { EscrowRevokedEmail } from './templates/escrow-revoked';
 import { KeyRecoveryEmail } from './templates/key-recovery';
+import { PlanDeletedContactEmail } from './templates/plan-deleted-contact';
+import { PlanDeletedOwnerEmail } from './templates/plan-deleted-owner';
+import { PlanRestoredContactEmail } from './templates/plan-restored-contact';
 
 export interface SendInvitationEmailData {
   to: string;
@@ -86,6 +89,32 @@ export interface SendEscrowRevokedEmailData extends OwnerPlanEmailData {
   to: string;
   firstName: string;
   revokedAt: Date;
+}
+
+export interface SendPlanDeletedOwnerEmailData extends OwnerPlanEmailData {
+  to: string;
+  firstName: string;
+  /** When the plan stops being restorable and is removed for good. */
+  restoreUntil: Date;
+  /** IANA time zone to print `restoreUntil` in (the owner's, else 'UTC'). */
+  timeZone: string;
+}
+
+/**
+ * An email to an accepted trusted contact about the plan shared with them
+ * being deleted or restored. Never carries the owner's private called name.
+ */
+export interface SendPlanContactNoticeEmailData {
+  to: string;
+  contactFirstName: string;
+  /** The plan owner's full name, or a stand-in when they have none. */
+  ownerName: string;
+  accessTiming: 'immediate' | 'upon_passing';
+  /**
+   * Dependent plans only: first name of the person the plan is about.
+   * Omit for a self plan.
+   */
+  subjectFirstName?: string;
 }
 
 export interface UpdateSubscriberPropertiesData {
@@ -392,6 +421,117 @@ export class EmailService {
     } catch (error) {
       this.logger.error(
         `Failed to send escrow revoked notification to ${data.to}`,
+        error,
+      );
+      throw error;
+    }
+  }
+
+  /**
+   * Tell a plan's owner that one of their plans was deleted, and until when
+   * it can be restored.
+   */
+  async sendPlanDeletedToOwner(
+    data: SendPlanDeletedOwnerEmailData,
+  ): Promise<void> {
+    try {
+      const emailHtml = await render(
+        PlanDeletedOwnerEmail({
+          firstName: data.firstName,
+          restoreUntil: data.restoreUntil,
+          timeZone: data.timeZone,
+          supportEmail: this.supportEmail,
+          planSubjectName: data.planSubjectName,
+        }),
+      );
+
+      await this.resend.emails.send({
+        from: this.fromUpdates,
+        replyTo: this.supportEmail,
+        to: data.to,
+        // Static for every plan; see OwnerPlanEmailData.planSubjectName.
+        subject: 'A plan was deleted from your Legacy Made account',
+        html: emailHtml,
+      });
+
+      this.logger.log(`Plan deleted notification sent to ${data.to}`);
+    } catch (error) {
+      this.logger.error(
+        `Failed to send plan deleted notification to ${data.to}`,
+        error,
+      );
+      throw error;
+    }
+  }
+
+  /**
+   * Tell an accepted trusted contact that the plan shared with them was
+   * removed by its owner.
+   */
+  async sendPlanDeletedToContact(
+    data: SendPlanContactNoticeEmailData,
+  ): Promise<void> {
+    try {
+      const emailHtml = await render(
+        PlanDeletedContactEmail({
+          contactFirstName: data.contactFirstName,
+          ownerName: data.ownerName,
+          accessTiming: data.accessTiming,
+          subjectFirstName: data.subjectFirstName,
+        }),
+      );
+
+      await this.resend.emails.send({
+        from: this.fromUpdates,
+        replyTo: this.supportEmail,
+        to: data.to,
+        // The owner's name only, like the invitation subjects. The plan's
+        // subject is named in the body.
+        subject: `${data.ownerName} removed a Legacy Made plan they shared with you`,
+        html: emailHtml,
+      });
+
+      this.logger.log(`Plan removed notice sent to ${data.to}`);
+    } catch (error) {
+      this.logger.error(
+        `Failed to send plan removed notice to ${data.to}`,
+        error,
+      );
+      throw error;
+    }
+  }
+
+  /**
+   * Tell an accepted trusted contact that the plan shared with them was
+   * restored by its owner.
+   */
+  async sendPlanRestoredToContact(
+    data: SendPlanContactNoticeEmailData,
+  ): Promise<void> {
+    try {
+      const emailHtml = await render(
+        PlanRestoredContactEmail({
+          contactFirstName: data.contactFirstName,
+          ownerName: data.ownerName,
+          accessTiming: data.accessTiming,
+          subjectFirstName: data.subjectFirstName,
+        }),
+      );
+
+      await this.resend.emails.send({
+        from: this.fromUpdates,
+        replyTo: this.supportEmail,
+        to: data.to,
+        // The owner's name only, like the invitation subjects. The plan's
+        // subject is named in the body.
+        subject: `${data.ownerName} restored a Legacy Made plan they shared with you`,
+        html: emailHtml,
+      });
+
+      this.logger.log(`Plan restored notice sent to ${data.to}`);
+    } catch (error) {
+      this.logger.error(
+        `Failed to send plan restored notice to ${data.to}`,
         error,
       );
       throw error;

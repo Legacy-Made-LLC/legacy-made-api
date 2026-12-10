@@ -2,17 +2,41 @@ import {
   BadRequestException,
   ConflictException,
   Injectable,
+  Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, isNull, ne, sql } from 'drizzle-orm';
 import { DbService, DrizzleTransaction } from '../db/db.service';
+import { EmailService } from '../email/email.service';
 import { EntitlementsService } from '../entitlements/entitlements.service';
 import { ApiClsService } from '../lib/api-cls.service';
 import { waitForUserRow } from '../lib/wait-for-user';
-import { encryptedDeks, Plan, plans, userKeys, users } from '../schema';
+import {
+  encryptedDeks,
+  Plan,
+  plans,
+  trustedContacts,
+  userKeys,
+  userPreferences,
+  users,
+} from '../schema';
+import { AppUpdateRequiredException } from './app-update-required.exception';
 import { CreatePlanDto, PlanDekCopyDto } from './dto/create-plan.dto';
 import { UpdatePlanDto } from './dto/update-plan.dto';
-import { oldestPlanFirst, SignupIntent } from './plans.constants';
+import {
+  OriginalPlanState,
+  readOriginalPlanStateInTx,
+  withOriginalPlanFlag,
+  WithOriginalPlanFlag,
+} from './original-plan';
+import { getPlanDisplay, UNNAMED_OWNER } from './plan-display';
+import {
+  oldestPlanFirst,
+  planInRecoveryWindow,
+  planIsLive,
+  planPurgeAt,
+  SignupIntent,
+} from './plans.constants';
 
 /** Columns that describe the subject of a dependent plan. */
 const SUBJECT_FIELDS = [
@@ -23,30 +47,265 @@ const SUBJECT_FIELDS = [
   'forEmail',
 ] as const;
 
+/** A live plan as returned to its owner: the row plus `isOriginalPlan`. */
+export type OwnedPlan = WithOriginalPlanFlag<Plan>;
+
+/**
+ * A plan its owner deleted that can still be restored: the plan's own
+ * columns, `isOriginalPlan`, and when the recovery window ends.
+ */
+export type DeletedPlan = WithOriginalPlanFlag<
+  Omit<Plan, 'deletedAt'> & {
+    /** When the owner deleted the plan. */
+    deletedAt: Date;
+    /** When the plan stops being restorable and may be removed for good. */
+    purgeAt: Date;
+  }
+>;
+
+/** An accepted trusted contact to email about a plan's deletion or restore. */
+interface PlanNoticeContact {
+  /** The address their invitation was sent to. */
+  email: string;
+  firstName: string;
+  accessTiming: 'immediate' | 'upon_passing';
+}
+
+/** What the emails about a plan's deletion or restore need, read in the transaction. */
+interface PlanNotice {
+  owner: {
+    email: string | null;
+    firstName: string | null;
+    lastName: string | null;
+    /** IANA time zone from the owner's preferences; 'UTC' when unset. */
+    timeZone: string;
+  };
+  contacts: PlanNoticeContact[];
+}
+
 @Injectable()
 export class PlansService {
+  private readonly logger = new Logger(PlansService.name);
+
   constructor(
     private readonly db: DbService,
     private readonly cls: ApiClsService,
     private readonly entitlements: EntitlementsService,
+    private readonly email: EmailService,
   ) {}
 
   /**
-   * List the plans the current user owns.
-   * @returns their own (self) plan first, then the rest oldest first
+   * List the live plans the current user owns. Deleted plans are at
+   * `findDeleted`.
+   * @returns their own (self) plan first, then the rest oldest first, each
+   *   with `isOriginalPlan`
    */
-  async findAll(): Promise<Plan[]> {
+  async findAll(): Promise<OwnedPlan[]> {
     const userId = this.cls.requireUserId();
-    return this.db.rls((tx) =>
-      tx
+    return this.db.rls(async (tx) => {
+      const livePlans = await tx
         .select()
         .from(plans)
-        .where(eq(plans.userId, userId))
+        .where(and(eq(plans.userId, userId), planIsLive()))
         .orderBy(
           sql`CASE WHEN ${plans.planType} = 'self' THEN 0 ELSE 1 END`,
           ...oldestPlanFirst(),
+        );
+      // One lookup for the whole list, not one per plan.
+      const originalPlan = await readOriginalPlanStateInTx(tx, userId);
+      return livePlans.map((plan) => withOriginalPlanFlag(plan, originalPlan));
+    });
+  }
+
+  /**
+   * List the current user's deleted plans that can still be restored.
+   *
+   * A plan whose recovery window has ended is left out, even if the purge
+   * job hasn't removed it yet.
+   *
+   * @returns the plans, most recently deleted first, each with `purgeAt` and
+   *   `isOriginalPlan`
+   */
+  async findDeleted(): Promise<DeletedPlan[]> {
+    const userId = this.cls.requireUserId();
+    return this.db.rls(async (tx) => {
+      const deletedPlans = await tx
+        .select()
+        .from(plans)
+        .where(and(eq(plans.userId, userId), planInRecoveryWindow()))
+        .orderBy(desc(plans.deletedAt), desc(plans.id));
+      // One lookup for the whole list, not one per plan.
+      const originalPlan = await readOriginalPlanStateInTx(tx, userId);
+      return deletedPlans.map((plan) => this.toDeletedPlan(plan, originalPlan));
+    });
+  }
+
+  /**
+   * Delete one of the current user's plans. Owner only.
+   *
+   * - Nothing is removed: the plan is marked deleted and can be restored for
+   *   PLAN_RECOVERY_WINDOW_DAYS. Every other route treats it as not there.
+   * - The owner and the plan's accepted trusted contacts are emailed, after
+   *   the change is committed. A failed email is logged and doesn't fail the
+   *   request.
+   * - Deleting a plan that is already deleted answers the same body and sends
+   *   no emails.
+   *
+   * @returns the plan with `deletedAt`, `purgeAt` and `isOriginalPlan`
+   * @throws NotFoundException when the user doesn't own the plan, or its
+   *   recovery window has ended
+   */
+  async remove(planId: string): Promise<DeletedPlan> {
+    const userId = this.cls.requireUserId();
+    const ownsPlan = and(eq(plans.id, planId), eq(plans.userId, userId));
+
+    const { deletedPlan, notice } = await this.db.rls(async (tx) => {
+      // Step 1: mark the plan deleted, by the database clock. Only a live
+      // plan matches, so of two requests at once exactly one gets the row
+      // back, and only that one sends the emails.
+      const [justDeleted] = await tx
+        .update(plans)
+        .set({ deletedAt: sql`now()` })
+        .where(and(ownsPlan, planIsLive()))
+        .returning();
+      if (justDeleted) {
+        return {
+          deletedPlan: this.toDeletedPlan(
+            justDeleted,
+            await readOriginalPlanStateInTx(tx, userId),
+          ),
+          notice: await this.loadPlanNoticeInTx(tx, justDeleted),
+        };
+      }
+
+      // Step 2: nothing changed. The plan was already deleted (answer the
+      // same body, no emails), or the user has no such plan.
+      const [alreadyDeleted] = await tx
+        .select()
+        .from(plans)
+        .where(and(ownsPlan, planInRecoveryWindow()));
+      if (!alreadyDeleted) {
+        throw new NotFoundException('Plan not found');
+      }
+      return {
+        deletedPlan: this.toDeletedPlan(
+          alreadyDeleted,
+          await readOriginalPlanStateInTx(tx, userId),
         ),
-    );
+        notice: null,
+      };
+    });
+
+    if (notice) {
+      await this.sendPlanDeletedEmails(deletedPlan, notice);
+    }
+    return deletedPlan;
+  }
+
+  /**
+   * Restore a plan the current user deleted, while its recovery window is
+   * open. Owner only.
+   *
+   * - Needs a free plan slot, checked like a new plan (same rule, same
+   *   per-user lock), because a deleted plan holds no slot.
+   * - A self plan can't come back while the account has another live one.
+   * - Item, file and storage limits are not checked: everything in the plan
+   *   comes back as it was.
+   * - The plan's accepted trusted contacts are emailed after the change is
+   *   committed. A failed email is logged and doesn't fail the request.
+   * - Restoring a plan that isn't deleted answers the plan and sends no
+   *   emails.
+   *
+   * @returns the live plan, with `isOriginalPlan`
+   * @throws NotFoundException when the user doesn't own the plan, its
+   *   recovery window has ended, or it was already removed for good
+   * @throws ConflictException when it is a self plan and the account has
+   *   another live one
+   * @throws EntitlementException when the plan limit is reached
+   */
+  async restore(planId: string): Promise<OwnedPlan> {
+    const userId = this.cls.requireUserId();
+    const ownsPlan = and(eq(plans.id, planId), eq(plans.userId, userId));
+
+    const { plan, notice } = await this.db.rls(async (tx) => {
+      // The same per-user lock as plan creation, so two restores (or a
+      // restore and a create) can't both take the last plan slot.
+      await this.lockUserPlans(tx);
+
+      // Step 1: lock the plan row and read it. The purge job locks the row
+      // too, so from here on it can't be removing this plan, and if it
+      // already did there is no row.
+      const [current] = await tx
+        .select()
+        .from(plans)
+        .where(ownsPlan)
+        .for('update');
+      if (!current) {
+        throw new NotFoundException('Plan not found');
+      }
+      if (!current.deletedAt) {
+        return {
+          plan: withOriginalPlanFlag(
+            current,
+            await readOriginalPlanStateInTx(tx, userId),
+          ),
+          notice: null,
+        };
+      }
+
+      // Step 2: the recovery window must still be open, by the database
+      // clock, read while the row lock is held. A plan past its window reads
+      // as gone, whether or not the purge job has removed it yet (a failed
+      // purge may already have deleted some of its files).
+      const [stillRestorable] = await tx
+        .select({ id: plans.id })
+        .from(plans)
+        .where(and(ownsPlan, planInRecoveryWindow()));
+      if (!stillRestorable) {
+        throw new NotFoundException('Plan not found');
+      }
+
+      // Step 3: one live self plan per account.
+      if (current.planType === 'self') {
+        const [liveSelfPlan] = await tx
+          .select({ id: plans.id })
+          .from(plans)
+          .where(
+            and(
+              eq(plans.userId, userId),
+              eq(plans.planType, 'self'),
+              planIsLive(),
+              ne(plans.id, planId),
+            ),
+          );
+        if (liveSelfPlan) {
+          throw new ConflictException('You already have your own plan');
+        }
+      }
+
+      // Step 4: plan limit for the user's tier, counting live plans only.
+      await this.entitlements.requirePlanSlotInTx(tx);
+
+      // Step 5: bring it back.
+      const [restored] = await tx
+        .update(plans)
+        .set({ deletedAt: null })
+        .where(ownsPlan)
+        .returning();
+
+      return {
+        plan: withOriginalPlanFlag(
+          restored,
+          await readOriginalPlanStateInTx(tx, userId),
+        ),
+        notice: await this.loadPlanNoticeInTx(tx, restored),
+      };
+    });
+
+    if (notice) {
+      await this.sendPlanRestoredEmails(plan, notice);
+    }
+    return plan;
   }
 
   /**
@@ -57,12 +316,23 @@ export class PlansService {
    * versions keep one plan key per device, so the answer must not move to
    * another plan when the user adds one from a newer app.
    *
+   * For the same reason it never moves to another plan when the oldest one
+   * is deleted. It answers "update the app" instead:
+   * - while the oldest plan (deleted ones included) is deleted, and
+   * - for good once a purge has removed the account's oldest plan
+   *   (`users.plans_me_retired_at`), even though a newer plan may now be the
+   *   oldest one left.
+   *
    * Nearly every call finds a plan, so the per-user lock is only taken when
    * the first read finds none.
+   *
+   * @throws AppUpdateRequiredException (426) in the two cases above
    */
-  async getOrCreate(): Promise<Plan> {
+  async getOrCreate(): Promise<OwnedPlan> {
     // Step 1: the usual case. The plan exists; no lock needed to read it.
-    const existingPlan = await this.db.rls((tx) => this.findOldestPlanInTx(tx));
+    const existingPlan = await this.db.rls((tx) =>
+      this.findSinglePlanClientPlanInTx(tx),
+    );
     if (existingPlan) {
       return existingPlan;
     }
@@ -75,8 +345,9 @@ export class PlansService {
       await this.lockUserPlans(tx);
 
       // Step 3: read again under the lock. A concurrent first request may
-      // have created the plan while this one waited.
-      const planCreatedMeanwhile = await this.findOldestPlanInTx(tx);
+      // have created the plan while this one waited. This also repeats the
+      // "update the app" checks, so no plan is created for a retired account.
+      const planCreatedMeanwhile = await this.findSinglePlanClientPlanInTx(tx);
       if (planCreatedMeanwhile) {
         return planCreatedMeanwhile;
       }
@@ -86,7 +357,9 @@ export class PlansService {
       const [newPlan] = await tx.insert(plans).values({}).returning();
       await this.recordSignupIntent(tx, 'self');
 
-      return newPlan;
+      // Under the lock the account had no plan and was not retired, so the
+      // new plan is its oldest: the original plan.
+      return withOriginalPlanFlag(newPlan, { originalPlanId: newPlan.id });
     });
   }
 
@@ -94,7 +367,7 @@ export class PlansService {
    * Create a plan for the current user or for someone they help.
    *
    * Rules:
-   * - One self plan per account.
+   * - One live self plan per account. A deleted one doesn't count.
    * - The first plan is always allowed; more need a free `family_profiles`
    *   slot on the user's tier.
    * - A user with active device keys must send the new plan's DEK wrapped for
@@ -109,7 +382,7 @@ export class PlansService {
    * @throws BadRequestException for missing, unexpected or mismatched DEK
    *   copies, or when forEmail is the user's own address
    */
-  async create(dto: CreatePlanDto): Promise<Plan> {
+  async create(dto: CreatePlanDto): Promise<OwnedPlan> {
     const userId = this.cls.requireUserId();
     const { deks, ...planFields } = dto;
 
@@ -125,7 +398,14 @@ export class PlansService {
         const [selfPlan] = await tx
           .select({ id: plans.id })
           .from(plans)
-          .where(and(eq(plans.userId, userId), eq(plans.planType, 'self')));
+          .where(
+            and(
+              eq(plans.userId, userId),
+              eq(plans.planType, 'self'),
+              // A deleted self plan doesn't block a new one.
+              planIsLive(),
+            ),
+          );
         if (selfPlan) {
           throw new ConflictException('You already have your own plan');
         }
@@ -164,7 +444,12 @@ export class PlansService {
         planFields.planType === 'self' ? 'self' : 'other',
       );
 
-      return plan;
+      // An account's first plan is its original plan, whichever app version
+      // creates it.
+      return withOriginalPlanFlag(
+        plan,
+        await readOriginalPlanStateInTx(tx, userId),
+      );
     });
   }
 
@@ -175,13 +460,18 @@ export class PlansService {
    * On a self plan the subject fields are always empty: a value for one is
    * refused, and a null for one (clearing what is already empty) is ignored.
    *
-   * @throws NotFoundException when the user doesn't own the plan
+   * @throws NotFoundException when the user doesn't own the plan, or it is
+   *   deleted
    * @throws BadRequestException when a subject value is sent for a self plan,
    *   or forEmail is the user's own address
    */
-  async update(planId: string, dto: UpdatePlanDto): Promise<Plan> {
+  async update(planId: string, dto: UpdatePlanDto): Promise<OwnedPlan> {
     const userId = this.cls.requireUserId();
-    const ownsPlan = and(eq(plans.id, planId), eq(plans.userId, userId));
+    const ownsPlan = and(
+      eq(plans.id, planId),
+      eq(plans.userId, userId),
+      planIsLive(),
+    );
 
     return this.db.rls(async (tx) => {
       const [plan] = await tx.select().from(plans).where(ownsPlan);
@@ -189,6 +479,7 @@ export class PlansService {
       if (!plan) {
         throw new NotFoundException('Plan not found');
       }
+      const originalPlan = await readOriginalPlanStateInTx(tx, userId);
 
       // Step 1: on a self plan, refuse subject values and drop subject nulls.
       const changes: UpdatePlanDto = { ...dto };
@@ -206,7 +497,7 @@ export class PlansService {
 
       // Step 2: nothing to change. Drizzle rejects an empty SET.
       if (Object.values(changes).every((value) => value === undefined)) {
-        return plan;
+        return withOriginalPlanFlag(plan, originalPlan);
       }
 
       // Step 3: field checks that need the database.
@@ -224,25 +515,225 @@ export class PlansService {
         .where(ownsPlan)
         .returning();
 
-      return updated;
+      return withOriginalPlanFlag(updated, originalPlan);
     });
   }
 
   /**
-   * The current user's oldest plan: the one GET /plans/me returns.
-   * @returns the plan, or undefined when the user owns none
+   * The plan GET /plans/me returns: the current user's oldest plan.
+   *
+   * "Oldest" counts deleted plans too, on purpose: a single-plan client
+   * holds the key of that one plan, so a newer plan must never take its
+   * place.
+   *
+   * @returns the plan (always the original plan), or undefined when the user
+   *   owns none and one may be created
+   * @throws AppUpdateRequiredException when the oldest plan is deleted, or a
+   *   purge has already removed the account's oldest plan
    */
-  private async findOldestPlanInTx(
+  private async findSinglePlanClientPlanInTx(
     tx: DrizzleTransaction,
-  ): Promise<Plan | undefined> {
-    const userId = this.cls.requireUserId();
-    const [oldestPlan] = await tx
-      .select()
-      .from(plans)
-      .where(eq(plans.userId, userId))
-      .orderBy(...oldestPlanFirst())
-      .limit(1);
-    return oldestPlan;
+  ): Promise<OwnedPlan | undefined> {
+    const originalPlan = await readOriginalPlanStateInTx(
+      tx,
+      this.cls.requireUserId(),
+    );
+
+    // Case 1: a purge removed the plan this client was built around.
+    if (originalPlan.plansMeRetiredAt) {
+      throw new AppUpdateRequiredException();
+    }
+
+    // Case 2: the oldest plan, deleted ones included, is deleted.
+    const { oldestPlan } = originalPlan;
+    if (oldestPlan?.deletedAt) {
+      throw new AppUpdateRequiredException();
+    }
+
+    return oldestPlan
+      ? withOriginalPlanFlag(oldestPlan, originalPlan)
+      : undefined;
+  }
+
+  /**
+   * Shape a deleted plan row for a response.
+   *
+   * @param plan - a plan row whose `deletedAt` is set
+   * @param originalPlan - the owner's state, for `isOriginalPlan`
+   * @returns the row with `purgeAt` and `isOriginalPlan` added
+   */
+  private toDeletedPlan(
+    plan: Plan,
+    originalPlan: OriginalPlanState,
+  ): DeletedPlan {
+    // Every caller selects on deleted_at, so it is set. The fallback only
+    // satisfies the type.
+    const deletedAt = plan.deletedAt ?? new Date();
+    return withOriginalPlanFlag(
+      { ...plan, deletedAt, purgeAt: planPurgeAt(deletedAt) },
+      originalPlan,
+    );
+  }
+
+  /**
+   * Read who to email about a plan being deleted or restored.
+   *
+   * Runs in the request's RLS transaction: the owner can read their own
+   * user row, preferences and the contacts of a plan they own.
+   *
+   * @param tx - the owner's RLS transaction
+   * @param plan - the plan that was just deleted or restored
+   * @returns the owner's details and the plan's accepted trusted contacts
+   */
+  private async loadPlanNoticeInTx(
+    tx: DrizzleTransaction,
+    plan: Plan,
+  ): Promise<PlanNotice> {
+    const [owner] = await tx
+      .select({
+        email: users.email,
+        firstName: users.firstName,
+        lastName: users.lastName,
+        timeZone: userPreferences.timezone,
+      })
+      .from(users)
+      .leftJoin(userPreferences, eq(userPreferences.userId, users.id))
+      .where(eq(users.id, plan.userId));
+
+    // Accepted contacts only: a pending, declined or revoked contact has no
+    // access to lose or get back.
+    const contacts = await tx
+      .select({
+        email: trustedContacts.email,
+        firstName: trustedContacts.firstName,
+        accessTiming: trustedContacts.accessTiming,
+      })
+      .from(trustedContacts)
+      .where(
+        and(
+          eq(trustedContacts.planId, plan.id),
+          eq(trustedContacts.accessStatus, 'accepted'),
+        ),
+      );
+
+    return {
+      owner: {
+        email: owner?.email ?? null,
+        firstName: owner?.firstName ?? null,
+        lastName: owner?.lastName ?? null,
+        timeZone: owner?.timeZone ?? 'UTC',
+      },
+      contacts: contacts.map((contact) => ({
+        email: contact.email,
+        firstName: contact.firstName,
+        accessTiming:
+          contact.accessTiming === 'upon_passing'
+            ? 'upon_passing'
+            : 'immediate',
+      })),
+    };
+  }
+
+  /**
+   * Email the owner and the accepted trusted contacts that a plan was
+   * deleted. Call it after the delete is committed.
+   *
+   * Never throws: each failed email is logged and the rest still go out.
+   */
+  private async sendPlanDeletedEmails(
+    plan: DeletedPlan,
+    notice: PlanNotice,
+  ): Promise<void> {
+    const display = getPlanDisplay({
+      ...plan,
+      ownerFirstName: notice.owner.firstName,
+      ownerLastName: notice.owner.lastName,
+    });
+    const ownerEmail = notice.owner.email;
+
+    await this.sendEach(`plan ${plan.id} deleted`, [
+      // The owner: the only email that may use their private called name.
+      ...(ownerEmail
+        ? [
+            () =>
+              this.email.sendPlanDeletedToOwner({
+                to: ownerEmail,
+                firstName: notice.owner.firstName ?? 'there',
+                restoreUntil: plan.purgeAt,
+                timeZone: notice.owner.timeZone,
+                planSubjectName: display.ownerFacingName ?? undefined,
+              }),
+          ]
+        : []),
+      // Each accepted contact: the subject's first name only.
+      ...notice.contacts.map(
+        (contact) => () =>
+          this.email.sendPlanDeletedToContact({
+            to: contact.email,
+            contactFirstName: contact.firstName,
+            ownerName: display.ownerFullName || UNNAMED_OWNER,
+            accessTiming: contact.accessTiming,
+            subjectFirstName: display.isDependent
+              ? display.subjectFirstName
+              : undefined,
+          }),
+      ),
+    ]);
+  }
+
+  /**
+   * Email the accepted trusted contacts that a plan was restored. Call it
+   * after the restore is committed.
+   *
+   * Never throws: each failed email is logged and the rest still go out.
+   */
+  private async sendPlanRestoredEmails(
+    plan: Plan,
+    notice: PlanNotice,
+  ): Promise<void> {
+    const display = getPlanDisplay({
+      ...plan,
+      ownerFirstName: notice.owner.firstName,
+      ownerLastName: notice.owner.lastName,
+    });
+
+    await this.sendEach(
+      `plan ${plan.id} restored`,
+      notice.contacts.map(
+        (contact) => () =>
+          this.email.sendPlanRestoredToContact({
+            to: contact.email,
+            contactFirstName: contact.firstName,
+            ownerName: display.ownerFullName || UNNAMED_OWNER,
+            accessTiming: contact.accessTiming,
+            subjectFirstName: display.isDependent
+              ? display.subjectFirstName
+              : undefined,
+          }),
+      ),
+    );
+  }
+
+  /**
+   * Run every send, logging the ones that fail.
+   *
+   * @param what - what the emails are about, for the log line
+   * @param sends - one function per email
+   */
+  private async sendEach(
+    what: string,
+    sends: Array<() => Promise<void>>,
+  ): Promise<void> {
+    const results = await Promise.allSettled(sends.map((send) => send()));
+    const failures = results.filter((result) => result.status === 'rejected');
+    if (failures.length > 0) {
+      this.logger.error(
+        `${failures.length} of ${results.length} emails failed for ${what}`,
+        failures[0].reason instanceof Error
+          ? failures[0].reason.stack
+          : String(failures[0].reason),
+      );
+    }
   }
 
   /**

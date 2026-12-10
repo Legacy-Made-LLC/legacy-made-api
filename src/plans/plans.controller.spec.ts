@@ -1,9 +1,14 @@
 import { Test, TestingModule } from '@nestjs/testing';
+import { ThrottlerGuard } from '@nestjs/throttler';
+import { MAX_PLANS_PER_ACCOUNT } from '../entitlements/entitlements.config';
 import { EntitlementsService } from '../entitlements/entitlements.service';
 import { PlanAccessGuard } from '../plan-access/plan-access.guard';
 import { CreatePlanDto } from './dto/create-plan.dto';
 import { UpdatePlanDto } from './dto/update-plan.dto';
-import { PlansController } from './plans.controller';
+import {
+  PLAN_DELETE_RESTORE_THROTTLE,
+  PlansController,
+} from './plans.controller';
 import { PlansService } from './plans.service';
 
 describe('PlansController', () => {
@@ -14,6 +19,9 @@ describe('PlansController', () => {
     getOrCreate: jest.fn(),
     create: jest.fn(),
     update: jest.fn(),
+    findDeleted: jest.fn(),
+    remove: jest.fn(),
+    restore: jest.fn(),
   };
 
   const mockEntitlementsService = {
@@ -45,6 +53,8 @@ describe('PlansController', () => {
       ],
     })
       .overrideGuard(PlanAccessGuard)
+      .useValue({ canActivate: jest.fn().mockReturnValue(true) })
+      .overrideGuard(ThrottlerGuard)
       .useValue({ canActivate: jest.fn().mockReturnValue(true) })
       .compile();
 
@@ -102,6 +112,89 @@ describe('PlansController', () => {
       expect(result).toBe(updatedPlan);
       expect(mockPlansService.update).toHaveBeenCalledTimes(1);
       expect(mockPlansService.update).toHaveBeenCalledWith(planId, dto);
+    });
+  });
+
+  describe('findDeleted', () => {
+    it('should delegate to plansService.findDeleted', async () => {
+      const deletedPlans = [
+        {
+          ...dependentPlan,
+          deletedAt: new Date('2026-12-01T00:00:00Z'),
+          purgeAt: new Date('2026-12-31T00:00:00Z'),
+        },
+      ];
+      mockPlansService.findDeleted.mockResolvedValue(deletedPlans);
+
+      const result = await controller.findDeleted();
+
+      expect(result).toBe(deletedPlans);
+      expect(mockPlansService.findDeleted).toHaveBeenCalledWith();
+    });
+  });
+
+  describe('remove', () => {
+    it('should delegate to plansService.remove with the planId', async () => {
+      const deletedPlan = {
+        ...selfPlan,
+        deletedAt: new Date('2026-12-01T00:00:00Z'),
+        purgeAt: new Date('2026-12-31T00:00:00Z'),
+      };
+      mockPlansService.remove.mockResolvedValue(deletedPlan);
+
+      const result = await controller.remove(planId);
+
+      expect(result).toBe(deletedPlan);
+      expect(mockPlansService.remove).toHaveBeenCalledTimes(1);
+      expect(mockPlansService.remove).toHaveBeenCalledWith(planId);
+    });
+  });
+
+  describe('restore', () => {
+    it('should delegate to plansService.restore with the planId', async () => {
+      mockPlansService.restore.mockResolvedValue(selfPlan);
+
+      const result = await controller.restore(planId);
+
+      expect(result).toBe(selfPlan);
+      expect(mockPlansService.restore).toHaveBeenCalledTimes(1);
+      expect(mockPlansService.restore).toHaveBeenCalledWith(planId);
+    });
+  });
+
+  describe('route wiring', () => {
+    /** Reads metadata Nest decorators put on a controller method. */
+    const routeMetadata = (key: string, method: keyof PlansController) =>
+      Reflect.getMetadata(key, PlansController.prototype[method]) as unknown;
+
+    it('rate limits delete and restore, and nothing else', () => {
+      expect(routeMetadata('__guards__', 'remove')).toEqual([ThrottlerGuard]);
+      expect(routeMetadata('__guards__', 'restore')).toEqual([ThrottlerGuard]);
+      expect(routeMetadata('__guards__', 'findDeleted')).toBeUndefined();
+    });
+
+    it('lets one pass over every plan through in a burst', () => {
+      expect(PLAN_DELETE_RESTORE_THROTTLE.short.limit).toBe(
+        MAX_PLANS_PER_ACCOUNT,
+      );
+      expect(PLAN_DELETE_RESTORE_THROTTLE.medium.limit).toBeGreaterThan(
+        PLAN_DELETE_RESTORE_THROTTLE.short.limit,
+      );
+    });
+
+    it("declares 'deleted' and 'me' before the ':planId' routes", () => {
+      const declared = Object.getOwnPropertyNames(PlansController.prototype);
+
+      expect(declared.indexOf('findDeleted')).toBeLessThan(
+        declared.indexOf('update'),
+      );
+      expect(declared.indexOf('getMyPlan')).toBeLessThan(
+        declared.indexOf('update'),
+      );
+    });
+
+    it('answers 200, not 201, for a restore', () => {
+      expect(routeMetadata('__httpCode__', 'restore')).toBe(200);
     });
   });
 
