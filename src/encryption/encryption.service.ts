@@ -5,7 +5,7 @@ import {
   ConflictException,
   NotFoundException,
 } from '@nestjs/common';
-import { eq, and, sql, desc, inArray, isNotNull, ne } from 'drizzle-orm';
+import { eq, and, sql, desc, inArray, ne } from 'drizzle-orm';
 import { DbService, DrizzleTransaction } from '../db/db.service';
 import { ApiClsService } from '../lib/api-cls.service';
 import { waitForUserRow } from '../lib/wait-for-user';
@@ -682,7 +682,7 @@ export class EncryptionService {
    * Add the owner's own DEK copy to a plan they deleted, while its recovery
    * window is open.
    *
-   * Why this one write is allowed on a deleted plan: a device linked or a
+   * Why this write is allowed on a deleted plan: a device linked or a
    * recovery document saved during the window would otherwise have no copy
    * of the plan's key. If the devices that do hold it were then lost, a
    * restore would bring back a plan nobody could open.
@@ -696,8 +696,10 @@ export class EncryptionService {
    * - The key is checked without a lock. A key deleted at the same moment
    *   can leave its copy behind, which a live plan allows too: it takes a
    *   copy for any key version.
-   * - Add only. A copy already stored for that key is never replaced, and
-   *   nothing is removed.
+   * - Add only. This route never replaces a copy already stored for that
+   *   key, and removes nothing. (The owner's recovery copies can be
+   *   replaced and removed through the rotate and delete routes: see
+   *   `assertRecoveryRotationOnDeletedPlanInTx`.)
    * - Reads still leave a deleted plan's copies out. A stored copy is never
    *   sent back from here either: only the row this call inserted.
    *
@@ -871,11 +873,15 @@ export class EncryptionService {
     const ownerId = this.cls.requireUserId();
 
     return this.db.rls(async (tx) => {
-      // Verify plan ownership before rotating DEKs.
+      // Verify plan ownership before rotating DEKs. The row is locked
+      // (`FOR SHARE`) until the copies are replaced, so the plan can't be
+      // deleted in between: a delete that got there first is waited for,
+      // and the plan then no longer counts as live.
       const [plan] = await tx
         .select({ id: plans.id })
         .from(plans)
-        .where(and(eq(plans.id, dto.planId), planIsLive()));
+        .where(and(eq(plans.id, dto.planId), planIsLive()))
+        .for('share');
 
       if (!plan) {
         // Not a live plan of the caller's. The one rotation still allowed is
@@ -1040,7 +1046,9 @@ export class EncryptionService {
       throw new NotFoundException('Plan not found');
     }
 
-    // Step 2: the plan is the caller's, deleted, and still restorable.
+    // Step 2: the plan is the caller's, deleted, and still restorable. The
+    // row is locked until the copies are replaced, so the purge job (which
+    // skips a locked plan) can't remove the plan in between.
     const [deletedPlan] = await tx
       .select({ id: plans.id })
       .from(plans)
@@ -1050,7 +1058,8 @@ export class EncryptionService {
           eq(plans.userId, ownerId),
           planInRecoveryWindow(),
         ),
-      );
+      )
+      .for('share');
     if (!deletedPlan) {
       throw new NotFoundException('Plan not found');
     }
@@ -1103,18 +1112,25 @@ export class EncryptionService {
 
     return this.db.rls(async (tx) => {
       // A plan the user doesn't own still answers { deleted: true } below
-      // (nothing matches). A deleted plan of their own is refused, except
-      // for its recovery copies while it can still be restored.
-      const [ownDeletedPlan] = await tx
+      // (RLS shows no row for it here, and nothing matches). A deleted plan
+      // of their own is refused, except for its recovery copies while it
+      // can still be restored.
+      //
+      // The row is locked (`FOR SHARE`) until the copies are removed, so a
+      // live plan can't be deleted in between, and the purge job skips a
+      // deleted one.
+      const [ownPlan] = await tx
         .select({
           id: plans.id,
+          deletedAt: plans.deletedAt,
           isRestorable: sql<boolean>`${planInRecoveryWindow()}`,
         })
         .from(plans)
-        .where(and(eq(plans.id, planId), isNotNull(plans.deletedAt)));
+        .where(eq(plans.id, planId))
+        .for('share');
       if (
-        ownDeletedPlan &&
-        !(dekType === 'recovery' && ownDeletedPlan.isRestorable)
+        ownPlan?.deletedAt &&
+        !(dekType === 'recovery' && ownPlan.isRestorable)
       ) {
         throw new NotFoundException('Plan not found');
       }

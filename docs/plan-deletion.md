@@ -99,6 +99,7 @@ _Keeping recovery copies true to the recovery document._ The owner can replace t
 - Like a live plan, the `PUT` replaces every `recovery` copy of the plan with the set sent, and both calls record the same recovery events.
 - Anyone but the owner, and any plan past its window, gets the answer for a plan that isn't theirs: `404 Plan not found` for the `PUT`, and for the `DELETE` the usual `{ deleted: true }` with nothing removed (past the window, the owner gets `404`).
 - No route returns the new copy until the plan is restored.
+- Both calls hold the plan's row (`FOR SHARE`) from their check of the plan until the copies are changed, on a live plan as well. So a plan can't be deleted between the check and the change (the delete waits, or the call waits for the delete and then sees a deleted plan), and the purge job skips the plan while a call is at work on it.
 
 One thing the gate can't undo: a download link issued before the delete stays valid until it expires (up to one hour).
 
@@ -171,7 +172,7 @@ Failure handling:
 
 - A storage failure leaves every row of the plan for the next run. Objects already deleted stay deleted; deleting a missing object is not an error.
 - Several API instances can run the job at once. They may delete the same objects, which is harmless; each plan row is removed by one of them.
-- The job never waits for the plan's row or its owner's user row. A plan is counted as `skipped` and left for the next run when its row is held (a restore, a key copy being added, another instance) or its owner's user row is (a device key being deleted, a profile update from Clerk, the account being deleted, another instance removing one of the owner's plans). Its stored objects may already be gone by then, which the next run doesn't mind.
+- The job never waits for the plan's row or its owner's user row. A plan is counted as `skipped` and left for the next run when its row is held (a restore, a key copy being added, replaced or removed, another instance) or its owner's user row is (a device key being deleted, a profile update from Clerk, the account being deleted, another instance removing one of the owner's plans). Its stored objects may already be gone by then, which the next run doesn't mind.
 - Removing the plan's rows in step 3 can still wait briefly for another transaction that holds one of them: a device key being deleted or deactivated (it removes key copies), or a trusted contact's account being deleted (see Known gaps). Such a wait lasts as long as that one request.
 - One plan failing doesn't stop the others.
 - Each run logs `deleted_plans_purged` with `purged`, `skipped` and `failed` counts. A failed plan logs `deleted_plan_purge_failed` with the plan id and the error, which also goes to Sentry.

@@ -3452,6 +3452,110 @@ describeIfEnv('Plan deletion integration', () => {
       expect(before).toHaveLength(3);
     });
 
+    describe('changed while the plan is being deleted', () => {
+      let ownerId: string;
+      let planId: string;
+
+      /** The plan's stored copies, as "type:keyVersion:ciphertext". */
+      const storedCopies = async () => {
+        const rows = await asOwner((tx) =>
+          tx
+            .select()
+            .from(encryptedDeks)
+            .where(eq(encryptedDeks.planId, planId)),
+        );
+        return rows
+          .map((row) => `${row.dekType}:${row.keyVersion}:${row.encryptedDek}`)
+          .sort();
+      };
+
+      /**
+       * Run a key change while another transaction has marked the plan
+       * deleted and not committed yet, then let that delete commit.
+       *
+       * @param change the key change; it must wait for the plan row
+       * @returns how the change ended, once the delete was committed
+       */
+      const meetingADelete = async (change: () => Promise<unknown>) => {
+        let commitDelete!: () => void;
+        const mayCommit = new Promise<void>((resolve) => {
+          commitDelete = resolve;
+        });
+        let markDeleted!: () => void;
+        const deleted = new Promise<void>((resolve) => {
+          markDeleted = resolve;
+        });
+        const deleting = asOwner(async (tx) => {
+          await tx
+            .update(plans)
+            .set({ deletedAt: sql`now()` })
+            .where(eq(plans.id, planId));
+          markDeleted();
+          await mayCommit;
+        });
+
+        let changing: Promise<string> | undefined;
+        try {
+          await deleted;
+          changing = change().then(
+            () => 'changed',
+            (error: unknown) =>
+              error instanceof HttpException
+                ? `${error.getStatus()} ${error.message}`
+                : `threw ${String(error)}`,
+          );
+          // The change waits on the plan row; it doesn't go on to the
+          // copies of a plan that is about to be deleted.
+          await waitForLockWait('select "id"');
+        } finally {
+          commitDelete();
+          await deleting;
+        }
+        return changing;
+      };
+
+      beforeEach(async () => {
+        ownerId = await seedUser('owner');
+        planId = await seedPlan(ownerId);
+        await fillPlan(planId, ownerId);
+        await seedUserKey(ownerId, 1);
+        actAs(ownerId);
+      });
+
+      it('a rotation waits for the delete and then replaces no device copy', async () => {
+        const before = await storedCopies();
+
+        const outcome = await meetingADelete(() =>
+          encryption.rotateDeks({
+            planId,
+            newDeks: [
+              {
+                recipientId: ownerId,
+                dekType: 'device',
+                encryptedDek: 'a-different-device-copy',
+                keyVersion: 1,
+              },
+            ],
+          }),
+        );
+
+        expect(outcome).toBe('404 Plan not found');
+        expect(await storedCopies()).toEqual(before);
+      });
+
+      it('a removal waits for the delete and then removes no device copy', async () => {
+        const before = await storedCopies();
+
+        const outcome = await meetingADelete(() =>
+          encryption.deleteDeks(planId, 'device'),
+        );
+
+        expect(outcome).toBe('404 Plan not found');
+        expect(await storedCopies()).toEqual(before);
+        expect(before.some((copy) => copy.startsWith('device:'))).toBe(true);
+      });
+    });
+
     describe('added while the plan is deleted', () => {
       let ownerId: string;
       let contactId: string;

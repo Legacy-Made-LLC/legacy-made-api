@@ -47,6 +47,25 @@ function mockSelectRows(result: unknown[]) {
   return query;
 }
 
+/**
+ * Helper: a select that locks the rows it reads, `.where().for()`.
+ *
+ * @param result the rows it answers
+ * @returns the select chain, with `where` and `lock` (the `.for()` call) to
+ *   assert on
+ */
+function mockLockingSelect(result: unknown[]) {
+  const lock = jest.fn((strength: string) => {
+    void strength;
+    return Promise.resolve(result);
+  });
+  const where = jest.fn((condition: SQL) => {
+    void condition;
+    return { for: lock };
+  });
+  return { from: jest.fn().mockReturnValue({ where }), where, lock };
+}
+
 /** Helper: flushes pending microtasks (fire-and-forget promises). */
 function flushPromises() {
   return new Promise((resolve) => process.nextTick(resolve));
@@ -1597,14 +1616,13 @@ describe('EncryptionService', () => {
       async (_name, dekType, isRestorable) => {
         const deleteFrom = jest.fn();
         const insert = jest.fn();
+        // The user's own deleted plan is found.
+        const planLookup = mockLockingSelect([
+          { id: 'plan-123', deletedAt: new Date(), isRestorable },
+        ]);
         mockDbService.rls.mockImplementation(async (cb) =>
           cb({
-            select: jest.fn().mockReturnThis(),
-            from: jest.fn().mockReturnThis(),
-            // The user's own deleted plan is found.
-            where: jest
-              .fn()
-              .mockResolvedValue([{ id: 'plan-123', isRestorable }]),
+            select: jest.fn().mockReturnValue(planLookup),
             delete: deleteFrom,
             insert,
           }),
@@ -1620,7 +1638,11 @@ describe('EncryptionService', () => {
     );
 
     it('deletes the recovery copies of a deleted plan that can still be restored', async () => {
-      const select = jest.fn().mockReturnThis();
+      // The user's own deleted plan, still in its recovery window.
+      const planLookup = mockLockingSelect([
+        { id: 'plan-123', deletedAt: new Date(), isRestorable: true },
+      ]);
+      const select = jest.fn().mockReturnValue(planLookup);
       const deleteWhere = jest.fn((condition: SQL) => {
         void condition;
         return Promise.resolve(undefined);
@@ -1629,11 +1651,6 @@ describe('EncryptionService', () => {
       mockDbService.rls.mockImplementation(async (cb) =>
         cb({
           select,
-          from: jest.fn().mockReturnThis(),
-          // The user's own deleted plan, still in its recovery window.
-          where: jest
-            .fn()
-            .mockResolvedValue([{ id: 'plan-123', isRestorable: true }]),
           delete: jest.fn().mockReturnValue({ where: deleteWhere }),
           insert: jest.fn().mockReturnValue({ values: eventValues }),
         }),
@@ -1643,6 +1660,9 @@ describe('EncryptionService', () => {
         { deleted: true },
       );
 
+      // The plan row stays locked until the copies are gone, so the purge
+      // job can't remove the plan in between.
+      expect(planLookup.lock).toHaveBeenCalledWith('share');
       // Whether the plan can be restored is asked of the database clock.
       const selected = select.mock.calls[0][0] as { isRestorable: SQL };
       expect(new PgDialect().sqlToQuery(selected.isRestorable).sql).toContain(
@@ -1662,14 +1682,18 @@ describe('EncryptionService', () => {
       );
     });
 
-    it('still deletes copies of a live plan', async () => {
+    it.each([
+      [
+        'a live plan',
+        [{ id: 'plan-123', deletedAt: null, isRestorable: false }],
+      ],
+      ['a plan that is not the caller’s to see', []],
+    ])('still runs the delete for %s', async (_name, planRows) => {
+      const planLookup = mockLockingSelect(planRows);
       const deleteWhere = jest.fn().mockResolvedValue(undefined);
       mockDbService.rls.mockImplementation(async (cb) =>
         cb({
-          select: jest.fn().mockReturnThis(),
-          from: jest.fn().mockReturnThis(),
-          // No deleted plan of the user's has this id.
-          where: jest.fn().mockResolvedValue([]),
+          select: jest.fn().mockReturnValue(planLookup),
           delete: jest.fn().mockReturnValue({ where: deleteWhere }),
         }),
       );
@@ -1678,6 +1702,9 @@ describe('EncryptionService', () => {
         deleted: true,
       });
 
+      // A live plan's row is held until the copies are gone, so the plan
+      // can't be deleted in between.
+      expect(planLookup.lock).toHaveBeenCalledWith('share');
       expect(deleteWhere).toHaveBeenCalledTimes(1);
     });
 
@@ -1707,10 +1734,9 @@ describe('EncryptionService', () => {
         deletedPlanRows: unknown[],
         activeDeviceKeyRows: unknown[] = [{ id: 'key-2' }],
       ) {
-        const deletedPlanWhere = jest.fn((condition: SQL) => {
-          void condition;
-          return Promise.resolve(deletedPlanRows);
-        });
+        const livePlanLookup = mockLockingSelect([]);
+        const deletedPlanLookup = mockLockingSelect(deletedPlanRows);
+        const deletedPlanWhere = deletedPlanLookup.where;
         const activeDeviceKeyWhere = jest.fn((condition: SQL) => {
           void condition;
           return Promise.resolve(activeDeviceKeyRows);
@@ -1718,11 +1744,9 @@ describe('EncryptionService', () => {
         const select = jest
           .fn()
           // Call 1: the live plan lookup finds nothing.
-          .mockReturnValueOnce(mockSelectChain([]))
+          .mockReturnValueOnce(livePlanLookup)
           // Call 2: the caller's own deleted plan.
-          .mockReturnValueOnce({
-            from: jest.fn().mockReturnValue({ where: deletedPlanWhere }),
-          })
+          .mockReturnValueOnce(deletedPlanLookup)
           // Call 3: the owner's active device key at that key version.
           .mockReturnValueOnce({
             from: jest.fn().mockReturnValue({ where: activeDeviceKeyWhere }),
@@ -1753,6 +1777,8 @@ describe('EncryptionService', () => {
         );
         return {
           select,
+          livePlanLookup,
+          deletedPlanLookup,
           deletedPlanWhere,
           activeDeviceKeyWhere,
           deleteWhere,
@@ -1779,6 +1805,10 @@ describe('EncryptionService', () => {
         expect(lookup.sql).toContain('"plans"."deleted_at" IS NOT NULL');
         expect(lookup.sql).toContain('clock_timestamp()');
         expect(lookup.params.slice(0, 2)).toEqual(['plan-123', 'user-123']);
+        // Both lookups hold the plan row until the copies are replaced: a
+        // delete or the purge job can't come in between.
+        expect(tx.livePlanLookup.lock).toHaveBeenCalledWith('share');
+        expect(tx.deletedPlanLookup.lock).toHaveBeenCalledWith('share');
         // Only recovery copies are removed: device, contact and escrow
         // copies stay as they were.
         const removed = new PgDialect().sqlToQuery(
