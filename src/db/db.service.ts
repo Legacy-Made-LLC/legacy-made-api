@@ -10,8 +10,14 @@ export type DrizzleTransaction = Parameters<
   Parameters<DrizzleInstance['transaction']>[0]
 >[0];
 
-/** Partial unique index that allows one self plan per user (migration 0021). */
+/**
+ * Partial unique index that allows one live self plan per user. Created by
+ * migration 0021 and replaced by 0023, which made it ignore deleted plans.
+ */
 const SELF_PLAN_UNIQUE_INDEX = 'plans_one_self_per_user_uniq';
+
+/** Column the 0023 definition of the index filters on. */
+const SELF_PLAN_INDEX_DELETED_COLUMN = 'deleted_at';
 
 @Injectable()
 export class DbService implements OnModuleInit {
@@ -33,11 +39,16 @@ export class DbService implements OnModuleInit {
   }
 
   /**
-   * Logs an error when the one-self-plan-per-user unique index is missing.
+   * Logs an error when the one-self-plan-per-user unique index is missing or
+   * still has its old definition.
    *
-   * - Migration 0021 skips the index, with only a Postgres warning, when some
-   *   user already has more than one self plan. That warning is easy to miss,
-   *   so every boot repeats it here (`logger.error` also reports to Sentry).
+   * - Migrations 0021 and 0023 skip the index, with only a Postgres warning,
+   *   when some user already has more than one self plan. That warning is easy
+   *   to miss, so every boot repeats it here (`logger.error` also reports to
+   *   Sentry).
+   * - An index created by hand from the 0021 statement after 0023 ran counts
+   *   deleted plans. It would stop a user from starting a new own plan while
+   *   the old one is in its recovery window, so that is reported too.
    * - Never throws: a failed check must not keep the API from starting.
    * - Remove this once the index exists in every environment.
    *
@@ -47,20 +58,34 @@ export class DbService implements OnModuleInit {
     migrationsDb: DrizzleInstance,
   ): Promise<void> {
     try {
-      const result = await migrationsDb.execute<{ indexName: string | null }>(
-        sql`SELECT to_regclass(${`public.${SELF_PLAN_UNIQUE_INDEX}`})::text AS "indexName"`,
+      // NULL when the index doesn't exist.
+      const result = await migrationsDb.execute<{
+        indexDefinition: string | null;
+      }>(
+        sql`SELECT pg_get_indexdef(to_regclass(${`public.${SELF_PLAN_UNIQUE_INDEX}`})) AS "indexDefinition"`,
       );
-      if (result.rows[0]?.indexName) {
+      const indexDefinition = result.rows[0]?.indexDefinition;
+
+      if (!indexDefinition) {
+        this.logger.error(
+          `Unique index ${SELF_PLAN_UNIQUE_INDEX} is missing. Migrations 0021 ` +
+            'and 0023 skipped it because at least one user owned more than ' +
+            'one self plan. PlansService still enforces one self plan per ' +
+            'user, but the database does not. Resolve the duplicate self ' +
+            'plans, then create the index by hand with the statement in ' +
+            'migrations/0023_plan_delete.sql.',
+        );
         return;
       }
 
-      this.logger.error(
-        `Unique index ${SELF_PLAN_UNIQUE_INDEX} is missing. Migration 0021 ` +
-          'skipped it because at least one user owned more than one self ' +
-          'plan. PlansService still enforces one self plan per user, but the ' +
-          'database does not. Resolve the duplicate self plans, then create ' +
-          'the index by hand with the statement in migrations/0021_multi_plan.sql.',
-      );
+      if (!indexDefinition.includes(SELF_PLAN_INDEX_DELETED_COLUMN)) {
+        this.logger.error(
+          `Unique index ${SELF_PLAN_UNIQUE_INDEX} has its old definition, ` +
+            'which counts deleted plans. A user with a deleted self plan ' +
+            "can't start a new one until it is replaced. Drop it and create " +
+            'it again with the statements in migrations/0023_plan_delete.sql.',
+        );
+      }
     } catch (error) {
       this.logger.warn(
         `Could not check for index ${SELF_PLAN_UNIQUE_INDEX}: ${

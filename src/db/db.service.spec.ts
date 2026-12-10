@@ -15,6 +15,16 @@ const mockConfig: Partial<Config> = {
   DATABASE_URL_MIGRATIONS: 'postgresql://owner:test@localhost:5432/test',
 };
 
+/** What `pg_get_indexdef` answers once migration 0023 replaced the index. */
+const LIVE_SELF_PLAN_INDEX_DEFINITION =
+  'CREATE UNIQUE INDEX plans_one_self_per_user_uniq ON public.plans USING ' +
+  "btree (user_id) WHERE ((plan_type = 'self'::plan_type) AND (deleted_at IS NULL))";
+
+/** The definition from migration 0021, which also counts deleted plans. */
+const OLD_SELF_PLAN_INDEX_DEFINITION =
+  'CREATE UNIQUE INDEX plans_one_self_per_user_uniq ON public.plans USING ' +
+  "btree (user_id) WHERE (plan_type = 'self'::plan_type)";
+
 describe('DbService', () => {
   let service: DbService;
   /** `execute` on the connection that runs the migrations. */
@@ -67,7 +77,7 @@ describe('DbService', () => {
   describe('onModuleInit', () => {
     it('runs the migrations on the migrations connection', async () => {
       executeOnMigrationsDb.mockResolvedValue({
-        rows: [{ indexName: 'plans_one_self_per_user_uniq' }],
+        rows: [{ indexDefinition: LIVE_SELF_PLAN_INDEX_DEFINITION }],
       });
 
       await service.onModuleInit();
@@ -82,7 +92,7 @@ describe('DbService', () => {
 
     it('logs nothing when the one-self-plan index exists', async () => {
       executeOnMigrationsDb.mockResolvedValue({
-        rows: [{ indexName: 'plans_one_self_per_user_uniq' }],
+        rows: [{ indexDefinition: LIVE_SELF_PLAN_INDEX_DEFINITION }],
       });
 
       await service.onModuleInit();
@@ -93,7 +103,9 @@ describe('DbService', () => {
     });
 
     it('logs an error, and still starts, when the index is missing', async () => {
-      executeOnMigrationsDb.mockResolvedValue({ rows: [{ indexName: null }] });
+      executeOnMigrationsDb.mockResolvedValue({
+        rows: [{ indexDefinition: null }],
+      });
 
       await expect(service.onModuleInit()).resolves.toBeUndefined();
 
@@ -101,6 +113,19 @@ describe('DbService', () => {
       const [message] = logError.mock.calls[0] as [string];
       expect(message).toContain('plans_one_self_per_user_uniq is missing');
       expect(message).toContain('create the index by hand');
+    });
+
+    it('logs an error, and still starts, when the index still counts deleted plans', async () => {
+      executeOnMigrationsDb.mockResolvedValue({
+        rows: [{ indexDefinition: OLD_SELF_PLAN_INDEX_DEFINITION }],
+      });
+
+      await expect(service.onModuleInit()).resolves.toBeUndefined();
+
+      expect(logError).toHaveBeenCalledTimes(1);
+      const [message] = logError.mock.calls[0] as [string];
+      expect(message).toContain('has its old definition');
+      expect(message).toContain('migrations/0023_plan_delete.sql');
     });
 
     it('still starts when the index check itself fails', async () => {

@@ -151,6 +151,10 @@ export const users = pgTable(
     // key always gets a higher version, so a deleted key's version is never
     // given out again (see EncryptionService.nextKeyVersionInTx).
     keyVersionFloor: integer('key_version_floor').default(0).notNull(),
+    // Set when a purge removes the plan that was the account's oldest at that
+    // moment. From then on GET /plans/me (app versions that hold one plan key)
+    // answers "update the app" instead of handing over a different plan.
+    plansMeRetiredAt: timestamp('plans_me_retired_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true })
       .defaultNow()
       .notNull(),
@@ -267,6 +271,11 @@ export const plans = pgTable(
     forEmail: text('for_email'),
 
     e2eeEnabled: boolean('e2ee_enabled').notNull().default(false),
+    // Set when the owner deletes the plan. The plan then sits in a recovery
+    // window (PLAN_RECOVERY_WINDOW_DAYS) and is hidden by the service layer,
+    // not by RLS: every query that reads a plan must filter on this column.
+    // The purge job removes the row once the window has ended.
+    deletedAt: timestamp('deleted_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true })
       .defaultNow()
       .notNull(),
@@ -277,11 +286,12 @@ export const plans = pgTable(
   },
   (table) => [
     index('plans_user_id_idx').on(table.userId),
-    // One plan for yourself per account. The migration skips creating this
-    // index if duplicate self plans already exist; PlansService also checks.
+    // One live plan for yourself per account; a deleted one doesn't count, so
+    // a new own plan can be started during the recovery window. The migration
+    // skips this index if duplicate self plans exist; PlansService also checks.
     uniqueIndex('plans_one_self_per_user_uniq')
       .on(table.userId)
-      .where(sql`${table.planType} = 'self'`),
+      .where(sql`${table.planType} = 'self' AND ${table.deletedAt} IS NULL`),
     check(
       'plans_plan_type_check',
       sql`${table.planType} IN ('self', 'dependent')`,
