@@ -1,8 +1,8 @@
 import { Text } from '@react-email/components';
 import * as React from 'react';
 import {
-  ACCESS_LEVEL_DESCRIPTIONS,
   ACCESS_LEVEL_LABELS,
+  describeGrantedAccess,
 } from '../../lib/access-level-labels';
 import { AccessLevel } from '../../lib/types/cls';
 import { BaseEmail, paragraph, secondaryText } from './base';
@@ -12,6 +12,11 @@ interface AccessAcceptedEmailProps {
   contactName: string;
   accessLevel: AccessLevel;
   acceptedAt: Date;
+  /**
+   * Dependent plans only: what the owner calls the person the plan is about
+   * ("Mom"). Omit for a self plan.
+   */
+  planSubjectName?: string;
 }
 
 export const AccessAcceptedEmail = ({
@@ -19,6 +24,7 @@ export const AccessAcceptedEmail = ({
   contactName,
   accessLevel,
   acceptedAt,
+  planSubjectName,
 }: AccessAcceptedEmailProps) => {
   return (
     <BaseEmail
@@ -28,7 +34,7 @@ export const AccessAcceptedEmail = ({
       <Text style={paragraph}>Hi {ownerFirstName},</Text>
       <Text style={paragraph}>
         {contactName} has accepted your invitation and{' '}
-        {ACCESS_LEVEL_DESCRIPTIONS[accessLevel]}.
+        {describeGrantedAccess(accessLevel, planSubjectName)}.
       </Text>
       <Text style={paragraph}>
         <strong style={{ color: '#1A1A1A' }}>Access level:</strong>{' '}

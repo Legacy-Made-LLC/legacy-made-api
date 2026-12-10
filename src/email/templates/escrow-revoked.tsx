@@ -6,23 +6,33 @@ interface EscrowRevokedEmailProps {
   firstName: string;
   revokedAt: Date;
   supportEmail: string;
+  /**
+   * Dependent plans only: what the owner calls the person the plan is about
+   * ("Mom"). Omit for a self plan.
+   */
+  planSubjectName?: string;
 }
 
 export const EscrowRevokedEmail = ({
   firstName,
   revokedAt,
   supportEmail,
+  planSubjectName,
 }: EscrowRevokedEmailProps) => {
+  // "Legacy Made" is already in "Legacy Made recovery" right before this.
+  const scope = planSubjectName ? `${planSubjectName}'s plan` : 'your account';
+  const planPossessive = planSubjectName ? `${planSubjectName}'s` : 'your';
+
   return (
     <BaseEmail
-      preview="Legacy Made recovery has been turned off for your account"
+      preview={`Legacy Made recovery has been turned off for ${scope}`}
       heading="Legacy Made recovery turned off"
     >
       <Text style={paragraph}>Hi {firstName},</Text>
       <Text style={paragraph}>
-        Legacy Made recovery has been turned off for your account. This means
-        your plan data is now fully private to you — Legacy Made has no way to
-        access or read it.
+        Legacy Made recovery has been turned off for {scope}. This means{' '}
+        {planPossessive} plan data is now fully private to you — Legacy Made has
+        no way to access or read it.
       </Text>
       <Text style={paragraph}>
         The trade-off is that if you ever lose access to all of your devices and

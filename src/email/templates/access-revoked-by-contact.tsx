@@ -6,13 +6,21 @@ interface AccessRevokedByContactEmailProps {
   ownerFirstName: string;
   contactName: string;
   revokedAt: Date;
+  /**
+   * Dependent plans only: what the owner calls the person the plan is about
+   * ("Mom"). Omit for a self plan.
+   */
+  planSubjectName?: string;
 }
 
 export const AccessRevokedByContactEmail = ({
   ownerFirstName,
   contactName,
   revokedAt,
+  planSubjectName,
 }: AccessRevokedByContactEmailProps) => {
+  const planPossessive = planSubjectName ? `${planSubjectName}'s` : 'your';
+
   return (
     <BaseEmail
       preview={`${contactName} has removed their access`}
@@ -20,8 +28,9 @@ export const AccessRevokedByContactEmail = ({
     >
       <Text style={paragraph}>Hi {ownerFirstName},</Text>
       <Text style={paragraph}>
-        {contactName} has chosen to remove their access to your Legacy Made
-        plan. They will no longer be able to view or edit your plan information.
+        {contactName} has chosen to remove their access to {planPossessive}{' '}
+        Legacy Made plan. They will no longer be able to view or edit{' '}
+        {planPossessive} plan information.
       </Text>
       <Text style={paragraph}>
         If this was unexpected, you may want to reach out to them directly.

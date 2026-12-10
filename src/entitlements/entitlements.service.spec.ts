@@ -1,6 +1,9 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { DbService } from '../db/db.service';
+import { getTableName, SQL, Table } from 'drizzle-orm';
+import { PgDialect } from 'drizzle-orm/pg-core';
+import { DbService, DrizzleTransaction } from '../db/db.service';
 import { ApiClsService } from '../lib/api-cls.service';
+import { plans, subscriptions, trustedContacts } from '../schema';
 import {
   SUBSCRIPTION_GRACE_PERIOD_MS,
   TIER_CONFIG,
@@ -17,8 +20,31 @@ describe('EntitlementsService', () => {
   };
   let mockClsService: {
     get: jest.Mock;
+    requireUserId: jest.Mock;
   };
 
+  /** Id the usage mock gives the user's oldest plan. */
+  const OLDEST_PLAN_ID = 'oldest-plan';
+
+  /**
+   * The result of a mocked `.where()`. Like a Drizzle query it can be awaited
+   * as is, or chained on with `.orderBy().limit()`.
+   * @param whereRows - rows for a query that ends at `.where()`
+   * @param limitRows - rows for a query that ends at `.limit()`
+   */
+  const createWhereResult = (
+    whereRows: unknown[],
+    limitRows: unknown[] = whereRows,
+  ) =>
+    Object.assign(Promise.resolve(whereRows), {
+      orderBy: jest.fn().mockReturnThis(),
+      limit: jest.fn().mockResolvedValue(limitRows),
+    });
+
+  /**
+   * Mock tx where every query answers with the same row, so `entryCount` is
+   * the count for whichever usage query the test triggers.
+   */
   const createMockTx = (
     tierOverride?: SubscriptionTier,
     entryCount = 0,
@@ -27,14 +53,106 @@ describe('EntitlementsService', () => {
     select: jest.fn().mockReturnThis(),
     from: jest.fn().mockReturnThis(),
     innerJoin: jest.fn().mockReturnThis(),
-    where: jest
-      .fn()
-      .mockResolvedValue([
+    where: jest.fn(() =>
+      createWhereResult([
         { tier: tierOverride ?? 'free', count: entryCount, currentPeriodEnd },
       ]),
+    ),
     update: jest.fn().mockReturnThis(),
     set: jest.fn().mockReturnThis(),
   });
+
+  /**
+   * Mock tx that answers each query by the table it selects from, for tests
+   * where the tier lookup and the usage counts need different rows.
+   * @param options.tier - tier on the subscriptions row
+   * @param options.ownedPlans - count for a query on plans that ends at
+   *   `.where()`
+   * @param options.oldestPlanId - id for a query on plans that ends at
+   *   `.limit()` (the user's oldest plan); null for a user with no plans
+   * @param options.contactsOnPlan - count for a trusted_contacts query on any
+   *   plan but the oldest
+   * @param options.contactsOnOldestPlan - count for a trusted_contacts query
+   *   filtered by `oldestPlanId`
+   */
+  const createUsageTx = ({
+    tier = 'free',
+    ownedPlans = 0,
+    oldestPlanId = OLDEST_PLAN_ID,
+    contactsOnPlan = 0,
+    contactsOnOldestPlan = contactsOnPlan,
+  }: {
+    tier?: SubscriptionTier;
+    ownedPlans?: number;
+    oldestPlanId?: string | null;
+    contactsOnPlan?: number;
+    contactsOnOldestPlan?: number;
+  } = {}) => {
+    const queriedTables: string[] = [];
+    const whereConditions: { table: string; condition: SQL }[] = [];
+    const orderBy = jest.fn().mockReturnThis();
+    const limit = jest.fn();
+
+    const rowsFor = (table: string, condition: SQL): [unknown[], unknown[]] => {
+      if (table === getTableName(subscriptions)) {
+        const row = { tier, currentPeriodEnd: null, status: null };
+        return [[row], [row]];
+      }
+      if (table === getTableName(plans)) {
+        return [
+          [{ count: ownedPlans }],
+          oldestPlanId ? [{ id: oldestPlanId }] : [],
+        ];
+      }
+      if (table === getTableName(trustedContacts)) {
+        const { params } = new PgDialect().sqlToQuery(condition);
+        const contacts =
+          oldestPlanId && params.includes(oldestPlanId)
+            ? contactsOnOldestPlan
+            : contactsOnPlan;
+        return [[{ count: contacts }], [{ count: contacts }]];
+      }
+      return [[{ count: 0 }], [{ count: 0 }]];
+    };
+
+    return {
+      queriedTables,
+      whereConditions,
+      orderBy,
+      limit,
+      select: jest.fn().mockReturnThis(),
+      from: jest.fn(function (this: unknown, table: Table) {
+        queriedTables.push(getTableName(table));
+        return this;
+      }),
+      innerJoin: jest.fn().mockReturnThis(),
+      // A query runs from(), where() and any limit() without awaiting in
+      // between, so the last table pushed is this query's table.
+      where: jest.fn((condition: SQL) => {
+        const table = queriedTables[queriedTables.length - 1];
+        const [whereRows, limitRows] = rowsFor(table, condition);
+        whereConditions.push({ table, condition });
+        return Object.assign(Promise.resolve(whereRows), {
+          orderBy,
+          limit: limit.mockResolvedValue(limitRows),
+        });
+      }),
+    };
+  };
+
+  /** Bound parameters of the where clause of the query on `table`. */
+  const whereParamsFor = (
+    tx: ReturnType<typeof createUsageTx>,
+    table: Table,
+  ): unknown[] => {
+    const match = tx.whereConditions.find(
+      (entry) => entry.table === getTableName(table),
+    );
+    if (!match) throw new Error(`No query on ${getTableName(table)}`);
+    return new PgDialect().sqlToQuery(match.condition).params;
+  };
+
+  const asTx = (tx: unknown) => tx as DrizzleTransaction;
 
   /**
    * No real tier locks a section any more (Free has all four), so tests of the
@@ -64,6 +182,7 @@ describe('EntitlementsService', () => {
         if (key === 'userId') return 'test-user-id';
         return undefined; // planOwnerId etc. are undefined by default
       }),
+      requireUserId: jest.fn(() => 'test-user-id'),
     };
 
     const module: TestingModule = await Test.createTestingModule({
@@ -152,7 +271,7 @@ describe('EntitlementsService', () => {
         entries: -1, // unlimited
         wishes: -1, // unlimited
         trusted_contacts: 3,
-        family_profiles: 0,
+        family_profiles: 2, // 3 plans in total
         legacy_messages: -1, // unlimited
         storage_mb: 10240, // 10 GB
       });
@@ -174,7 +293,7 @@ describe('EntitlementsService', () => {
         entries: -1, // unlimited
         wishes: -1, // unlimited
         trusted_contacts: -1, // unlimited
-        family_profiles: 4, // 5 total - 1 primary
+        family_profiles: 4, // 5 plans in total
         legacy_messages: -1, // unlimited
         storage_mb: 10240,
       });
@@ -390,11 +509,21 @@ describe('EntitlementsService', () => {
         );
       });
 
-      it('should deny family_profiles (quota is 0)', async () => {
+      it('should deny an additional plan with 1 owned (family_profiles limit is 0)', async () => {
+        // The count is the number of owned plans; usage is plans beyond the first.
+        mockDbService.rls.mockImplementation((callback) =>
+          callback(createMockTx('free', 1)),
+        );
+
         const result = await service.canUseQuota('family_profiles');
         expect(result.allowed).toBe(false);
         expect(result.reason).toBe('quota_exceeded');
-        expect(result.details?.limit).toBe(0);
+        expect(result.details).toMatchObject({
+          feature: 'family_profiles',
+          limit: 0,
+          current: 0,
+          suggestedTier: 'individual',
+        });
       });
     });
 
@@ -453,7 +582,6 @@ describe('EntitlementsService', () => {
         );
 
         const result = await service.canUseQuota('trusted_contacts');
-        // Currently always returns 0 (TODO), so always allowed until implemented
         expect(result.allowed).toBe(true);
       });
 
@@ -461,16 +589,40 @@ describe('EntitlementsService', () => {
         expect(TIER_CONFIG.individual.quotas.trusted_contacts).toBe(3);
       });
 
-      it('should deny family_profiles (quota is 0)', async () => {
+      it('should have limit of 2 for family_profiles (3 plans in total)', () => {
+        expect(TIER_CONFIG.individual.quotas.family_profiles).toBe(2);
+      });
+
+      // The count is the number of owned plans; usage is plans beyond the first.
+      it.each([
+        [1, 0],
+        [2, 1],
+      ])(
+        'should allow family_profiles with %i owned plans (%i additional)',
+        async (ownedPlans) => {
+          mockDbService.rls.mockImplementation((callback) =>
+            callback(createMockTx('individual', ownedPlans)),
+          );
+
+          const result = await service.canUseQuota('family_profiles');
+          expect(result.allowed).toBe(true);
+        },
+      );
+
+      it('should deny family_profiles with 3 owned plans (2 additional)', async () => {
         mockDbService.rls.mockImplementation((callback) =>
-          callback(createMockTx('individual', 0)),
+          callback(createMockTx('individual', 3)),
         );
 
         const result = await service.canUseQuota('family_profiles');
-        // Quota is 0, current is 0, so 0 < 0 is false, denied
         expect(result.allowed).toBe(false);
-        expect(result.details?.limit).toBe(0);
-        expect(result.details?.suggestedTier).toBe('family');
+        expect(result.reason).toBe('quota_exceeded');
+        expect(result.details).toMatchObject({
+          feature: 'family_profiles',
+          limit: 2,
+          current: 2,
+          suggestedTier: 'family',
+        });
       });
     });
 
@@ -502,12 +654,19 @@ describe('EntitlementsService', () => {
         );
 
         const result = await service.canUseQuota('family_profiles');
-        // Currently returns 0 for family_profiles (TODO), so allowed
         expect(result.allowed).toBe(true);
       });
 
-      // Note: family_profiles counting is not yet implemented (returns 0)
-      // This test documents the expected behavior once implemented
+      it('should deny family_profiles with 5 owned plans (4 additional)', async () => {
+        mockDbService.rls.mockImplementation((callback) =>
+          callback(createMockTx('family', 5)),
+        );
+
+        const result = await service.canUseQuota('family_profiles');
+        expect(result.allowed).toBe(false);
+        expect(result.details).toMatchObject({ limit: 4, current: 4 });
+      });
+
       it('should have limit of 4 for family_profiles', () => {
         expect(TIER_CONFIG.family.quotas.family_profiles).toBe(4);
       });
@@ -628,12 +787,414 @@ describe('EntitlementsService', () => {
       const familyProfilesQuota = info.quotas.find(
         (q) => q.feature === 'family_profiles',
       );
+      // 2 owned plans: 1 beyond the first
       expect(familyProfilesQuota).toMatchObject({
         feature: 'family_profiles',
-        displayName: 'family profiles',
+        displayName: 'additional plans',
         limit: 4,
+        current: 1,
         unlimited: false,
       });
+    });
+  });
+
+  describe('trusted_contacts usage (counted per plan)', () => {
+    // Individual allows 3 trusted contacts per plan.
+    // 'plan-1' has room; the user's oldest plan is full.
+    const roomOnThisPlan = {
+      tier: 'individual',
+      contactsOnPlan: 1,
+      contactsOnOldestPlan: 3,
+    } as const;
+
+    it('should count only the given plan when a planId is passed', async () => {
+      const tx = createUsageTx(roomOnThisPlan);
+      mockDbService.rls.mockImplementation((callback) => callback(tx));
+
+      const result = await service.canUseQuota('trusted_contacts', 'plan-1');
+
+      expect(result.allowed).toBe(true);
+      // No lookup of the oldest plan.
+      expect(tx.limit).not.toHaveBeenCalled();
+    });
+
+    it('should filter the count by the planId and the owner', async () => {
+      const tx = createUsageTx(roomOnThisPlan);
+      mockDbService.rls.mockImplementation((callback) => callback(tx));
+
+      await service.canUseQuota('trusted_contacts', 'plan-1');
+
+      const params = whereParamsFor(tx, trustedContacts);
+      expect(params).toContain('plan-1');
+      expect(params).toContain('test-user-id');
+    });
+
+    it('should deny when the given plan is full', async () => {
+      mockDbService.rls.mockImplementation((callback) =>
+        callback(createUsageTx({ tier: 'individual', contactsOnPlan: 3 })),
+      );
+
+      const result = await service.canUseQuota('trusted_contacts', 'plan-1');
+
+      expect(result.allowed).toBe(false);
+      expect(result.details).toMatchObject({
+        feature: 'trusted_contacts',
+        limit: 3,
+        current: 3,
+      });
+    });
+
+    it("should report the user's oldest plan when no planId is passed", async () => {
+      const tx = createUsageTx(roomOnThisPlan);
+      mockDbService.rls.mockImplementation((callback) => callback(tx));
+
+      const result = await service.canUseQuota('trusted_contacts');
+
+      expect(result.allowed).toBe(false);
+      expect(result.details).toMatchObject({ limit: 3, current: 3 });
+      expect(whereParamsFor(tx, plans)).toEqual(['test-user-id']);
+      expect(whereParamsFor(tx, trustedContacts)).toContain(OLDEST_PLAN_ID);
+    });
+
+    it('should pick the oldest plan by created_at, then id', async () => {
+      const tx = createUsageTx(roomOnThisPlan);
+      mockDbService.rls.mockImplementation((callback) => callback(tx));
+
+      await service.canUseQuota('trusted_contacts');
+
+      // Same rule as GET /plans/me (PlansService.getOrCreate).
+      expect(tx.orderBy).toHaveBeenCalledTimes(1);
+      const orderTerms = (tx.orderBy.mock.calls[0] as SQL[]).map(
+        (term) => new PgDialect().sqlToQuery(term).sql,
+      );
+      expect(orderTerms).toEqual([
+        '"plans"."created_at" asc',
+        '"plans"."id" asc',
+      ]);
+      expect(tx.limit).toHaveBeenCalledWith(1);
+    });
+
+    it('should not report a newer plan that is fuller than the oldest', async () => {
+      const tx = createUsageTx({
+        tier: 'individual',
+        contactsOnPlan: 3,
+        contactsOnOldestPlan: 1,
+      });
+      mockDbService.rls.mockImplementation((callback) => callback(tx));
+
+      const result = await service.canUseQuota('trusted_contacts');
+
+      expect(result.allowed).toBe(true);
+    });
+
+    it('should report 0 when the user has no plan', async () => {
+      const tx = createUsageTx({ oldestPlanId: null, contactsOnPlan: 2 });
+      mockDbService.rls.mockImplementation((callback) => callback(tx));
+
+      const info = await service.getEntitlementInfo();
+
+      const quota = info.quotas.find((q) => q.feature === 'trusted_contacts');
+      expect(quota?.current).toBe(0);
+      expect(tx.queriedTables).not.toContain(getTableName(trustedContacts));
+    });
+
+    it('should pass the planId through requireQuota', async () => {
+      mockDbService.rls.mockImplementation((callback) =>
+        callback(createUsageTx(roomOnThisPlan)),
+      );
+
+      await expect(
+        service.requireQuota('trusted_contacts', 'plan-1'),
+      ).resolves.toBeUndefined();
+      await expect(service.requireQuota('trusted_contacts')).rejects.toThrow(
+        EntitlementException,
+      );
+    });
+
+    it('should pass the planId through requireQuotaInTx', async () => {
+      const tx = asTx(createUsageTx(roomOnThisPlan));
+
+      await expect(
+        service.requireQuotaInTx(tx, 'trusted_contacts', 'plan-1'),
+      ).resolves.toBeUndefined();
+      await expect(
+        service.requireQuotaInTx(tx, 'trusted_contacts'),
+      ).rejects.toThrow(EntitlementException);
+    });
+
+    it('should check the route plan in checkGuardEntitlements', async () => {
+      // Free allows 1 trusted contact per plan.
+      mockDbService.rls.mockImplementation((callback) =>
+        callback(
+          createUsageTx({
+            tier: 'free',
+            contactsOnPlan: 0,
+            contactsOnOldestPlan: 1,
+          }),
+        ),
+      );
+
+      await expect(
+        service.checkGuardEntitlements({
+          quota: 'trusted_contacts',
+          planId: 'plan-1',
+        }),
+      ).resolves.toBeUndefined();
+      await expect(
+        service.checkGuardEntitlements({ quota: 'trusted_contacts' }),
+      ).rejects.toThrow(EntitlementException);
+    });
+
+    it('should report the given plan in getEntitlementInfo', async () => {
+      mockDbService.rls.mockImplementation((callback) =>
+        callback(createUsageTx(roomOnThisPlan)),
+      );
+
+      const forPlan = await service.getEntitlementInfo('plan-1');
+      const forAccount = await service.getEntitlementInfo();
+
+      const contactsUsed = (info: typeof forPlan) =>
+        info.quotas.find((q) => q.feature === 'trusted_contacts')?.current;
+      expect(contactsUsed(forPlan)).toBe(1);
+      expect(contactsUsed(forAccount)).toBe(3);
+    });
+  });
+
+  describe('family_profiles usage (plans owned beyond the first)', () => {
+    it.each([
+      [0, 0],
+      [1, 0],
+      [3, 2],
+    ])(
+      'should report %i owned plans as %i used',
+      async (ownedPlans, expectedUsage) => {
+        const tx = createUsageTx({ tier: 'family', ownedPlans });
+        mockDbService.rls.mockImplementation((callback) => callback(tx));
+
+        const info = await service.getEntitlementInfo();
+
+        const quota = info.quotas.find((q) => q.feature === 'family_profiles');
+        expect(quota).toMatchObject({ limit: 4, current: expectedUsage });
+        expect(whereParamsFor(tx, plans)).toEqual(['test-user-id']);
+      },
+    );
+  });
+
+  describe('plan limit (one rule for every path)', () => {
+    /** The three ways the plan limit is asked about. */
+    const askEveryPath = async (tx: ReturnType<typeof createUsageTx>) => {
+      mockDbService.rls.mockImplementation((callback) => callback(tx));
+      const allowed = (attempt: Promise<void>) =>
+        attempt.then(
+          () => true,
+          () => false,
+        );
+      return {
+        canUseQuota: (await service.canUseQuota('family_profiles')).allowed,
+        guard: await allowed(
+          service.checkGuardEntitlements({ quota: 'family_profiles' }),
+        ),
+        requirePlanSlot: await allowed(service.requirePlanSlotInTx(asTx(tx))),
+      };
+    };
+
+    it('should allow a first plan on Free, whichever way it is asked', async () => {
+      const answers = await askEveryPath(
+        createUsageTx({ tier: 'free', ownedPlans: 0 }),
+      );
+
+      expect(answers).toEqual({
+        canUseQuota: true,
+        guard: true,
+        requirePlanSlot: true,
+      });
+    });
+
+    it('should deny a second plan on Free, whichever way it is asked', async () => {
+      const answers = await askEveryPath(
+        createUsageTx({ tier: 'free', ownedPlans: 1 }),
+      );
+
+      expect(answers).toEqual({
+        canUseQuota: false,
+        guard: false,
+        requirePlanSlot: false,
+      });
+    });
+
+    it('should word the refusal without calling two things a plan', async () => {
+      mockDbService.rls.mockImplementation((callback) =>
+        callback(createUsageTx({ tier: 'free', ownedPlans: 1 })),
+      );
+
+      const result = await service.canUseQuota('family_profiles');
+
+      expect(result.message).toBe(
+        "You've reached the number of plans your subscription includes.",
+      );
+    });
+
+    it('should keep the wording of the other quota refusals', async () => {
+      mockDbService.rls.mockImplementation((callback) =>
+        callback(createMockTx('free', 5)),
+      );
+
+      const result = await service.canUseQuota('entries');
+
+      expect(result.message).toBe(
+        'You have reached the maximum number of important information items for your plan',
+      );
+    });
+  });
+
+  describe('family_profiles usage shown to a trusted contact', () => {
+    const asTrustedContact = () =>
+      mockClsService.get.mockImplementation((key: string) => {
+        if (key === 'userId') return 'trusted-contact-id';
+        if (key === 'planOwnerId') return 'plan-owner-id';
+        return undefined;
+      });
+
+    it("should hide how many plans the owner has, keeping the owner's limit", async () => {
+      asTrustedContact();
+      const tx = createUsageTx({ tier: 'family', ownedPlans: 4 });
+      mockDbService.bypassRls.mockImplementation((callback) => callback(tx));
+
+      const info = await service.getEntitlementInfo('plan-1');
+
+      const quota = info.quotas.find((q) => q.feature === 'family_profiles');
+      expect(quota).toEqual({
+        feature: 'family_profiles',
+        displayName: 'additional plans',
+        limit: 4,
+        current: 0,
+        unlimited: false,
+      });
+      expect(info.quotas).toHaveLength(6);
+    });
+
+    it('should hide it in the quota status too', async () => {
+      asTrustedContact();
+      const tx = createUsageTx({ tier: 'family', ownedPlans: 4 });
+      mockDbService.bypassRls.mockImplementation((callback) => callback(tx));
+
+      const status = await service.getQuotaStatusInTx(
+        asTx(tx),
+        'family_profiles',
+      );
+
+      expect(status).toEqual({
+        limit: 4,
+        current: 0,
+        remaining: 4,
+        unlimited: false,
+      });
+    });
+
+    it("should still show the owner's usage of the other quotas", async () => {
+      asTrustedContact();
+      const tx = createUsageTx({ tier: 'individual', contactsOnPlan: 2 });
+      mockDbService.bypassRls.mockImplementation((callback) => callback(tx));
+
+      const info = await service.getEntitlementInfo('plan-1');
+
+      const quota = info.quotas.find((q) => q.feature === 'trusted_contacts');
+      expect(quota?.current).toBe(2);
+    });
+
+    it('should show the owner their own plan count', async () => {
+      const tx = createUsageTx({ tier: 'family', ownedPlans: 4 });
+      mockDbService.rls.mockImplementation((callback) => callback(tx));
+
+      const info = await service.getEntitlementInfo('plan-1');
+
+      const quota = info.quotas.find((q) => q.feature === 'family_profiles');
+      expect(quota?.current).toBe(3);
+    });
+  });
+
+  describe('requirePlanSlotInTx', () => {
+    it("should read the caller's own tier, even with a plan owner in context", async () => {
+      mockClsService.get.mockImplementation((key: string) => {
+        if (key === 'userId') return 'test-user-id';
+        if (key === 'planOwnerId') return 'plan-owner-id';
+        return undefined;
+      });
+      const tx = createUsageTx({ tier: 'individual', ownedPlans: 1 });
+
+      await service.requirePlanSlotInTx(asTx(tx));
+
+      // Both lookups use the caller's transaction and the caller's id.
+      expect(mockDbService.bypassRls).not.toHaveBeenCalled();
+      expect(whereParamsFor(tx, plans)).toEqual(['test-user-id']);
+      expect(whereParamsFor(tx, subscriptions)).toEqual(['test-user-id']);
+    });
+
+    it('should allow the first plan without a tier lookup', async () => {
+      const tx = createUsageTx({ tier: 'free', ownedPlans: 0 });
+
+      await expect(
+        service.requirePlanSlotInTx(asTx(tx)),
+      ).resolves.toBeUndefined();
+
+      expect(tx.queriedTables).toEqual([getTableName(plans)]);
+    });
+
+    it('should throw on free with 1 owned plan', async () => {
+      const tx = createUsageTx({ tier: 'free', ownedPlans: 1 });
+
+      const error: unknown = await service
+        .requirePlanSlotInTx(asTx(tx))
+        .catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(EntitlementException);
+      expect((error as EntitlementException).getResponse()).toMatchObject({
+        code: 'QUOTA_EXCEEDED',
+        details: {
+          feature: 'family_profiles',
+          tier: 'free',
+          limit: 0,
+          current: 0,
+          suggestedTier: 'individual',
+        },
+      });
+    });
+
+    it('should allow a third plan on individual (2 owned)', async () => {
+      const tx = createUsageTx({ tier: 'individual', ownedPlans: 2 });
+
+      await expect(
+        service.requirePlanSlotInTx(asTx(tx)),
+      ).resolves.toBeUndefined();
+    });
+
+    it('should throw on individual with 3 owned plans', async () => {
+      const tx = createUsageTx({ tier: 'individual', ownedPlans: 3 });
+
+      const error: unknown = await service
+        .requirePlanSlotInTx(asTx(tx))
+        .catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(EntitlementException);
+      expect((error as EntitlementException).getResponse()).toMatchObject({
+        code: 'QUOTA_EXCEEDED',
+        details: {
+          feature: 'family_profiles',
+          tier: 'individual',
+          limit: 2,
+          current: 2,
+          suggestedTier: 'family',
+        },
+      });
+    });
+
+    it('should count the plans of the signed-in user', async () => {
+      const tx = createUsageTx({ tier: 'individual', ownedPlans: 1 });
+
+      await service.requirePlanSlotInTx(asTx(tx));
+
+      expect(mockClsService.requireUserId).toHaveBeenCalled();
+      expect(whereParamsFor(tx, plans)).toEqual(['test-user-id']);
     });
   });
 

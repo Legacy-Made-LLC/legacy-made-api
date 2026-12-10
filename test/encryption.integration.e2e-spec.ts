@@ -20,11 +20,11 @@ import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { and, eq, like, sql } from 'drizzle-orm';
 import { Pool } from 'pg';
-import { ConflictException } from '@nestjs/common';
 import { ApiConfigService } from '../src/config/api-config.service';
 import { DbService } from '../src/db/db.service';
 import { EmailService } from '../src/email/email.service';
 import { EncryptionService } from '../src/encryption/encryption.service';
+import { EntitlementsService } from '../src/entitlements/entitlements.service';
 import { KmsService } from '../src/encryption/kms.service';
 import { ApiClsService } from '../src/lib/api-cls.service';
 import { PushNotificationsService } from '../src/push-notifications/push-notifications.service';
@@ -174,6 +174,8 @@ describeIfEnv('DEK copies integration', () => {
       new ActivityLogService(apiCls),
       fakeConfig(appRoleUrl(DB_URL!)),
       {} as unknown as PushNotificationsService,
+      // Revoke and delete never read the plan's contact limit.
+      {} as unknown as EntitlementsService,
     );
     // Declining tells the owner by email and push; neither is under test.
     invitationActions = new InvitationActionsService(
@@ -352,9 +354,10 @@ describeIfEnv('DEK copies integration', () => {
 
   it("leaves the owner's other plan alone", async () => {
     const otherPlanId = await asOwner(async (tx) => {
+      // A second plan has to be for someone else: one self plan per account.
       const [plan] = await tx
         .insert(plans)
-        .values({ userId: OWNER })
+        .values({ userId: OWNER, planType: 'dependent', forName: 'Linda' })
         .returning({ id: plans.id });
       await tx.insert(encryptedDeks).values(
         (['device', 'recovery'] as const).map((dekType) => ({
@@ -602,13 +605,9 @@ describeIfEnv('DEK copies integration', () => {
         await encryption.deleteKey(2);
         await encryption.deleteKey(1);
 
-        const setup = await encryption.setupEncryption({
-          publicKey: 'first-device-again',
-          planId,
-          encryptedDek: 'for-first-device-again',
-        });
-
-        expect(setup.keyVersion).toBe(3);
+        // The plan is already encrypted, so the account's next device
+        // registers a key and then recovers or links.
+        expect((await registerDevice()).keyVersion).toBe(3);
       });
 
       it('is not given out when the delete and a registration run together', async () => {
@@ -658,48 +657,31 @@ describeIfEnv('DEK copies integration', () => {
         }
       }, 30_000);
 
-      // The same race on an account that deleted every key: the first
-      // setup's key is deleted while a second setup is waiting.
-      it('is not given out when two setups race a delete of the first one', async () => {
-        const setUp = (publicKey: string) =>
-          encryption.setupEncryption({
-            publicKey,
-            planId,
-            encryptedDek: `for-${publicKey}`,
-          });
+      // The same race on an account that deleted every key, where the next
+      // version comes from the floor alone.
+      it('is not given out when two registrations race a delete on an account with no keys', async () => {
         await encryption.deleteKey(2);
         await encryption.deleteKey(1);
 
         const ROUNDS = 12;
-        let nextVersion = 3;
         for (let round = 0; round < ROUNDS; round++) {
-          const [first, second] = await Promise.allSettled([
-            setUp('first-device-again'),
-            setUp('another-device-again'),
+          const nextVersion = 3 + round * 2;
+
+          const [first, second] = await Promise.all([
+            registerDevice(),
+            registerDevice(),
             Promise.allSettled(deleteRepeatedly(nextVersion)),
           ]);
 
-          // One setup gets the next version. The other is refused while
-          // that key exists, or gets the version after it once it is gone.
-          const versions: number[] = [];
-          for (const setup of [first, second]) {
-            if (setup.status === 'fulfilled') {
-              versions.push(setup.value.keyVersion);
-            } else {
-              expect(setup.reason).toBeInstanceOf(ConflictException);
-            }
-          }
-          versions.sort(byNumber);
-          expect(versions[0]).toBe(nextVersion);
-          expect(versions.slice(1)).toEqual(
-            versions.length === 2 ? [nextVersion + 1] : [],
-          );
+          expect([first.keyVersion, second.keyVersion].sort(byNumber)).toEqual([
+            nextVersion,
+            nextVersion + 1,
+          ]);
 
           // Leave the account with no key for the next round.
-          for (const version of versions) {
+          for (const version of [nextVersion, nextVersion + 1]) {
             await encryption.deleteKey(version).catch(() => undefined);
           }
-          nextVersion += versions.length;
         }
       }, 30_000);
     });

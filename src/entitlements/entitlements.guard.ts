@@ -5,6 +5,9 @@ import {
   SetMetadata,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
+import { Request } from 'express';
+import { firstOf } from 'src/common/utils/helpers';
+import { UUID_PATTERN } from '../plan-access/plan-access.guard';
 import { EntitlementsService } from './entitlements.service';
 import { Pillar, QuotaFeature } from './entitlements.types';
 
@@ -79,11 +82,20 @@ export class EntitlementsGuard implements CanActivate {
       QuotaFeature | undefined
     >(REQUIRED_QUOTA, [context.getHandler(), context.getClass()]);
 
+    // Per-plan quotas (trusted_contacts) count against the plan in the route.
+    // Guards run before ParseUUIDPipe, so a malformed planId is dropped here
+    // rather than sent to Postgres; the pipe then answers 400.
+    const request = context.switchToHttp().getRequest<Request>();
+    const routePlanId = firstOf(request.params?.planId);
+    const planId =
+      routePlanId && UUID_PATTERN.test(routePlanId) ? routePlanId : undefined;
+
     // All checks run in a single DB transaction inside the service
     await this.entitlementsService.checkGuardEntitlements({
       pillar: requiredPillar,
       viewPillar: requiredViewPillar,
       quota: requiredQuota,
+      planId,
     });
 
     return true;

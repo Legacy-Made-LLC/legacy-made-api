@@ -30,6 +30,31 @@ import {
   GetMyKeysQueryDto,
   GetUserKeysQueryDto,
 } from './dto';
+import { MAX_PLANS_PER_ACCOUNT } from '../entitlements/entitlements.config';
+
+/**
+ * Rate limit for the escrow routes that take one plan per call (turn on,
+ * revoke, recover). The app calls them once per owned plan, one after another.
+ *
+ * - short: one pass over every plan an account can own, per 10 seconds.
+ * - medium: three passes per minute (e.g. on, off, on again).
+ *
+ * Counted per signed-in user and per route.
+ */
+export const PER_PLAN_ESCROW_THROTTLE = {
+  short: { limit: MAX_PLANS_PER_ACCOUNT, ttl: 10000 },
+  medium: { limit: 3 * MAX_PLANS_PER_ACCOUNT, ttl: 60000 },
+};
+
+/**
+ * Rate limit for replacing a plan's key copies (`PUT /encryption/deks`).
+ * Saving a recovery document calls it once per owned plan with no pause, so
+ * one second has to fit a pass over every plan, and a minute three passes.
+ */
+export const PER_PLAN_KEY_COPY_THROTTLE = {
+  short: { limit: MAX_PLANS_PER_ACCOUNT, ttl: 1000 },
+  medium: { limit: 3 * MAX_PLANS_PER_ACCOUNT, ttl: 60000 },
+};
 
 @Controller('encryption')
 export class EncryptionController {
@@ -107,10 +132,7 @@ export class EncryptionController {
 
   @Put('deks')
   @UseGuards(ThrottlerGuard)
-  @Throttle({
-    short: { limit: 3, ttl: 1000 },
-    medium: { limit: 10, ttl: 60000 },
-  })
+  @Throttle(PER_PLAN_KEY_COPY_THROTTLE)
   rotateDeks(@Body() dto: RotateDeksDto) {
     return this.encryptionService.rotateDeks(dto);
   }
@@ -154,30 +176,21 @@ export class EncryptionController {
 
   @Post('escrow')
   @UseGuards(ThrottlerGuard)
-  @Throttle({
-    short: { limit: 1, ttl: 10000 },
-    medium: { limit: 3, ttl: 60000 },
-  })
+  @Throttle(PER_PLAN_ESCROW_THROTTLE)
   enableEscrow(@Body() dto: EnableEscrowDto) {
     return this.encryptionService.enableEscrow(dto);
   }
 
   @Delete('escrow')
   @UseGuards(ThrottlerGuard)
-  @Throttle({
-    short: { limit: 1, ttl: 10000 },
-    medium: { limit: 3, ttl: 60000 },
-  })
+  @Throttle(PER_PLAN_ESCROW_THROTTLE)
   revokeEscrow(@Query('planId', ParseUUIDPipe) planId: string) {
     return this.encryptionService.revokeEscrow(planId);
   }
 
   @Post('recovery')
   @UseGuards(ThrottlerGuard)
-  @Throttle({
-    short: { limit: 1, ttl: 10000 },
-    medium: { limit: 3, ttl: 60000 },
-  })
+  @Throttle(PER_PLAN_ESCROW_THROTTLE)
   initiateRecovery(@Body() dto: InitiateRecoveryDto) {
     return this.encryptionService.initiateRecovery(dto);
   }

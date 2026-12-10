@@ -84,7 +84,11 @@ export class MessagesService {
           .from(messages)
           .where(and(...conditions))
           .orderBy(messages.sortOrder),
-        this.entitlementsService.getQuotaStatusInTx(tx, 'legacy_messages'),
+        this.entitlementsService.getQuotaStatusInTx(
+          tx,
+          'legacy_messages',
+          planId,
+        ),
       ]);
 
       return { messageList: data, quota: quotaStatus };

@@ -1,7 +1,8 @@
 import { Button, Link, Text } from '@react-email/components';
 import * as React from 'react';
-import { ACCESS_LEVEL_INVITATION_DESCRIPTIONS } from '../../lib/access-level-labels';
+import { describeInvitedAccess } from '../../lib/access-level-labels';
 import { AccessLevel } from '../../lib/types/cls';
+import { DependentPlanSubject } from '../../plans/plan-display';
 import {
   BaseEmail,
   buttonPrimary,
@@ -15,6 +16,11 @@ interface InvitationImmediateViewEmailProps {
   ownerName: string;
   accessLevel: Exclude<AccessLevel, 'full_edit'>;
   invitationUrl: string;
+  /**
+   * Dependent plans only: the person the owner manages the plan for.
+   * Omit for a self plan.
+   */
+  dependentSubject?: DependentPlanSubject;
 }
 
 export const InvitationImmediateViewEmail = ({
@@ -22,19 +28,40 @@ export const InvitationImmediateViewEmail = ({
   ownerName,
   accessLevel,
   invitationUrl,
+  dependentSubject,
 }: InvitationImmediateViewEmailProps) => {
-  const accessDescription = ACCESS_LEVEL_INVITATION_DESCRIPTIONS[accessLevel];
+  const accessDescription = describeInvitedAccess(
+    accessLevel,
+    dependentSubject?.firstName,
+  );
 
   return (
     <BaseEmail
-      preview={`${ownerName} has shared their Legacy Made plan with you`}
-      heading={`${ownerName} has shared their plan with you`}
+      preview={
+        dependentSubject
+          ? `${ownerName} has shared ${dependentSubject.fullName}'s Legacy Made plan with you`
+          : `${ownerName} has shared their Legacy Made plan with you`
+      }
+      heading={
+        dependentSubject
+          ? `${ownerName} has shared ${dependentSubject.fullName}'s plan with you`
+          : `${ownerName} has shared their plan with you`
+      }
     >
       <Text style={paragraph}>Hi {contactFirstName},</Text>
-      <Text style={paragraph}>
-        {ownerName} has invited you to {accessDescription}. This is their way of
-        keeping you connected to what matters most to them.
-      </Text>
+      {dependentSubject ? (
+        <Text style={paragraph}>
+          {ownerName} manages a Legacy Made plan for{' '}
+          {dependentSubject.firstName} and has invited you to{' '}
+          {accessDescription}. This is a way of keeping you connected to what
+          matters most to {dependentSubject.firstName}.
+        </Text>
+      ) : (
+        <Text style={paragraph}>
+          {ownerName} has invited you to {accessDescription}. This is their way
+          of keeping you connected to what matters most to them.
+        </Text>
+      )}
       <Text style={paragraph}>
         Whenever you're ready, click below to view the invitation.
       </Text>

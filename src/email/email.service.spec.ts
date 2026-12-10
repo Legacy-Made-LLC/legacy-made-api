@@ -1,6 +1,73 @@
 import { Test, TestingModule } from '@nestjs/testing';
+import { toPlainText } from '@react-email/components';
 import { ApiConfigService } from '../config/api-config.service';
 import { EmailService } from './email.service';
+
+interface SentEmail {
+  from: string;
+  replyTo: string;
+  to: string;
+  subject: string;
+  html: string;
+}
+
+const mockSend = jest.fn<Promise<void>, [SentEmail]>();
+
+jest.mock('resend', () => ({
+  Resend: jest.fn().mockImplementation(() => ({
+    emails: { send: mockSend },
+  })),
+}));
+
+// The real `render` loads react-dom/server with a dynamic import(), which
+// Jest's CommonJS runtime can't do. Render the same element tree to static
+// HTML instead; the text is identical.
+jest.mock('@react-email/components', () => {
+  const actual = jest.requireActual<typeof import('@react-email/components')>(
+    '@react-email/components',
+  );
+  const { renderToStaticMarkup } =
+    jest.requireActual<typeof import('react-dom/server')>('react-dom/server');
+
+  return {
+    ...actual,
+    render: jest.fn((node: React.ReactNode) =>
+      Promise.resolve(renderToStaticMarkup(node)),
+    ),
+  };
+});
+
+/**
+ * The subject and readable text of the only email sent in the current test.
+ *
+ * @returns
+ * - subject: the subject line
+ * - preview: the inbox preview text (hidden in the body)
+ * - text: the body as plain text, with every run of whitespace (including
+ *   line wraps) collapsed to one space
+ */
+function sentEmail(): { subject: string; preview: string; text: string } {
+  expect(mockSend).toHaveBeenCalledTimes(1);
+  const [email] = mockSend.mock.calls[0];
+  const [, preview = ''] =
+    /data-skip-in-text="true">([^<]*)</.exec(email.html) ?? [];
+
+  return {
+    subject: email.subject,
+    preview: preview.replaceAll('&#x27;', "'"),
+    text: toPlainText(email.html).replace(/\s+/g, ' '),
+  };
+}
+
+/**
+ * A template heading as it appears in the plain-text body.
+ *
+ * @param heading the heading as written in the template
+ * @returns the heading in upper case, which is how plain text prints an h1
+ */
+function asPlainTextHeading(heading: string): string {
+  return heading.toUpperCase();
+}
 
 describe('EmailService', () => {
   let service: EmailService;
@@ -13,12 +80,16 @@ describe('EmailService', () => {
         RESEND_FROM_EMAIL_UPDATES: 'updates@notify.example.com',
         RESEND_FROM_NAME: 'Test App',
         LOOPS_API_KEY: 'test_loops_key',
+        SUPPORT_EMAIL: 'support@example.com',
       };
       return config[key];
     }),
   };
 
   beforeEach(async () => {
+    mockSend.mockReset();
+    mockSend.mockResolvedValue(undefined);
+
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         EmailService,
@@ -34,5 +105,454 @@ describe('EmailService', () => {
 
   it('should be defined', () => {
     expect(service).toBeDefined();
+  });
+
+  describe('sendInvitation', () => {
+    const invitation = {
+      to: 'dana@example.com',
+      contactFirstName: 'Dana',
+      ownerName: 'Sam Rivera',
+      invitationUrl: 'https://app.example.com/invitations/token',
+    };
+    const dependentSubject = { fullName: 'Linda Rivera', firstName: 'Linda' };
+
+    describe('edit access', () => {
+      const editInvitation = {
+        ...invitation,
+        accessLevel: 'full_edit' as const,
+        accessTiming: 'immediate' as const,
+      };
+
+      it('keeps the self plan wording', async () => {
+        await service.sendInvitation(editInvitation);
+
+        const { subject, preview, text } = sentEmail();
+        expect(subject).toBe(
+          "You've been invited to help manage Sam Rivera's Legacy Made plan",
+        );
+        expect(preview).toBe(
+          'Sam Rivera would like your help with their Legacy Made plan',
+        );
+        expect(text).toContain(
+          asPlainTextHeading('Sam Rivera would like your help with their plan'),
+        );
+        expect(text).toContain(
+          "Sam Rivera has invited you to help manage their Legacy Made plan. You'll be able to add, update, and organize their important information, wishes, and messages alongside them.",
+        );
+      });
+
+      it('says who invited them and whose plan it is for a dependent plan', async () => {
+        await service.sendInvitation({ ...editInvitation, dependentSubject });
+
+        const { subject, preview, text } = sentEmail();
+        expect(subject).toBe(
+          "Sam Rivera invited you to help manage Linda Rivera's Legacy Made plan",
+        );
+        expect(preview).toBe(
+          "Sam Rivera would like your help with Linda Rivera's Legacy Made plan",
+        );
+        expect(text).toContain(
+          asPlainTextHeading(
+            "Sam Rivera would like your help with Linda Rivera's plan",
+          ),
+        );
+        expect(text).toContain(
+          "Sam Rivera manages a Legacy Made plan for Linda and has invited you to help manage it. You'll be able to add, update, and organize Linda's important information, wishes, and messages alongside Sam Rivera.",
+        );
+        expect(text).not.toContain('their Legacy Made plan');
+      });
+    });
+
+    describe('view access', () => {
+      const viewInvitation = {
+        ...invitation,
+        accessLevel: 'full_view' as const,
+        accessTiming: 'immediate' as const,
+      };
+
+      it('keeps the self plan wording', async () => {
+        await service.sendInvitation(viewInvitation);
+
+        const { subject, preview, text } = sentEmail();
+        expect(subject).toBe(
+          "You've been invited to view Sam Rivera's Legacy Made plan",
+        );
+        expect(preview).toBe(
+          'Sam Rivera has shared their Legacy Made plan with you',
+        );
+        expect(text).toContain(
+          asPlainTextHeading('Sam Rivera has shared their plan with you'),
+        );
+        expect(text).toContain(
+          'Sam Rivera has invited you to view all information in their legacy plan, including important entries, wishes, and messages. This is their way of keeping you connected to what matters most to them.',
+        );
+      });
+
+      it('keeps the self plan wording for limited view', async () => {
+        await service.sendInvitation({
+          ...viewInvitation,
+          accessLevel: 'limited_view',
+        });
+
+        const { subject, text } = sentEmail();
+        expect(subject).toBe(
+          "You've been invited to view Sam Rivera's Legacy Made plan",
+        );
+        expect(text).toContain(
+          'Sam Rivera has invited you to view wishes and personal messages. This is their way of keeping you connected to what matters most to them.',
+        );
+      });
+
+      it('says who invited them and whose plan it is for a dependent plan', async () => {
+        await service.sendInvitation({ ...viewInvitation, dependentSubject });
+
+        const { subject, preview, text } = sentEmail();
+        expect(subject).toBe(
+          "Sam Rivera invited you to view Linda Rivera's Legacy Made plan",
+        );
+        expect(preview).toBe(
+          "Sam Rivera has shared Linda Rivera's Legacy Made plan with you",
+        );
+        expect(text).toContain(
+          asPlainTextHeading(
+            "Sam Rivera has shared Linda Rivera's plan with you",
+          ),
+        );
+        expect(text).toContain(
+          'Sam Rivera manages a Legacy Made plan for Linda and has invited you to view everything in it, including important entries, wishes, and messages. This is a way of keeping you connected to what matters most to Linda.',
+        );
+        // One name for the product's plan, not "Legacy Made plan" and "legacy plan".
+        expect(text).not.toContain('legacy plan');
+      });
+
+      it('names the subject for limited view of a dependent plan', async () => {
+        await service.sendInvitation({
+          ...viewInvitation,
+          accessLevel: 'limited_view',
+          dependentSubject,
+        });
+
+        expect(sentEmail().text).toContain(
+          "Sam Rivera manages a Legacy Made plan for Linda and has invited you to view Linda's wishes and personal messages.",
+        );
+      });
+    });
+
+    describe('access upon passing', () => {
+      const uponPassingInvitation = {
+        ...invitation,
+        accessLevel: 'full_view' as const,
+        accessTiming: 'upon_passing' as const,
+      };
+
+      it('keeps the self plan wording', async () => {
+        await service.sendInvitation(uponPassingInvitation);
+
+        const { subject, preview, text } = sentEmail();
+        expect(subject).toBe(
+          "You've been designated as a trusted contact for Sam Rivera's legacy plan",
+        );
+        expect(preview).toBe('Sam Rivera has chosen you as a trusted contact');
+        expect(text).toContain(
+          asPlainTextHeading('Sam Rivera has chosen you as a trusted contact'),
+        );
+        expect(text).toContain(
+          "Sam Rivera has designated you as a trusted contact for their Legacy Made plan. When the time comes, you'll be given access to the information they've prepared for you.",
+        );
+        expect(text).toContain(
+          'Thank you for being someone Sam Rivera trusts.',
+        );
+        expect(text).not.toContain('passing');
+      });
+
+      it("says access begins after the subject's passing for a dependent plan", async () => {
+        await service.sendInvitation({
+          ...uponPassingInvitation,
+          dependentSubject,
+        });
+
+        const { subject, preview, text } = sentEmail();
+        expect(subject).toBe(
+          "Sam Rivera designated you as a trusted contact for Linda Rivera's legacy plan",
+        );
+        expect(preview).toBe(
+          "Sam Rivera has chosen you as a trusted contact for Linda Rivera's plan",
+        );
+        expect(text).toContain(
+          asPlainTextHeading(
+            "Sam Rivera has chosen you as a trusted contact for Linda Rivera's plan",
+          ),
+        );
+        expect(text).toContain(
+          "Sam Rivera manages a Legacy Made plan for Linda and has designated you as a trusted contact for it. When the time comes, after Linda's passing, you'll be given access to the information prepared for you.",
+        );
+        expect(text).toContain(
+          'Thank you for being someone Sam Rivera trusts.',
+        );
+        expect(text).not.toContain("Sam Rivera's passing");
+      });
+    });
+
+    it("uses 's after a name that ends in s", async () => {
+      await service.sendInvitation({
+        ...invitation,
+        accessLevel: 'full_view',
+        accessTiming: 'immediate',
+        dependentSubject: { fullName: 'Lois Hays', firstName: 'Lois' },
+      });
+
+      const { subject, text } = sentEmail();
+      expect(subject).toBe(
+        "Sam Rivera invited you to view Lois Hays's Legacy Made plan",
+      );
+      expect(text).toContain(
+        'Sam Rivera manages a Legacy Made plan for Lois and has invited you to view everything in it',
+      );
+      expect(text).toContain('what matters most to Lois.');
+    });
+  });
+
+  describe('sendAccessAccepted', () => {
+    const accepted = {
+      to: 'sam@example.com',
+      ownerFirstName: 'Sam',
+      contactName: 'Dana Okafor',
+      accessLevel: 'full_view' as const,
+      acceptedAt: new Date('2026-02-25T14:30:00Z'),
+    };
+
+    it('keeps the self plan wording', async () => {
+      await service.sendAccessAccepted(accepted);
+
+      const { subject, text } = sentEmail();
+      expect(subject).toBe(
+        'Dana Okafor accepted your invitation to access your Legacy Made plan',
+      );
+      expect(text).toContain(
+        'Dana Okafor has accepted your invitation and can now view all information in your plan.',
+      );
+    });
+
+    it("names the plan by the owner's name for its subject on a dependent plan", async () => {
+      await service.sendAccessAccepted({
+        ...accepted,
+        planSubjectName: 'Mom',
+      });
+
+      const { subject, text } = sentEmail();
+      expect(subject).toBe(
+        "Dana Okafor accepted your invitation to access Mom's Legacy Made plan",
+      );
+      expect(text).toContain(
+        "Dana Okafor has accepted your invitation and can now view all information in Mom's plan.",
+      );
+      expect(text).not.toContain('your plan');
+    });
+
+    it.each([
+      ['full_edit', "can now view and edit Mom's plan."],
+      ['limited_view', "can now view Mom's wishes and messages."],
+    ] as const)(
+      'describes %s access to a dependent plan',
+      async (accessLevel, sentence) => {
+        await service.sendAccessAccepted({
+          ...accepted,
+          accessLevel,
+          planSubjectName: 'Mom',
+        });
+
+        expect(sentEmail().text).toContain(sentence);
+      },
+    );
+  });
+
+  describe('sendAccessDeclined', () => {
+    const declined = {
+      to: 'sam@example.com',
+      ownerFirstName: 'Sam',
+      contactName: 'Dana Okafor',
+      declinedAt: new Date('2026-02-25T14:30:00Z'),
+    };
+
+    it('keeps the self plan wording', async () => {
+      await service.sendAccessDeclined(declined);
+
+      const { subject, text } = sentEmail();
+      expect(subject).toBe(
+        'Dana Okafor declined your invitation to access your Legacy Made plan',
+      );
+      expect(text).toContain(
+        'Dana Okafor has declined your invitation to access your Legacy Made plan.',
+      );
+    });
+
+    it("names the plan by the owner's name for its subject on a dependent plan", async () => {
+      await service.sendAccessDeclined({
+        ...declined,
+        planSubjectName: 'Mom',
+      });
+
+      const { subject, text } = sentEmail();
+      expect(subject).toBe(
+        "Dana Okafor declined your invitation to access Mom's Legacy Made plan",
+      );
+      expect(text).toContain(
+        "Dana Okafor has declined your invitation to access Mom's Legacy Made plan.",
+      );
+    });
+  });
+
+  describe('sendAccessRevokedByContact', () => {
+    const revoked = {
+      to: 'sam@example.com',
+      ownerFirstName: 'Sam',
+      contactName: 'Dana Okafor',
+      revokedAt: new Date('2026-02-25T14:30:00Z'),
+    };
+
+    it('keeps the self plan wording', async () => {
+      await service.sendAccessRevokedByContact(revoked);
+
+      const { subject, text } = sentEmail();
+      expect(subject).toBe(
+        'Dana Okafor has removed their access to your Legacy Made plan',
+      );
+      expect(text).toContain(
+        'Dana Okafor has chosen to remove their access to your Legacy Made plan. They will no longer be able to view or edit your plan information.',
+      );
+    });
+
+    it("names the plan by the owner's name for its subject on a dependent plan", async () => {
+      await service.sendAccessRevokedByContact({
+        ...revoked,
+        planSubjectName: 'Mom',
+      });
+
+      const { subject, text } = sentEmail();
+      expect(subject).toBe(
+        "Dana Okafor has removed their access to Mom's Legacy Made plan",
+      );
+      expect(text).toContain(
+        "Dana Okafor has chosen to remove their access to Mom's Legacy Made plan. They will no longer be able to view or edit Mom's plan information.",
+      );
+    });
+  });
+
+  describe('sendRecoveryNotification', () => {
+    const recovery = {
+      to: 'sam@example.com',
+      firstName: 'Sam',
+      ipAddress: '203.0.113.7',
+      userAgent: 'TestAgent/1.0',
+      recoveredAt: new Date('2026-03-04T14:30:00Z'),
+    };
+
+    it('keeps the self plan wording', async () => {
+      await service.sendRecoveryNotification(recovery);
+
+      const { subject, preview, text } = sentEmail();
+      expect(subject).toBe(
+        'Key recovery performed on your Legacy Made account',
+      );
+      expect(preview).toBe('A key recovery was performed on your account');
+      expect(text).toContain(
+        'A key recovery was performed on your Legacy Made account. If you initiated this recovery, no action is needed.',
+      );
+    });
+
+    it('names a dependent plan in the body, never in the subject', async () => {
+      await service.sendRecoveryNotification({
+        ...recovery,
+        planSubjectName: 'Mom',
+      });
+
+      const { subject, preview, text } = sentEmail();
+      // Same subject as a self plan: the called name is owner-editable text.
+      expect(subject).toBe(
+        'Key recovery performed on your Legacy Made account',
+      );
+      expect(preview).toBe(
+        "A key recovery was performed for Mom's Legacy Made plan",
+      );
+      expect(text).toContain(
+        "A key recovery was performed for Mom's Legacy Made plan. If you initiated this recovery, no action is needed.",
+      );
+    });
+  });
+
+  describe('sendEscrowEnabledNotification', () => {
+    const enabled = {
+      to: 'sam@example.com',
+      firstName: 'Sam',
+      enabledAt: new Date('2026-03-11T14:30:00Z'),
+    };
+
+    it('keeps the self plan wording', async () => {
+      await service.sendEscrowEnabledNotification(enabled);
+
+      const { subject, preview, text } = sentEmail();
+      expect(subject).toBe('Legacy Made recovery has been turned on');
+      expect(preview).toBe(
+        'Legacy Made recovery has been turned on for your account',
+      );
+      expect(text).toContain(
+        'Legacy Made recovery has been turned on for your account. This means that if you ever lose access to all of your devices, Legacy Made can help you recover your encrypted data.',
+      );
+    });
+
+    it('names a dependent plan in the body, never in the subject', async () => {
+      await service.sendEscrowEnabledNotification({
+        ...enabled,
+        planSubjectName: 'Mom',
+      });
+
+      const { subject, preview, text } = sentEmail();
+      // Same subject as a self plan: the called name is owner-editable text.
+      expect(subject).toBe('Legacy Made recovery has been turned on');
+      expect(preview).toBe(
+        "Legacy Made recovery has been turned on for Mom's plan",
+      );
+      expect(text).toContain(
+        "Legacy Made recovery has been turned on for Mom's plan. This means that if you ever lose access to all of your devices, Legacy Made can help you recover your encrypted data.",
+      );
+    });
+  });
+
+  describe('sendEscrowRevokedNotification', () => {
+    const revoked = {
+      to: 'sam@example.com',
+      firstName: 'Sam',
+      revokedAt: new Date('2026-03-11T14:30:00Z'),
+    };
+
+    it('keeps the self plan wording', async () => {
+      await service.sendEscrowRevokedNotification(revoked);
+
+      const { subject, preview, text } = sentEmail();
+      expect(subject).toBe('Legacy Made recovery has been turned off');
+      expect(preview).toBe(
+        'Legacy Made recovery has been turned off for your account',
+      );
+      expect(text).toContain(
+        'Legacy Made recovery has been turned off for your account. This means your plan data is now fully private to you — Legacy Made has no way to access or read it.',
+      );
+    });
+
+    it('names a dependent plan in the body, never in the subject', async () => {
+      await service.sendEscrowRevokedNotification({
+        ...revoked,
+        planSubjectName: 'Mom',
+      });
+
+      const { subject, preview, text } = sentEmail();
+      // Same subject as a self plan: the called name is owner-editable text.
+      expect(subject).toBe('Legacy Made recovery has been turned off');
+      expect(preview).toBe(
+        "Legacy Made recovery has been turned off for Mom's plan",
+      );
+      expect(text).toContain(
+        "Legacy Made recovery has been turned off for Mom's plan. This means Mom's plan data is now fully private to you — Legacy Made has no way to access or read it.",
+      );
+    });
   });
 });

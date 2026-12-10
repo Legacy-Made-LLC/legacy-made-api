@@ -8,6 +8,11 @@ interface KeyRecoveryEmailProps {
   userAgent?: string;
   recoveredAt: Date;
   supportEmail: string;
+  /**
+   * Dependent plans only: what the owner calls the person the plan is about
+   * ("Mom"). Omit for a self plan.
+   */
+  planSubjectName?: string;
 }
 
 export const KeyRecoveryEmail = ({
@@ -16,16 +21,23 @@ export const KeyRecoveryEmail = ({
   userAgent,
   recoveredAt,
   supportEmail,
+  planSubjectName,
 }: KeyRecoveryEmailProps) => {
   return (
     <BaseEmail
-      preview="A key recovery was performed on your account"
+      preview={
+        planSubjectName
+          ? `A key recovery was performed for ${planSubjectName}'s Legacy Made plan`
+          : 'A key recovery was performed on your account'
+      }
       heading="Key recovery notification"
     >
       <Text style={paragraph}>Hi {firstName},</Text>
       <Text style={paragraph}>
-        A key recovery was performed on your Legacy Made account. If you
-        initiated this recovery, no action is needed.
+        {planSubjectName
+          ? `A key recovery was performed for ${planSubjectName}'s Legacy Made plan.`
+          : 'A key recovery was performed on your Legacy Made account.'}{' '}
+        If you initiated this recovery, no action is needed.
       </Text>
       <Text style={paragraph}>
         <strong style={{ color: '#1A1A1A' }}>IP Address:</strong> {ipAddress}
