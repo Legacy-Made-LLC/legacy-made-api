@@ -3,6 +3,7 @@ import { ThrottlerModule } from '@nestjs/throttler';
 import { EncryptionController } from './encryption.controller';
 import { EncryptionService } from './encryption.service';
 import { DeviceLinkingService } from './device-linking.service';
+import { LostDeviceService } from './lost-device.service';
 import { ApiClsService } from '../lib/api-cls.service';
 
 describe('EncryptionController', () => {
@@ -31,6 +32,10 @@ describe('EncryptionController', () => {
     claimSession: jest.fn(),
   };
 
+  const mockLostDeviceService = {
+    reportLost: jest.fn(),
+  };
+
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
       imports: [
@@ -43,11 +48,32 @@ describe('EncryptionController', () => {
       providers: [
         { provide: EncryptionService, useValue: mockEncryptionService },
         { provide: DeviceLinkingService, useValue: mockDeviceLinkingService },
+        { provide: LostDeviceService, useValue: mockLostDeviceService },
         { provide: ApiClsService, useValue: { get: jest.fn() } },
       ],
     }).compile();
 
     controller = module.get<EncryptionController>(EncryptionController);
+  });
+
+  it('sends Report Lost through LostDeviceService, which also ends the other sessions', async () => {
+    const deactivatedKey = { keyVersion: 2, isActive: false };
+    mockLostDeviceService.reportLost.mockResolvedValue(deactivatedKey);
+
+    await expect(controller.deactivateKey(2)).resolves.toBe(deactivatedKey);
+
+    expect(mockLostDeviceService.reportLost).toHaveBeenCalledWith(2);
+  });
+
+  it('rate-limits Report Lost, since each call reaches Clerk', () => {
+    const limitOf = (throttler: 'short' | 'medium') =>
+      Reflect.getMetadata(
+        `THROTTLER:LIMIT${throttler}`,
+        EncryptionController.prototype.deactivateKey,
+      ) as number;
+
+    expect(limitOf('short')).toBe(3);
+    expect(limitOf('medium')).toBe(10);
   });
 
   it('should be defined', () => {
