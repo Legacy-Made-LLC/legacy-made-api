@@ -466,7 +466,7 @@ All endpoints are under the `/encryption` controller and require Clerk authentic
 | Method | Path | Body / Query | Description |
 |---|---|---|---|
 | `POST` | `/encryption/deks` | `{ planId, recipientId, dekType, encryptedDek, keyVersion }` | Store/upsert a DEK copy. `dekType` must be `device`, `recovery`, or `contact`. |
-| `PUT` | `/encryption/deks` | `{ planId, newDeks: [{ recipientId, dekType, encryptedDek, keyVersion }] }` | Atomic DEK rotation. Deletes all non-escrow DEK copies for the plan, inserts new set. Rate-limited. |
+| `PUT` | `/encryption/deks` | `{ planId, newDeks: [{ recipientId, dekType, encryptedDek, keyVersion }] }` | Replaces the plan's DEK copies of the types sent, atomically: copies of each `dekType` in `newDeks` are deleted, then the new set is inserted. Copies of other types, and escrow copies, are kept. The app saves a recovery document this way, sending only the `recovery` copy. Rate-limited. |
 | `GET` | `/encryption/deks/mine/:ownerId` | `?planId=<uuid>` (required) | Get my DEK copies from a specific owner for a plan. Returns array. |
 | `GET` | `/encryption/deks` | `?planId=<uuid>` (optional) | List all DEK copies I own. Optional plan filter. |
 | `DELETE` | `/encryption/deks` | `?planId=<uuid>&dekType=<type>&recipientId=<string>&keyVersion=<int>` | Delete DEK copies by type and plan. `recipientId` and `keyVersion` optional. |

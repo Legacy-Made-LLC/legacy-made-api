@@ -5,7 +5,7 @@ import {
   ConflictException,
   NotFoundException,
 } from '@nestjs/common';
-import { eq, and, sql, desc } from 'drizzle-orm';
+import { eq, and, sql, desc, inArray } from 'drizzle-orm';
 import { DbService, DrizzleTransaction } from '../db/db.service';
 import { ApiClsService } from '../lib/api-cls.service';
 import { EmailService } from '../email/email.service';
@@ -454,9 +454,13 @@ export class EncryptionService {
   }
 
   /**
-   * Atomic DEK rotation for a plan. Deletes all existing non-escrow DEK copies
-   * owned by the current user for the given plan, then inserts the new set.
-   * Escrow copies are left untouched (handled separately via /escrow endpoint).
+   * Replace a plan's DEK copies of the types sent, in one transaction.
+   *
+   * - Only copies whose type appears in `newDeks` are deleted before the new
+   *   set is inserted. The app saves a recovery document by sending just the
+   *   recovery copy, and that must leave the plan's device and
+   *   trusted-contact copies in place.
+   * - Escrow copies are never touched (they have their own endpoints).
    */
   async rotateDeks(dto: RotateDeksDto) {
     const ownerId = this.cls.requireUserId();
@@ -527,14 +531,15 @@ export class EncryptionService {
         }
       }
 
-      // Delete all existing non-escrow DEK copies for this plan
+      // Delete the plan's existing copies of the types being replaced
+      const replacedTypes = [...new Set(dto.newDeks.map((d) => d.dekType))];
       await tx
         .delete(encryptedDeks)
         .where(
           and(
             eq(encryptedDeks.ownerId, ownerId),
             eq(encryptedDeks.planId, dto.planId),
-            sql`${encryptedDeks.dekType} != 'escrow'`,
+            inArray(encryptedDeks.dekType, replacedTypes),
           ),
         );
 
