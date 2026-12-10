@@ -580,29 +580,110 @@ describeIfEnv('DEK copies integration', () => {
       expect(await copiesOnServer()).toEqual(withoutTabletCopy);
     });
 
-    it('never gives a later key the version of a deleted device', async () => {
-      // The tablet (key 2) is the owner's newest key. Device linking looks a
-      // key up by its version, so the version must not come back as another
-      // key.
-      await encryption.deleteKey(2);
+    describe('the version of a deleted key', () => {
+      // Device linking looks the new device's key up by its version, so a
+      // deleted key's version must never come back as another key.
+      const registerDevice = () =>
+        encryption.registerPublicKey({
+          publicKey: 'another-device',
+          keyType: 'device',
+        });
 
-      const nextKey = await encryption.registerPublicKey({
-        publicKey: 'another-device',
-        keyType: 'device',
+      it('is not given to the next key when the newest key was deleted', async () => {
+        await encryption.deleteKey(2);
+
+        expect((await registerDevice()).keyVersion).toBe(3);
       });
 
-      expect(nextKey.keyVersion).toBe(3);
-    });
+      it('is not given to the next key when an older key was deleted', async () => {
+        await encryption.deleteKey(1);
 
-    it('keeps counting from the newest key after a deactivation', async () => {
-      await encryption.deactivateKey(2);
-
-      const nextKey = await encryption.registerPublicKey({
-        publicKey: 'another-device',
-        keyType: 'device',
+        expect((await registerDevice()).keyVersion).toBe(3);
       });
 
-      expect(nextKey.keyVersion).toBe(3);
+      it('is not given out after every key was deleted, newest first', async () => {
+        await encryption.deleteKey(2);
+        await encryption.deleteKey(1);
+
+        // The plan is already encrypted, so the account's next device
+        // registers a key and then recovers or links.
+        expect((await registerDevice()).keyVersion).toBe(3);
+      });
+
+      it('is not given out when the delete and a registration run together', async () => {
+        const [, registered] = await Promise.all([
+          encryption.deleteKey(2),
+          registerDevice(),
+        ]);
+
+        expect(registered.keyVersion).toBe(3);
+        expect((await registerDevice()).keyVersion).toBe(4);
+      });
+
+      it('is unaffected by a deactivation, which keeps the key row', async () => {
+        await encryption.deactivateKey(2);
+
+        expect((await registerDevice()).keyVersion).toBe(3);
+      });
+
+      const byNumber = (a: number, b: number) => a - b;
+
+      /** Run `deleteKey(keyVersion)` several times, a moment apart. */
+      const deleteRepeatedly = (keyVersion: number) =>
+        Array.from({ length: 6 }, async (_, attempt) => {
+          await new Promise((resolve) => setTimeout(resolve, attempt / 2));
+          return encryption.deleteKey(keyVersion);
+        });
+
+      // Two registrations and a delete of the version the first of them
+      // gets. Locking only the key rows let the second registration take
+      // that version again about half the time, so a few rounds catch it.
+      it('is not given out when two registrations race a delete of the first one', async () => {
+        const ROUNDS = 12;
+        for (let round = 0; round < ROUNDS; round++) {
+          // No version is reused, so each round uses the next two.
+          const nextVersion = 3 + round * 2;
+
+          const [first, second] = await Promise.all([
+            registerDevice(),
+            registerDevice(),
+            Promise.allSettled(deleteRepeatedly(nextVersion)),
+          ]);
+
+          expect([first.keyVersion, second.keyVersion].sort(byNumber)).toEqual([
+            nextVersion,
+            nextVersion + 1,
+          ]);
+        }
+      }, 30_000);
+
+      // The same race on an account that deleted every key, where the next
+      // version comes from the floor alone.
+      it('is not given out when two registrations race a delete on an account with no keys', async () => {
+        await encryption.deleteKey(2);
+        await encryption.deleteKey(1);
+
+        const ROUNDS = 12;
+        for (let round = 0; round < ROUNDS; round++) {
+          const nextVersion = 3 + round * 2;
+
+          const [first, second] = await Promise.all([
+            registerDevice(),
+            registerDevice(),
+            Promise.allSettled(deleteRepeatedly(nextVersion)),
+          ]);
+
+          expect([first.keyVersion, second.keyVersion].sort(byNumber)).toEqual([
+            nextVersion,
+            nextVersion + 1,
+          ]);
+
+          // Leave the account with no key for the next round.
+          for (const version of [nextVersion, nextVersion + 1]) {
+            await encryption.deleteKey(version).catch(() => undefined);
+          }
+        }
+      }, 30_000);
     });
 
     describe("when it is a trusted contact's device", () => {

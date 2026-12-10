@@ -154,7 +154,7 @@ Each user has one or more ECDH key pairs (P-256 curve). Public keys are stored s
 
 ### Multi-Key Model
 
-Each user can register multiple public keys. Each key has a server-assigned `keyVersion` and a `keyType`. A version is never given out twice: the next one is one more than the highest the account has ever had, including keys that were deleted since (`users.key_version_floor` records the highest deleted version). Device linking names the new device by its key version, so a reused version would let another session put its own key where a deleted device's key was.
+Each user can register multiple public keys. Each key has a server-assigned `keyVersion` and a `keyType`. A deleted key's version is never given to another key: the next version is one more than the highest among the user's current keys and the versions they have deleted (`users.key_version_floor` records the highest deleted version; deletes from before that column existed are not recorded). Setup, key registration and key deletion each lock the user's row first, so the rule holds when those requests run at the same time. Device linking names the new device by its key version, so a reused version would let another session put its own key where a deleted device's key was.
 
 | Key Type   | Purpose                                                                   |
 | ---------- | ------------------------------------------------------------------------- |
@@ -191,15 +191,15 @@ A user can own several plans: at most one of their own (`plan_type = 'self'`) an
 ### First Launch Flow
 
 1. Client calls `POST /encryption/setup` with `{ publicKey, planId, encryptedDek, deviceLabel? }`
-2. Server verifies the plan has no key yet: `409 Conflict` when it has any DEK copy or is already marked `e2ee_enabled`. Two devices racing to set up the same plan are serialized (per-user advisory lock), so exactly one wins; the other gets the `409` and must obtain the plan's DEK through recovery or device linking instead of uploading its own.
-3. Server atomically stores the owner's DEK copy and, unless this public key is already registered as an active device key, inserts the key (`keyType: 'device'`, next `keyVersion`; `1` for the account's first key). A registered key is reused, so one device never gets two key rows.
+2. Server verifies the plan has no key yet: `409 Conflict` when it has any DEK copy or is already marked `e2ee_enabled`. Two devices racing to set up the same plan are serialized (setup locks the user's row first), so exactly one wins; the other gets the `409` and must obtain the plan's DEK through recovery or device linking instead of uploading its own.
+3. Server atomically stores the owner's DEK copy and, unless this public key is already registered as an active device key, inserts the key (`keyType: 'device'`, next `keyVersion`: `1` for the account's first key, or the next unused version when the account deleted every key it had). A registered key is reused, so one device never gets two key rows.
 4. Client is walked through backup options (escrow, downloadable file, or recovery phrase)
 
 ### Adding Subsequent Keys
 
 1. Client calls `POST /encryption/keys` with `{ publicKey, keyType, deviceLabel? }`
-2. Server takes a per-user advisory lock and determines the next version
-3. Server inserts the new key with the next `keyVersion`: one more than the highest version the account has ever had (see Multi-Key Model above; a deleted key's version is not reused)
+2. Server locks the user's row (`SELECT ... FOR NO KEY UPDATE`), then reads the user's keys and `key_version_floor` to determine the next version
+3. Server inserts the new key with the next `keyVersion` (see Multi-Key Model above; a deleted key's version is not reused)
 4. Client is responsible for re-encrypting DEK copies for the new key version
 
 ### A First Key Without a Plan
@@ -207,14 +207,14 @@ A user can own several plans: at most one of their own (`plan_type = 'self'`) an
 A user can have an account and no plan: someone who was only invited as a trusted contact, or who deleted every plan. A plan's owner can only share the plan's DEK with a user who has a registered key, so such a user registers a device key on its own.
 
 1. Client calls `POST /encryption/keys` with `keyType: 'device'`
-2. Server waits for the user row (it can lag sign-up) with no transaction open, then takes a per-user advisory lock and inserts the key as `keyVersion: 1`. Every key registration for a user takes that lock, so two registrations can't pick the same version.
+2. Server waits for the user row (it can lag sign-up) with no transaction open, then locks the user's row and inserts the key as `keyVersion: 1` (or the next unused version when the account deleted every key it had). Every key registration for a user takes that lock, so two registrations can't pick the same version.
 3. A recovery key as the first key is refused (`404`)
 4. When that user later starts a plan from an app with multi-plan support, the account has an active device key, so `POST /plans` must carry `deks` (see Plans After the First).
 5. An app version from before multi-plan gets its plan from `GET /plans/me` (no DEK) and calls `POST /encryption/setup`. Setup is allowed for a plan that has no DEK copy and isn't marked encrypted, even when the account already has keys. A device whose public key is already registered keeps its key version; any other device gets the next one. The plan gets its first DEK copy. Setup answers `409` for a plan that is already set up.
 
 ### Key Deletion
 
-`DELETE /encryption/keys/:keyVersion` removes a **device** key, retires its version (it raises `users.key_version_floor`, under the same per-user lock key registration takes) and removes the DEK copies wrapped for it: the user's own `device` copies in the same transaction, then the `contact` copies other plan owners shared with that key. A recovery-document copy saved from that device is kept (it is wrapped with the document's words, not the device key). `PATCH /encryption/keys/:keyVersion/deactivate` removes the same copies and keeps the key row, marked inactive. Only `keyType: 'device'` keys can be deleted via this endpoint — recovery keys are managed through the DEK endpoints (`DELETE /encryption/deks`). Returns 404 if the key version does not exist or is not a device key.
+`DELETE /encryption/keys/:keyVersion` removes a **device** key, retires its version (it raises `users.key_version_floor` in the same transaction, under the user's row lock that key registration also takes) and removes the DEK copies wrapped for it: the user's own `device` copies in the same transaction, then the `contact` copies other plan owners shared with that key. A recovery-document copy saved from that device is kept (it is wrapped with the document's words, not the device key). `PATCH /encryption/keys/:keyVersion/deactivate` removes the same copies and keeps the key row, marked inactive. Only `keyType: 'device'` keys can be deleted via this endpoint — recovery keys are managed through the DEK endpoints (`DELETE /encryption/deks`). Returns 404 if the key version does not exist or is not a device key.
 
 ### Key Rotation
 
@@ -391,16 +391,16 @@ The RSA private key never exists in application code or the Neon database. All d
 
 Stores ECDH P-256 public keys. Each user can have multiple keys (one per device + recovery keys).
 
-| Column         | Type            | Notes                                              |
-| -------------- | --------------- | -------------------------------------------------- |
-| `id`           | UUID PK         | Auto-generated                                     |
-| `user_id`      | TEXT FK → users | Not unique (multi-key)                             |
-| `public_key`   | TEXT            | Base64-encoded SPKI public key                     |
-| `key_version`  | INTEGER         | Server-assigned: highest existing version plus one |
-| `key_type`     | TEXT            | `'device'` or `'recovery'`                         |
-| `device_label` | TEXT            | Nullable. e.g. "iPhone 15"                         |
-| `created_at`   | TIMESTAMPTZ     |                                                    |
-| `updated_at`   | TIMESTAMPTZ     |                                                    |
+| Column         | Type            | Notes                                                                                       |
+| -------------- | --------------- | ------------------------------------------------------------------------------------------- |
+| `id`           | UUID PK         | Auto-generated                                                                              |
+| `user_id`      | TEXT FK → users | Not unique (multi-key)                                                                      |
+| `public_key`   | TEXT            | Base64-encoded SPKI public key                                                              |
+| `key_version`  | INTEGER         | Server-assigned. A deleted key's version is not given out again (`users.key_version_floor`) |
+| `key_type`     | TEXT            | `'device'` or `'recovery'`                                                                  |
+| `device_label` | TEXT            | Nullable. e.g. "iPhone 15"                                                                  |
+| `created_at`   | TIMESTAMPTZ     |                                                                                             |
+| `updated_at`   | TIMESTAMPTZ     |                                                                                             |
 
 **Indexes:**
 

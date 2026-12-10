@@ -4,6 +4,7 @@ import {
   BadRequestException,
   ConflictException,
   NotFoundException,
+  InternalServerErrorException,
 } from '@nestjs/common';
 import { eq, and, sql, desc, inArray, ne } from 'drizzle-orm';
 import { DbService, DrizzleTransaction } from '../db/db.service';
@@ -77,7 +78,8 @@ export class EncryptionService {
    * owner DEK copy atomically.
    *
    * Allowed while the plan has no DEK copy and isn't marked encrypted:
-   * - an account with no keys gets key version 1
+   * - an account with no keys gets key version 1, or the next unused
+   *   version when it deleted every key it had (see nextKeyVersionInTx)
    * - an account that has keys but a plan with no DEK: the first key was
    *   registered without a plan (see registerPublicKey).
    *   - Set up from the device that holds that key: the key keeps its
@@ -103,7 +105,7 @@ export class EncryptionService {
 
       // Serialized with every other key registration for this user, and
       // with a second setup of the same plan.
-      await this.lockUserKeys(tx, userId);
+      await this.lockUserKeysInTx(tx, userId);
 
       const [existingDek] = await tx
         .select({ id: encryptedDeks.id })
@@ -177,8 +179,8 @@ export class EncryptionService {
   /**
    * Register a public key for the current user, with the next key version.
    *
-   * - Registrations for one user run one at a time (advisory lock), so two
-   *   can't pick the same version.
+   * - Registrations for one user run one at a time (the user's key lock,
+   *   see lockUserKeysInTx), so two can't pick the same version.
    * - An account with no keys can register its first device key here, as
    *   version 1. That is for a user who owns no plan (someone invited as a
    *   trusted contact): a plan's owner needs the key to share the plan's DEK
@@ -195,7 +197,7 @@ export class EncryptionService {
     await waitForUserRow(this.db, userId);
 
     return this.db.rls(async (tx) => {
-      await this.lockUserKeys(tx, userId);
+      await this.lockUserKeysInTx(tx, userId);
 
       const maxVersion = await this.maxKeyVersionInTx(tx, userId);
       if (maxVersion === 0 && dto.keyType !== 'device') {
@@ -231,22 +233,33 @@ export class EncryptionService {
   }
 
   /**
-   * Serialize key registration for one user for the rest of the transaction,
-   * so two registrations can't pick the same key version. Namespaced like
-   * the other advisory locks ('plans:<userId>', 'trusted-contacts:<planId>').
+   * Make this transaction the only one adding or deleting this user's keys
+   * until it ends, by locking the user's row.
+   *
+   * - Everything that adds or deletes a `user_keys` row calls it first:
+   *   setup, registration and key deletion. Deactivating a key doesn't,
+   *   since it neither gives out a version nor removes one.
+   * - Locking the key rows is not enough. A registration that waited behind
+   *   another one can't see, or lock, the key the other one added. That key
+   *   could then be deleted and its version given out again before the
+   *   waiting registration inserts.
+   * - `FOR NO KEY UPDATE` leaves inserts that reference the user (plans,
+   *   keys, key copies) unblocked.
+   *
+   * @param tx the caller's RLS transaction; the lock is released when it ends
    */
-  private async lockUserKeys(
+  private async lockUserKeysInTx(
     tx: DrizzleTransaction,
     userId: string,
   ): Promise<void> {
     await tx.execute(
-      sql`SELECT pg_advisory_xact_lock(hashtext(${'user-keys:' + userId}))`,
+      sql`SELECT 1 FROM users WHERE id = ${userId} FOR NO KEY UPDATE`,
     );
   }
 
   /**
-   * The user's highest key version, counting deactivated keys.
-   * Call it after lockUserKeys.
+   * The user's highest key version among the keys they have now, counting
+   * deactivated keys. Call it after lockUserKeysInTx.
    * @returns 0 when the user has no keys
    */
   private async maxKeyVersionInTx(
@@ -263,18 +276,21 @@ export class EncryptionService {
   }
 
   /**
-   * The version for a key that is about to be registered.
+   * The version for a user's next key: one more than the highest version the
+   * account has had since deleted versions were first recorded.
    *
-   * Higher than every key the user has and every device key they have
-   * deleted, so a version always names one key. Device linking looks a new
-   * device's key up by its version; if a deleted key's version were given
-   * out again, another session could delete that key, register its own and
-   * receive the plan keys meant for the new device.
+   * The caller holds the user's key lock (lockUserKeysInTx), so the floor
+   * read here can't change before the key is inserted.
    *
-   * Call it after lockUserKeys.
+   * Device linking names the new device by its key version, and the existing
+   * device wraps each plan's key for whatever public key the server lists at
+   * that version. If a deleted key's version were given out again, a
+   * signed-in session could delete the new device's key, register its own
+   * under the same version, and receive the plan keys.
    *
    * @param highestCurrentVersion the result of maxKeyVersionInTx, when the
    *   caller already has it
+   * @returns the version to give the next key
    */
   private async nextKeyVersionInTx(
     tx: DrizzleTransaction,
@@ -295,7 +311,8 @@ export class EncryptionService {
    * Only device keys can be deleted — recovery keys must be deregistered
    * through the DEK management endpoints (DELETE /encryption/deks).
    *
-   * The version is retired: no later key gets it (see nextKeyVersionInTx).
+   * The key's version is retired: no later key of this user gets it (see
+   * nextKeyVersionInTx).
    *
    * Also deletes, in the same transaction, the DEK copies wrapped for this
    * key: the user's own device copies and the copies other plan owners
@@ -305,8 +322,7 @@ export class EncryptionService {
     const userId = this.cls.requireUserId();
 
     return this.db.rls(async (tx) => {
-      // Serialized with key registration, which reads the floor set below.
-      await this.lockUserKeys(tx, userId);
+      await this.lockUserKeysInTx(tx, userId);
 
       const deleted = await tx
         .delete(userKeys)
@@ -325,13 +341,22 @@ export class EncryptionService {
         );
       }
 
-      // The deleted key's version is never given out again.
-      await tx
+      // Retire the version in the same transaction as the delete. The key
+      // row is gone, so without this record the version could be reused.
+      const retired = await tx
         .update(users)
         .set({
           keyVersionFloor: sql`GREATEST(${users.keyVersionFloor}, ${keyVersion})`,
         })
-        .where(eq(users.id, userId));
+        .where(eq(users.id, userId))
+        .returning({ id: users.id });
+      if (retired.length === 0) {
+        // Rolls the delete back: a key must never go without its version
+        // being retired.
+        throw new InternalServerErrorException(
+          'Could not retire the deleted key version',
+        );
+      }
 
       await this.deleteOwnDeviceCopiesInTx(tx, userId, keyVersion);
       await this.deleteSharedCopiesForKeyInTx(tx, userId, keyVersion);
