@@ -552,9 +552,19 @@ describe('EncryptionService', () => {
       .flatMap((chunk) => (Array.isArray(chunk?.value) ? chunk.value : []))
       .join('');
 
-  /** True for the statement that takes the user's key lock. */
+  /** The string parameters of a `sql` template, in order. */
+  const sqlStringParams = (query: unknown): string[] =>
+    (query as { queryChunks: unknown[] }).queryChunks.filter(
+      (chunk): chunk is string => typeof chunk === 'string',
+    );
+
+  /**
+   * True for the statement that takes the key lock on the signed-in user's
+   * row (`user-123`, from the mocked request context) and on no other row.
+   */
   const isUserKeyLock = (query: unknown): boolean =>
-    /FROM users WHERE id = .*FOR NO KEY UPDATE/.test(sqlText(query));
+    /FROM users WHERE id = .*FOR NO KEY UPDATE/.test(sqlText(query)) &&
+    sqlStringParams(query).join() === 'user-123';
 
   describe('registerPublicKey', () => {
     it.each([

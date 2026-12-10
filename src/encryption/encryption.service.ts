@@ -165,8 +165,9 @@ export class EncryptionService {
    * Make this transaction the only one adding or deleting this user's keys
    * until it ends, by locking the user's row.
    *
-   * - Every writer of `user_keys` calls it first: setup, registration and
-   *   key deletion.
+   * - Everything that adds or deletes a `user_keys` row calls it first:
+   *   setup, registration and key deletion. Deactivating a key doesn't,
+   *   since it neither gives out a version nor removes one.
    * - Locking the key rows is not enough. A registration that waited behind
    *   another one can't see, or lock, the key the other one added. That key
    *   could then be deleted and its version given out again before the
