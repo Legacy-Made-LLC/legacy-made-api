@@ -13,6 +13,7 @@ import {
 } from '@nestjs/common';
 import { Throttle, ThrottlerGuard } from '@nestjs/throttler';
 import { ZodValidationPipe } from 'nestjs-zod';
+import { HourlyThrottle } from '../auth/throttler-options';
 import { MAX_PLANS_PER_ACCOUNT } from '../entitlements/entitlements.config';
 import { EntitlementsService } from '../entitlements/entitlements.service';
 import { EntitlementInfo } from '../entitlements/entitlements.types';
@@ -22,18 +23,29 @@ import { UpdatePlanDto } from './dto/update-plan.dto';
 import { PlansService } from './plans.service';
 
 /**
- * Rate limit for deleting and restoring a plan. Each call can email the
- * plan's trusted contacts, so a loop of delete and restore must not be fast.
- *
- * - short: one pass over every plan an account can own, per 10 seconds.
- * - medium: three passes per minute.
- *
- * Counted per signed-in user and per route.
+ * Burst limit for deleting and restoring a plan: one pass over every plan an
+ * account can own, per 10 seconds. Counted per signed-in user and per route,
+ * so deleting every plan once is never refused.
  */
 export const PLAN_DELETE_RESTORE_THROTTLE = {
   short: { limit: MAX_PLANS_PER_ACCOUNT, ttl: 10000 },
-  medium: { limit: 3 * MAX_PLANS_PER_ACCOUNT, ttl: 60000 },
 };
+
+/**
+ * Most deletes and restores per hour for one signed-in user, counted
+ * together. Each call can email the plan's trusted contacts, so a loop of
+ * delete and restore has to stay small.
+ *
+ * - Enough to delete every plan an account can own and restore them all.
+ * - A loop is held to this many calls an hour, so at most this many emails
+ *   an hour to any one contact.
+ * - The count is kept in this process's memory: it starts over on a deploy,
+ *   and each instance would keep its own.
+ */
+export const PLAN_DELETE_RESTORE_HOURLY_LIMIT = 2 * MAX_PLANS_PER_ACCOUNT;
+
+/** Names the hourly count that delete and restore share. */
+const PLAN_DELETE_RESTORE_GROUP = 'plan-delete-restore';
 
 @Controller('plans')
 export class PlansController {
@@ -58,8 +70,8 @@ export class PlansController {
    * ('dependent').
    * POST /plans
    *
-   * Answers 403 quota_exceeded (feature 'family_profiles') at the plan limit
-   * and 409 for a second self plan.
+   * Answers 403 with code QUOTA_EXCEEDED (feature 'family_profiles') at the
+   * plan limit and 409 for a second self plan.
    */
   @Post()
   create(@Body(new ZodValidationPipe(createPlanSchema)) dto: CreatePlanDto) {
@@ -110,11 +122,13 @@ export class PlansController {
    * DELETE /plans/:planId
    *
    * Answers the plan with `deletedAt` and `purgeAt`. Repeating the call
-   * answers the same body. 404 for a plan the user doesn't own.
+   * answers the same body. 404 for a plan the user doesn't own. 429 over the
+   * rate limit, which it shares with restore.
    */
   @Delete(':planId')
   @UseGuards(ThrottlerGuard)
   @Throttle(PLAN_DELETE_RESTORE_THROTTLE)
+  @HourlyThrottle(PLAN_DELETE_RESTORE_GROUP, PLAN_DELETE_RESTORE_HOURLY_LIMIT)
   remove(@Param('planId', ParseUUIDPipe) planId: string) {
     return this.plansService.remove(planId);
   }
@@ -123,14 +137,16 @@ export class PlansController {
    * Restore a deleted plan while its recovery window is open. Owner only.
    * POST /plans/:planId/restore
    *
-   * Answers the live plan. 403 quota_exceeded (feature 'family_profiles')
-   * when there is no free plan slot, 409 when it is a self plan and the
-   * account has another one, and 404 once the plan is gone for good.
+   * Answers the live plan. 403 with code QUOTA_EXCEEDED (feature
+   * 'family_profiles') when there is no free plan slot, 409 when it is a
+   * self plan and the account has another one, and 404 once the plan is gone
+   * for good. 429 over the rate limit, which it shares with delete.
    */
   @Post(':planId/restore')
   @HttpCode(HttpStatus.OK)
   @UseGuards(ThrottlerGuard)
   @Throttle(PLAN_DELETE_RESTORE_THROTTLE)
+  @HourlyThrottle(PLAN_DELETE_RESTORE_GROUP, PLAN_DELETE_RESTORE_HOURLY_LIMIT)
   restore(@Param('planId', ParseUUIDPipe) planId: string) {
     return this.plansService.restore(planId);
   }

@@ -6,6 +6,7 @@ import { PlanAccessGuard } from '../plan-access/plan-access.guard';
 import { CreatePlanDto } from './dto/create-plan.dto';
 import { UpdatePlanDto } from './dto/update-plan.dto';
 import {
+  PLAN_DELETE_RESTORE_HOURLY_LIMIT,
   PLAN_DELETE_RESTORE_THROTTLE,
   PlansController,
 } from './plans.controller';
@@ -177,9 +178,11 @@ describe('PlansController', () => {
       expect(PLAN_DELETE_RESTORE_THROTTLE.short.limit).toBe(
         MAX_PLANS_PER_ACCOUNT,
       );
-      expect(PLAN_DELETE_RESTORE_THROTTLE.medium.limit).toBeGreaterThan(
-        PLAN_DELETE_RESTORE_THROTTLE.short.limit,
-      );
+    });
+
+    it('lets every plan be deleted and restored within the hour, and no more', () => {
+      // The limit in force is checked over HTTP in throttler-wiring.spec.ts.
+      expect(PLAN_DELETE_RESTORE_HOURLY_LIMIT).toBe(2 * MAX_PLANS_PER_ACCOUNT);
     });
 
     it("declares 'deleted' and 'me' before the ':planId' routes", () => {

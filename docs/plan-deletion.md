@@ -41,7 +41,12 @@ A "day" is exactly 24 hours. The window is measured by the database clock (`cloc
 - Item, file and storage limits are **not** checked. Everything in the plan comes back, even if the account is then over a limit; the limits apply to the next thing the user adds.
 - Restoring a plan that isn't deleted answers the plan and sends no emails.
 
-**Rate limit:** delete and restore share one limit (`PLAN_DELETE_RESTORE_THROTTLE` in `plans.controller.ts`), sized from the most plans an account can own, so deleting or restoring every plan in one pass fits.
+**Rate limit** (`plans.controller.ts`), per signed-in user, answering `429` when over:
+
+- **Burst**, each route on its own (`PLAN_DELETE_RESTORE_THROTTLE`): as many calls per 10 seconds as an account can own plans (5). Deleting every plan in one pass is never refused.
+- **Per hour**, delete and restore counted together (`PLAN_DELETE_RESTORE_HOURLY_LIMIT`): 10 calls, enough to delete every plan and restore them all. The 11th call in an hour is refused, and so is every delete and restore for the hour after it. This is what bounds a loop of delete and restore, and so the emails a contact can get from one: at most 10 an hour.
+- A repeated call that changes nothing still counts.
+- The counts are kept in the API process's memory. A deploy starts them over, and they would not be shared between instances.
 
 ---
 
