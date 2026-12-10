@@ -50,6 +50,14 @@ describe('plan name fields', () => {
       ['Awww. Grandma', 'a word that ends in "www."'],
       ['J.R.R. Tolkien', 'initials'],
       ['St. John', 'an abbreviation'],
+      ['Dr.Coleman', 'a title joined to a surname that starts like a domain'],
+      ['N.Comăneci', 'an initial joined to a surname with an accent'],
+      ['M.Ruíz', 'an initial joined to a short surname'],
+      ['T.Ly', 'a surname that is also a domain ending'],
+      ['J.Co', 'another surname that is also a domain ending'],
+      ['Mom @ home', 'an at sign between words'],
+      ['Mom/Dad', 'a slash'],
+      ['♥', 'a symbol alone'],
     ])('accepts %s (%s) in every name field', (value) => {
       for (const field of NAME_FIELDS) {
         expect(
@@ -87,6 +95,7 @@ describe('plan name fields', () => {
   describe('rejected values', () => {
     const INVISIBLE = "Names can't contain line breaks or invisible characters";
     const LINK = "Names can't contain a web address";
+    const VISIBLE = 'Names need at least one visible character';
 
     it.each([
       ['Linda\nYour account is locked', 'a line break', INVISIBLE],
@@ -101,6 +110,14 @@ describe('plan name fields', () => {
       ['Lin\u{e0001}da', 'a language tag', INVISIBLE],
       ['Lin\u2060da', 'a word joiner', INVISIBLE],
       ['Lin\ufeffda', 'a byte order mark inside the value', INVISIBLE],
+      ['Lin\u{e0041}da', 'a tag character outside a flag', INVISIBLE],
+      ['evil\u{e0020}.com', 'a tag character inside a domain', INVISIBLE],
+      ['🏴\u{e0067}\u{e0062}', 'a flag with no closing tag', INVISIBLE],
+      ['\u3164', 'a Hangul filler, which renders as blank', INVISIBLE],
+      ['Linda\u2800', 'a blank Braille pattern', INVISIBLE],
+      ['\u200d', 'a joiner alone', VISIBLE],
+      ['\u200c\u200c', 'joiners alone', VISIBLE],
+      ['\ufe0f', 'a variation selector alone', VISIBLE],
       ['https://evil.example', 'an https link', LINK],
       ['see HTTP://evil.example', 'an uppercase scheme', LINK],
       ['ftp://files', 'another scheme', LINK],
@@ -113,6 +130,14 @@ describe('plan name fields', () => {
       ['http:evil.example', 'a scheme without slashes', LINK],
       ['w\u200dww.evil.example', 'a www host split by a joiner', LINK],
       ['evil\u200c.com', 'a bare domain split by a joiner', LINK],
+      ['evil.com1', 'a bare domain followed by a digit', LINK],
+      ['evil.com_x', 'a bare domain followed by an underscore', LINK],
+      ['evil\uff0ecom', 'a domain written with a full-width period', LINK],
+      ['evil.example/login', 'a host with a path', LINK],
+      ['1.2.3.4/x', 'an address with a path', LINK],
+      ['sam@evil.example', 'an email address', LINK],
+      ['tel:+15550100', 'a phone link', LINK],
+      ['javascript:alert(1)', 'a script link', LINK],
     ])('rejects %j (%s) in every name field', (value, _label, message) => {
       for (const field of NAME_FIELDS) {
         expect(
@@ -130,7 +155,19 @@ describe('plan name fields', () => {
           planType: 'self',
           nickname: 'My plan\nwww.evil.example',
         }),
-      ).toEqual([INVISIBLE, LINK]);
+      ).toEqual([INVISIBLE]);
+      expect(
+        messagesFor(createPlanSchema, {
+          planType: 'self',
+          nickname: 'www.evil.example',
+        }),
+      ).toEqual([LINK]);
+    });
+
+    it('counts length after spaces are collapsed', () => {
+      const spaced = `A${' '.repeat(70)}B`;
+
+      expect(displayNameSchema(40).parse(spaced)).toBe('A B');
     });
 
     it('still rejects blank and overlong names', () => {

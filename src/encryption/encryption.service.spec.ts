@@ -525,21 +525,21 @@ describe('EncryptionService', () => {
      * @param plan the plan row found, or null when the user doesn't own it
      * @param planHasDek whether the plan already has a DEK copy
      * @param newestKeyVersion the user's highest key version; null for none
+     * @param sameKeyVersion the version of this device's key when it is
+     *   already registered; null when it isn't
      */
     const txForSetup = ({
       plan = { id: 'plan-123', e2eeEnabled: false },
       planHasDek = false,
       newestKeyVersion = null,
+      sameKeyVersion = null,
     }: {
       plan?: { id: string; e2eeEnabled: boolean } | null;
       planHasDek?: boolean;
       newestKeyVersion?: number | null;
+      sameKeyVersion?: number | null;
     }) => {
-      const keyValues = jest.fn().mockReturnValue({
-        returning: jest
-          .fn()
-          .mockResolvedValue([{ keyVersion: (newestKeyVersion ?? 0) + 1 }]),
-      });
+      const keyValues = jest.fn().mockResolvedValue(undefined);
       const dekValues = jest.fn().mockReturnValue({
         returning: jest.fn().mockResolvedValue([{ id: 'dek-1' }]),
       });
@@ -549,12 +549,18 @@ describe('EncryptionService', () => {
         keyValues,
         dekValues,
         // Select 1: the plan. Select 2: a DEK copy for the plan.
-        // Select 3: the newest key version.
+        // Select 3: this device's key, if already registered.
+        // Select 4: the newest key version (skipped when select 3 finds one).
         select: jest
           .fn()
           .mockReturnValueOnce(mockSelectRows(plan ? [plan] : []))
           .mockReturnValueOnce(
             mockSelectRows(planHasDek ? [{ id: 'dek-0' }] : []),
+          )
+          .mockReturnValueOnce(
+            mockSelectRows(
+              sameKeyVersion === null ? [] : [{ keyVersion: sameKeyVersion }],
+            ),
           )
           .mockReturnValueOnce(
             mockSelectRows(
@@ -628,6 +634,21 @@ describe('EncryptionService', () => {
       expect(tx.keyValues).toHaveBeenCalledWith(
         expect.objectContaining({ keyVersion: 2 }),
       );
+      expect(tx.dekValues).toHaveBeenCalledWith(
+        expect.objectContaining({ keyVersion: 2 }),
+      );
+    });
+
+    it("keeps the key's version when this device's key is already registered", async () => {
+      const tx = txForSetup({ newestKeyVersion: 3, sameKeyVersion: 2 });
+      // Only the DEK copy is inserted.
+      tx.insert = jest.fn().mockReturnValueOnce({ values: tx.dekValues });
+      mockDbService.rls.mockImplementation(async (cb) => cb(tx));
+
+      const result = await service.setupEncryption(dto);
+
+      expect(result).toEqual({ keyVersion: 2, dekId: 'dek-1' });
+      expect(tx.keyValues).not.toHaveBeenCalled();
       expect(tx.dekValues).toHaveBeenCalledWith(
         expect.objectContaining({ keyVersion: 2 }),
       );

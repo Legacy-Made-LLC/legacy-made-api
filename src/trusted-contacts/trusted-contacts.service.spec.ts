@@ -299,12 +299,29 @@ describe('TrustedContactsService', () => {
         expect(endedBeforeEmail).toBe(true);
       });
 
-      it('should send nothing when the transaction fails', async () => {
+      it('should send nothing when the transaction fails to commit', async () => {
         setupCreateMock();
-        const rolledBack = new Error('insert failed');
-        mockDbService.rls.mockRejectedValueOnce(rolledBack);
+        const rolledBack = new Error('commit failed');
+        // The work runs to its end, then the transaction is rolled back.
+        const runTransaction = mockDbService.rls.getMockImplementation();
+        mockDbService.rls.mockImplementationOnce(async (work: unknown) => {
+          await runTransaction?.(work);
+          throw rolledBack;
+        });
 
         await expect(service.create('plan-1', dto)).rejects.toBe(rolledBack);
+
+        expect(createTx.insert).toHaveBeenCalled();
+        expect(mockEmailService.sendInvitation).not.toHaveBeenCalled();
+      });
+
+      it('should keep the invitation when its link cannot be made', async () => {
+        setupCreateMock();
+        mockInvitationTokenService.generateToken.mockImplementationOnce(() => {
+          throw new Error('signing failed');
+        });
+
+        await expect(service.create('plan-1', dto)).resolves.toBeDefined();
 
         expect(mockEmailService.sendInvitation).not.toHaveBeenCalled();
       });

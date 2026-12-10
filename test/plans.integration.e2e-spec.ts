@@ -50,11 +50,13 @@ import { PushNotificationsService } from '../src/push-notifications/push-notific
 import {
   encryptedDeks,
   entries,
+  messages,
   plans,
   subscriptions,
   trustedContacts,
   userKeys,
   users,
+  wishes,
 } from '../src/schema';
 import { createTrustedContactSchema } from '../src/trusted-contacts/dto/create-trusted-contact.dto';
 import { InvitationTokenService } from '../src/trusted-contacts/invitation-token.service';
@@ -130,6 +132,7 @@ describeIfEnv('Multi-plan integration', () => {
   let ownerPool: Pool;
   let owner: ReturnType<typeof drizzle>;
   let cls: MutableCls;
+  let appDb: DbService;
   let entitlements: EntitlementsService;
   let entitlementsGuard: EntitlementsGuard;
   let plansService: PlansService;
@@ -198,6 +201,22 @@ describeIfEnv('Multi-plan integration', () => {
         })),
       ),
     );
+  }
+
+  /** Give a plan `count` wishes and `count` legacy messages. */
+  async function seedWishesAndMessages(
+    planId: string,
+    count: number,
+  ): Promise<void> {
+    const rows = Array.from({ length: count }, (_, i) => ({
+      planId,
+      taskKey: 'test.task',
+      title: `Item ${i}`,
+    }));
+    await asOwner(async (tx) => {
+      await tx.insert(wishes).values(rows);
+      await tx.insert(messages).values(rows);
+    });
   }
 
   /** Give a plan `count` entries. */
@@ -341,6 +360,7 @@ describeIfEnv('Multi-plan integration', () => {
     cls = new MutableCls();
     const apiCls = cls as unknown as ApiClsService;
     const db = new DbService(fakeConfig(appRoleUrl(DB_URL!)), apiCls);
+    appDb = db;
     entitlements = new EntitlementsService(db, apiCls);
     entitlementsGuard = new EntitlementsGuard(new Reflector(), entitlements);
     plansService = new PlansService(db, apiCls, entitlements);
@@ -668,14 +688,19 @@ describeIfEnv('Multi-plan integration', () => {
       const sharedPlan = await createFor('Linda');
       await seedEntries(ownPlan.id, 7);
       await seedEntries(sharedPlan.id, 1);
+      await seedWishesAndMessages(ownPlan.id, 4);
+      await seedWishesAndMessages(sharedPlan.id, 2);
 
-      const entriesUsage = async () =>
-        (await entitlements.getEntitlementInfo(sharedPlan.id)).quotas.find(
-          (quota) => quota.feature === 'entries',
+      const usageOf = async (feature: string, planId?: string) =>
+        (await entitlements.getEntitlementInfo(planId)).quotas.find(
+          (quota) => quota.feature === feature,
         )?.current;
+      const entriesUsage = () => usageOf('entries', sharedPlan.id);
 
       // The owner sees the account's total.
       expect(await entriesUsage()).toBe(8);
+      expect(await usageOf('wishes', sharedPlan.id)).toBe(6);
+      expect(await usageOf('legacy_messages', sharedPlan.id)).toBe(6);
       expect(
         (await entitlements.getQuotaStatus('entries', sharedPlan.id)).current,
       ).toBe(8);
@@ -685,9 +710,15 @@ describeIfEnv('Multi-plan integration', () => {
       cls.set('planOwnerId', 'plan_test_usage_owner');
 
       expect(await entriesUsage()).toBe(1);
+      expect(await usageOf('wishes', sharedPlan.id)).toBe(2);
+      expect(await usageOf('legacy_messages', sharedPlan.id)).toBe(2);
       expect(
         (await entitlements.getQuotaStatus('entries', sharedPlan.id)).current,
       ).toBe(1);
+
+      // With no plan in the request, none of the owner's plans is counted.
+      expect(await usageOf('entries')).toBe(0);
+      expect(await usageOf('trusted_contacts')).toBe(0);
     });
 
     it("shows a trusted contact a full account as full, without the owner's total", async () => {
@@ -716,6 +747,38 @@ describeIfEnv('Multi-plan integration', () => {
         sharedPlan.id,
       );
       expect(status).toMatchObject({ limit: 5, current: 5, remaining: 0 });
+
+      // A refused request says "full" too, not the account's 8.
+      const refusal = await expectQuotaRefusal(
+        entitlements.checkGuardEntitlements({
+          quota: 'entries',
+          planId: sharedPlan.id,
+        }),
+        'entries',
+      );
+      expect(refusal).toMatchObject({ limit: 5, current: 5 });
+
+      // Nor does a refused upload say how much storage the account has left.
+      const tooLarge = await appDb.rls((tx) =>
+        entitlements.canUploadFileSizeInTx(tx, 600 * 1024 * 1024),
+      );
+      expect(tooLarge).toMatchObject({
+        allowed: false,
+        message:
+          "This file is larger than the storage this plan's owner has left.",
+        details: { limit: 500, current: 500 },
+      });
+
+      // The owner still gets the real number.
+      actAs('plan_test_full_owner');
+      const ownRefusal = await expectQuotaRefusal(
+        entitlements.checkGuardEntitlements({
+          quota: 'entries',
+          planId: sharedPlan.id,
+        }),
+        'entries',
+      );
+      expect(ownRefusal).toMatchObject({ limit: 5, current: 8 });
     });
 
     it('reports plans beyond the first as family_profiles usage', async () => {
@@ -1064,6 +1127,30 @@ describeIfEnv('Multi-plan integration', () => {
           encryptedDek: 'wrapped-again',
         }),
       ).rejects.toBeInstanceOf(ConflictException);
+    });
+
+    it("keeps a device's key when it sets up the plan it got after its key", async () => {
+      await seedUser('plan_test_first_key_same_device');
+      actAs('plan_test_first_key_same_device');
+      const phone = deviceKey('phone');
+      await encryptionService.registerPublicKey(phone);
+
+      const plan = await plansService.getOrCreate();
+      const setup = await encryptionService.setupEncryption({
+        planId: plan.id,
+        publicKey: phone.publicKey,
+        encryptedDek: 'wrapped-for-key-1',
+      });
+
+      // No second key row for the same device.
+      expect(setup.keyVersion).toBe(1);
+      const keys = await asOwner((tx) =>
+        tx
+          .select({ keyVersion: userKeys.keyVersion })
+          .from(userKeys)
+          .where(eq(userKeys.userId, 'plan_test_first_key_same_device')),
+      );
+      expect(keys).toEqual([{ keyVersion: 1 }]);
     });
 
     it('gives keys added at once to an account with keys different versions', async () => {

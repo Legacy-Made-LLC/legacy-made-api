@@ -77,10 +77,11 @@ export class EncryptionService {
    *
    * Allowed while the plan has no DEK copy and isn't marked encrypted:
    * - an account with no keys gets key version 1
-   * - an account that has keys but a plan with no DEK gets the next version.
-   *   That happens when the first key was registered without a plan (see
-   *   registerPublicKey) and the plan is then set up from a device that
-   *   doesn't hold that key.
+   * - an account that has keys but a plan with no DEK: the first key was
+   *   registered without a plan (see registerPublicKey).
+   *   - Set up from the device that holds that key: the key keeps its
+   *     version and only the DEK copy is added.
+   *   - Set up from another device: that device's key gets the next version.
    *
    * @throws ConflictException when the plan is already set up: the device
    *   needs recovery or linking, not a second DEK
@@ -116,18 +117,33 @@ export class EncryptionService {
         );
       }
 
-      const keyVersion = (await this.maxKeyVersionInTx(tx, userId)) + 1;
+      // A device whose key is already registered doesn't get a second row.
+      const [registeredKey] = await tx
+        .select({ keyVersion: userKeys.keyVersion })
+        .from(userKeys)
+        .where(
+          and(
+            eq(userKeys.userId, userId),
+            eq(userKeys.publicKey, dto.publicKey),
+            eq(userKeys.keyType, 'device'),
+            eq(userKeys.isActive, true),
+          ),
+        )
+        .limit(1);
 
-      const [key] = await tx
-        .insert(userKeys)
-        .values({
+      const keyVersion =
+        registeredKey?.keyVersion ??
+        (await this.maxKeyVersionInTx(tx, userId)) + 1;
+
+      if (!registeredKey) {
+        await tx.insert(userKeys).values({
           userId,
           publicKey: dto.publicKey,
           keyVersion,
           keyType: 'device',
           deviceLabel: dto.deviceLabel,
-        })
-        .returning();
+        });
+      }
 
       const [dek] = await tx
         .insert(encryptedDeks)
@@ -141,7 +157,7 @@ export class EncryptionService {
         })
         .returning();
 
-      return { keyVersion: key.keyVersion, dekId: dek.id };
+      return { keyVersion, dekId: dek.id };
     });
   }
 

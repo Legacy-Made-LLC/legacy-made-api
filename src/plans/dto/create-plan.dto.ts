@@ -2,67 +2,125 @@ import { z } from 'zod';
 import { PLAN_RELATIONSHIPS } from '../plans.constants';
 
 /**
+ * The flags of England, Scotland and Wales: the black flag emoji, a run of
+ * tag characters (U+E0020 to U+E007E) and the cancel tag (U+E007F). Tag
+ * characters are invisible, so they are allowed only in this shape.
+ */
+const FLAG_TAG_SEQUENCE = /\u{1F3F4}[\u{E0020}-\u{E007E}]+\u{E007F}/gu;
+
+/**
  * Characters a name can't contain:
  * - control characters (Cc): line breaks, tabs, NUL, escape
  * - the line and paragraph separators (U+2028, U+2029)
  * - format characters (Cf) that hide or reorder text: zero-width space, bidi
- *   marks and overrides, word joiner, byte order mark
+ *   marks and overrides, word joiner, byte order mark, tag characters outside
+ *   a flag
+ * - letters and symbols that render as blank: the Hangul fillers and the
+ *   blank Braille pattern
  *
- * Three kinds of format character are allowed, because real names and emoji
- * need them:
- * - zero-width non-joiner and joiner (U+200C, U+200D): Persian and Indic
- *   names, and joined emoji such as a family or a flag
- * - tag characters (U+E0020 to U+E007F): the flags of England, Scotland and
- *   Wales
+ * Allowed format characters: the zero-width non-joiner and joiner (U+200C,
+ * U+200D), which Persian and Indic names and joined emoji need.
  */
 const FORBIDDEN_NAME_CHARACTER =
-  /[\p{Cc}\u2028\u2029]|(?![\u200C\u200D\u{E0020}-\u{E007F}])\p{Cf}/u;
+  /[\p{Cc}\u2028\u2029\u115F\u1160\u3164\uFFA0\u2800]|(?![\u200C\u200D])\p{Cf}/u;
 
-/** The joiners allowed in names. Removed before looking for a link. */
-const ALLOWED_JOINERS = /[\u200C\u200D]/g;
+/** A name needs something to look at: a letter, number, symbol or mark. */
+const VISIBLE_CHARACTER = /[\p{L}\p{N}\p{S}\p{P}]/u;
+
+/** Invisible characters allowed in names. Removed before looking for a link. */
+const INVISIBLE_ALLOWED = /[\u200C\u200D\u{E0020}-\u{E007F}]/gu;
 
 /**
- * Signs of a link, in any letter case:
- * - a URL scheme: "://", or "http:", "https:", "mailto:", "ftp:"
+ * Signs of a link, in any letter case. Mail apps turn most of these into
+ * links without being asked.
+ * - a URL scheme: "://", or "http:", "mailto:", "tel:" and the like
  * - a host that starts with "www."
- * - a bare domain with a common ending: "example.com", "bit.ly/x". Mail
- *   apps turn these into links without a scheme.
+ * - an email address: "sam@example.org"
+ * - a host with a path: "example.dev/login", "1.2.3.4/x"
+ * - a bare domain with a common ending: "example.com"
  *
- * "Awww." and "St. John" are not links: "www" must start a word, and a
- * domain ending must follow its period directly.
+ * Not links: "Awww. Grandma", "St. John", "J.R.R. Tolkien", "Dr.Coleman",
+ * "N.Comăneci" (a domain ending must not run on into more letters) and
+ * "T.Ly" (endings that are also surnames, such as "ly", "co" and "ai", are
+ * left out).
+ *
+ * This lowers the odds of a link in an email; it can't rule every form out.
  */
-const LINK_MARKER =
-  /:\/\/|\b(?:https?|mailto|ftp):|\bwww\.|[\p{L}\p{N}]\.(?:com|net|org|io|co|ly|me|app|info|biz|xyz|link|site|online|top|ru|cn)\b/iu;
+const LINK_PARTS = [
+  /:\/\//,
+  /\b(?:https?|mailto|ftp|tel|sms|javascript|data|file):/,
+  /\bwww\./,
+  /[^\s@]@[^\s@]+\.[^\s@]/,
+  /[\p{L}\p{N}]\.[\p{L}\p{N}-]+\/\S/u,
+  /[\p{L}\p{N}]\.(?:com|net|org|info|biz|xyz|app|link|site|online|io|shop)(?!\p{L})/u,
+];
+const LINK_MARKER = new RegExp(
+  LINK_PARTS.map((part) => part.source).join('|'),
+  'iu',
+);
+
+/**
+ * True when a name contains a character from FORBIDDEN_NAME_CHARACTER.
+ *
+ * @param value - the trimmed name, before spaces are collapsed
+ */
+export function hasForbiddenNameCharacter(value: string): boolean {
+  return FORBIDDEN_NAME_CHARACTER.test(
+    value.replace(FLAG_TAG_SEQUENCE, '\u{1F3F4}'),
+  );
+}
+
+/**
+ * True when a name reads as a link (LINK_MARKER).
+ *
+ * Checked on a plain form of the name, so look-alikes don't slip through:
+ * compatibility characters folded (a full-width period becomes "."), and
+ * the allowed invisible characters removed.
+ */
+export function looksLikeLink(value: string): boolean {
+  return LINK_MARKER.test(
+    value.normalize('NFKC').replace(INVISIBLE_ALLOWED, ''),
+  );
+}
 
 /**
  * A name the owner types: a person's name or a plan's nickname. These are
  * printed in emails and push notifications to other people, so they must stay
  * one line of visible text that isn't a link.
  *
- * - Trimmed, 1 to `maxLength` characters (UTF-16 units, so an emoji counts
- *   as two or more).
- * - None of the characters in FORBIDDEN_NAME_CHARACTER.
- * - Nothing that reads as a link (LINK_MARKER).
- * - Runs of spaces inside the name are stored as one space.
- * - Everything else is allowed: apostrophes, hyphens, periods, digits, "&",
- *   emoji, any script.
+ * Steps:
+ * 1. Trim, and refuse the characters in FORBIDDEN_NAME_CHARACTER.
+ * 2. Store runs of spaces inside the name as one space.
+ * 3. Check the result: 1 to `maxLength` characters (UTF-16 units, so an
+ *    emoji counts as two or more), at least one visible character, and
+ *    nothing that reads as a link.
  *
- * @param maxLength - longest value accepted, counted after trimming
+ * Everything else is allowed: apostrophes, hyphens, periods, digits, "&",
+ * emoji, any script.
+ *
+ * @param maxLength - longest value accepted, counted after steps 1 and 2
  * @returns the schema for one name field
  */
 export function displayNameSchema(maxLength: number) {
   return z
     .string()
     .trim()
-    .min(1)
-    .max(maxLength)
-    .refine((value) => !FORBIDDEN_NAME_CHARACTER.test(value), {
+    .refine((value) => !hasForbiddenNameCharacter(value), {
       error: "Names can't contain line breaks or invisible characters",
     })
-    .refine((value) => !LINK_MARKER.test(value.replace(ALLOWED_JOINERS, '')), {
-      error: "Names can't contain a web address",
-    })
-    .transform((value) => value.replace(/\s+/g, ' '));
+    .transform((value) => value.replace(/\s+/g, ' '))
+    .pipe(
+      z
+        .string()
+        .min(1)
+        .max(maxLength)
+        .refine((value) => VISIBLE_CHARACTER.test(value), {
+          error: 'Names need at least one visible character',
+        })
+        .refine((value) => !looksLikeLink(value), {
+          error: "Names can't contain a web address",
+        }),
+    );
 }
 
 /** Optional name the owner gives a plan ("Mom's Wishes"). */

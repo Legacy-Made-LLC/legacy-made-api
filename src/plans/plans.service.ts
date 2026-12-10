@@ -101,9 +101,8 @@ export class PlansService {
    *   each of them, so the plan starts with a copy for every one of those
    *   devices.
    * - A user with no active device key sends none. The plan is created without
-   *   a key and the client sets one up afterwards: POST /encryption/setup for
-   *   an account with no keys at all, otherwise POST /encryption/keys for this
-   *   device and then POST /encryption/deks.
+   *   a key and the client sets one up afterwards with POST /encryption/setup,
+   *   which works while the plan has no DEK copy.
    *
    * @throws ConflictException when a second self plan is requested
    * @throws EntitlementException when the plan limit is reached
@@ -298,9 +297,7 @@ export class PlansService {
    * Check the DEK copies sent with a new plan against the user's device keys.
    *
    * - No active device key: no copies may be sent, because there is no key
-   *   for them to match. The error says what to do next, which depends on
-   *   whether the account has any key at all (POST /encryption/setup answers
-   *   409 once it does).
+   *   for them to match. The error says what to do next.
    * - Otherwise: exactly one copy for each active device key.
    *
    * @param deks - the copies sent with the request; an empty array is the

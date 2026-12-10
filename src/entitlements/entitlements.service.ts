@@ -186,11 +186,31 @@ export class EntitlementsService {
         feature,
         tier,
         limit,
-        current,
+        current: this.usageToDisclose(feature, current, limit),
         upgradeRequired: true,
         suggestedTier,
       },
     };
+  }
+
+  /**
+   * The usage figure a refusal may carry.
+   * - The owner gets the real count.
+   * - A trusted contact gets the limit for an account-wide quota: "full",
+   *   not how much the owner's other plans hold.
+   *
+   * @param current - the account's real usage
+   * @param limit - the tier's limit for the quota
+   * @returns the figure to put in the refusal's details
+   */
+  private usageToDisclose(
+    feature: QuotaFeature,
+    current: number,
+    limit: number,
+  ): number {
+    return this.isCheckingPlanOwner() && ACCOUNT_WIDE_QUOTAS.has(feature)
+      ? limit
+      : current;
   }
 
   /**
@@ -255,17 +275,15 @@ export class EntitlementsService {
       return this.countUsageInTx(tx, userId, feature, planId);
     }
     if (feature === 'family_profiles') return 0;
-    if (!planId || !ACCOUNT_WIDE_QUOTAS.has(feature)) {
-      return this.countUsageInTx(tx, userId, feature, planId);
+    if (!ACCOUNT_WIDE_QUOTAS.has(feature)) {
+      // No plan in the request: none of the owner's plans is this contact's
+      // to count. No route asks this way today.
+      return planId ? this.countUsageInTx(tx, userId, feature, planId) : 0;
     }
 
-    const planUsage = await this.countUsageInTx(
-      tx,
-      userId,
-      feature,
-      planId,
-      'plan',
-    );
+    const planUsage = planId
+      ? await this.countUsageInTx(tx, userId, feature, planId, 'plan')
+      : 0;
     if (limit === -1) return planUsage;
 
     const accountUsage = await this.countUsageInTx(tx, userId, feature, planId);
@@ -1058,12 +1076,15 @@ export class EntitlementsService {
     return {
       allowed: false,
       reason: 'quota_exceeded',
-      message: `This file would exceed your storage limit. You have ${Math.max(0, limitMb - currentMb)} MB remaining of ${limitMb} MB.`,
+      // A trusted contact isn't told how much the owner's account holds.
+      message: this.isCheckingPlanOwner()
+        ? "This file is larger than the storage this plan's owner has left."
+        : `This file would exceed your storage limit. You have ${Math.max(0, limitMb - currentMb)} MB remaining of ${limitMb} MB.`,
       details: {
         feature: 'storage_mb',
         tier,
         limit: limitMb,
-        current: currentMb,
+        current: this.usageToDisclose('storage_mb', currentMb, limitMb),
         requested: fileSizeMb,
         upgradeRequired: true,
         suggestedTier,
