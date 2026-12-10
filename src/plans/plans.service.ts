@@ -862,12 +862,13 @@ export class PlansService {
     planId: string,
     sendRound: () => Promise<void>,
   ): void {
-    // The plan's earlier round, if one is still going out. It never rejects:
-    // every round ends in the catch below.
+    // The plan's earlier round, if one is still going out. Every round ends
+    // in the catch below, so it shouldn't reject; this round starts either
+    // way.
     const earlierRound =
       this.lastNoticeRoundByPlan.get(planId) ?? Promise.resolve();
     const round = earlierRound
-      .then(sendRound)
+      .then(sendRound, sendRound)
       .catch((error: unknown) => {
         // Not expected (a round logs its own failed emails), but a rejection
         // nobody handles would otherwise go unreported.

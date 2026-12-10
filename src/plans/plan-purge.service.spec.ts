@@ -204,7 +204,9 @@ describe('PlanPurgeService', () => {
         mockTx.queueSelects([]);
       }
     }
-    // Second transaction: the claim, then the escrow key copy.
+    // Second transaction: the owner's row lock, the claim, then the escrow
+    // key copy.
+    mockTx.queueSelects([{ id: OWNER_ID }]);
     mockTx.queueSelects([{ id: PLAN_ID, userId: OWNER_ID }]);
     mockTx.queueSelects(escrowCopies);
   };
@@ -339,18 +341,21 @@ describe('PlanPurgeService', () => {
 
       await service.purgePlan(PLAN_ID);
 
-      // Two locks, both skipping a held row: the due check, then the claim.
+      // Three locks. The due check and the claim skip a held row; between
+      // them the owner's row is locked, and that one waits.
       expect(mockTx.forLock.mock.calls).toEqual([
         ['update', { skipLocked: true }],
+        ['no key update'],
         ['update', { skipLocked: true }],
       ]);
-      // Selects: due check, attached files, then the claim.
-      expect(mockTx.selectedTables.slice(0, 3)).toEqual([
+      // Selects: due check, attached files, the owner's row, then the claim.
+      expect(mockTx.selectedTables.slice(0, 4)).toEqual([
         'plans',
         'files',
+        'users',
         'plans',
       ]);
-      const claim = dialect.sqlToQuery(mockTx.selectWheres[2]);
+      const claim = dialect.sqlToQuery(mockTx.selectWheres[3]);
       expect(claim.sql).toContain('"plans"."id" = $1');
       expect(claim.sql).toContain('"plans"."deleted_at" IS NOT NULL');
       expect(claim.sql).toContain(WINDOW_ENDED_SQL);
@@ -360,13 +365,32 @@ describe('PlanPurgeService', () => {
       ]);
     });
 
+    it('locks the owner’s row before the plan’s, the order an account delete takes them in', async () => {
+      queuePurgeSelects();
+      setOldestPlan(PLAN_ID);
+
+      await service.purgePlan(PLAN_ID);
+
+      // The owner is found through the plan, in the same statement.
+      const ownerLock = dialect.sqlToQuery(mockTx.selectWheres[2]);
+      expect(ownerLock.sql).toBe(
+        '"users"."id" = (select "plans"."user_id" from "plans" where "plans"."id" = $1)',
+      );
+      expect(ownerLock.params).toEqual([PLAN_ID]);
+      // The user row was updated only after both locks were asked for.
+      expect(mockTx.forLock.mock.invocationCallOrder[2]).toBeLessThan(
+        mockTx.updateSet.mock.invocationCallOrder[0],
+      );
+    });
+
     it('skips a plan whose row it could not claim, and changes no row', async () => {
-      // Due, with one file; then no row at the claim: another instance
-      // holds it or already removed it.
+      // Due, with one file; then the owner's row; then no row at the claim:
+      // another instance holds it or already removed it.
       mockTx.queueSelects(
         [{ id: PLAN_ID }],
         [{ id: 'file-1', storageKey: 'entries/entry-1/file-1' }],
         [],
+        [{ id: OWNER_ID }],
         [],
       );
 

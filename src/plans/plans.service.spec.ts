@@ -1345,6 +1345,19 @@ describe('PlansService', () => {
         errorLog.mockRestore();
       });
 
+      it('should keep no record of a plan’s rounds once they are sent', async () => {
+        queueSuccessfulRestore();
+
+        await service.restore(deletedDependentPlan.id);
+        // While the round is going out, the next one for the plan would
+        // wait for it.
+        expect(service['lastNoticeRoundByPlan'].size).toBe(1);
+        await service.whenNoticesSent();
+
+        expect(service['lastNoticeRoundByPlan'].size).toBe(0);
+        expect(service['noticeRounds'].size).toBe(0);
+      });
+
       it('should check the plan limit in the same transaction', async () => {
         queueSuccessfulRestore();
 

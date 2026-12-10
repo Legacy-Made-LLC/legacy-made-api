@@ -3250,6 +3250,58 @@ describeIfEnv('Plan deletion integration', () => {
       expect(await census(contents)).toEqual(NOTHING_LEFT);
     });
 
+    it('and an account delete at the same moment both finish', async () => {
+      const ownerId = await seedUser('owner');
+      // The account's oldest plan, so the purge also updates the user row.
+      const contents = await fillPlan(await seedPlan(ownerId), ownerId);
+      await deleteAndExpire(ownerId, contents.planId);
+
+      // Hold the purge where it has claimed the plan and is about to update
+      // the user row.
+      const originalPlan = jest.requireActual<
+        typeof import('../src/plans/original-plan')
+      >('../src/plans/original-plan');
+      const realRead = originalPlan.readOriginalPlanStateInTx;
+      let markClaimed!: () => void;
+      const claimed = new Promise<void>((resolve) => {
+        markClaimed = resolve;
+      });
+      let letPurgeGoOn!: () => void;
+      const mayGoOn = new Promise<void>((resolve) => {
+        letPurgeGoOn = resolve;
+      });
+      const oldestPlanRead = jest
+        .spyOn(originalPlan, 'readOriginalPlanStateInTx')
+        .mockImplementation(async (...readArguments) => {
+          markClaimed();
+          await mayGoOn;
+          return realRead(...readArguments);
+        });
+
+      try {
+        const purging = purge.purgePlan(contents.planId);
+        await claimed;
+        // What the Clerk webhook runs when the account is deleted
+        // (UsersService.deleteUser). It cascades to the plan.
+        const deletingUser = asOwner((tx) =>
+          tx.delete(users).where(eq(users.id, ownerId)),
+        );
+        // Long enough for the delete to be waiting on a row the purge holds.
+        await new Promise((resolve) => setTimeout(resolve, 300));
+        letPurgeGoOn();
+
+        // With the plan row locked before the user row, Postgres found a
+        // deadlock here and ended one of the two.
+        await expect(purging).resolves.toBe('purged');
+        await expect(deletingUser).resolves.toBeDefined();
+      } finally {
+        letPurgeGoOn();
+        oldestPlanRead.mockRestore();
+      }
+
+      expect(await census(contents)).toEqual(NOTHING_LEFT);
+    });
+
     it('cannot be raced by a restore when the purge fails halfway either', async () => {
       const ownerId = await seedUser('owner');
       const contents = await fillPlan(await seedPlan(ownerId), ownerId);

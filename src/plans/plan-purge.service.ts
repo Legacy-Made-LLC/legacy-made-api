@@ -33,7 +33,10 @@ export const STORAGE_DELETE_TIMEOUT_MS = 30_000;
 export interface PlanPurgeCounts {
   /** Removed for good. */
   purged: number;
-  /** Left alone: another instance had it, or it was no longer due. */
+  /**
+   * Left alone: another instance had it, it was being restored, or it was
+   * no longer due.
+   */
   skipped: number;
   /** Left for the next run because something failed. */
   failed: number;
@@ -199,7 +202,25 @@ export class PlanPurgeService {
     tx: DrizzleTransaction,
     planId: string,
   ): Promise<'purged' | 'skipped'> {
-    // Step 1: claim the row, checking the window once more. A restore locks
+    // Step 1: lock the owner's row before the plan's.
+    // - Deleting an account locks the user row first, then the plan row
+    //   through the cascade.
+    // - Step 3 may update the user row. With the plan row taken first, the
+    //   two could wait on each other, and Postgres would end one of them.
+    // No row comes back when the plan or its owner is already gone; the
+    // claim below then finds nothing either.
+    await tx
+      .select({ id: users.id })
+      .from(users)
+      .where(
+        eq(
+          users.id,
+          sql`(select ${plans.userId} from ${plans} where ${plans.id} = ${planId})`,
+        ),
+      )
+      .for('no key update');
+
+    // Step 2: claim the row, checking the window once more. A restore locks
     // the same row, and refuses a plan whose window has ended.
     const [plan] = await tx
       .select({ id: plans.id, userId: plans.userId })
@@ -210,7 +231,7 @@ export class PlanPurgeService {
       return 'skipped';
     }
 
-    // Step 2: if this is the account's oldest plan (deleted ones included),
+    // Step 3: if this is the account's oldest plan (deleted ones included),
     // GET /plans/me must keep answering "update the app" after the row is
     // gone. See PlansService.getOrCreate.
     const { oldestPlan } = await readOriginalPlanStateInTx(tx, plan.userId);
@@ -221,7 +242,7 @@ export class PlanPurgeService {
         .where(and(eq(users.id, plan.userId), isNull(users.plansMeRetiredAt)));
     }
 
-    // Step 3: the plan's escrow key copy goes with the plan. Record it the
+    // Step 4: the plan's escrow key copy goes with the plan. Record it the
     // way turning recovery off does (EncryptionService.revokeEscrow), which
     // makes no KMS call either. No email: the owner was told at deletion.
     const [escrowCopy] = await tx
@@ -242,7 +263,7 @@ export class PlanPurgeService {
       });
     }
 
-    // Step 4: the plan row. Foreign keys cascade to its entries, wishes,
+    // Step 5: the plan row. Foreign keys cascade to its entries, wishes,
     // messages, progress, trusted contacts, activity log and key copies,
     // and from entries, wishes and messages to their file rows.
     await tx.delete(plans).where(eq(plans.id, planId));

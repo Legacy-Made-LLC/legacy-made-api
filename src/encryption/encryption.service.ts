@@ -691,8 +691,11 @@ export class EncryptionService {
    *   'recovery', with the owner as recipient. Nothing for contacts.
    * - Only for a key the owner has: `keyVersion` must be one of their active
    *   device keys. A recovery copy carries the key version of the device
-   *   that saved it. This keeps the copies a deleted plan can collect to two
-   *   per active device key.
+   *   that saved it. So each copy added costs a registered key, and key
+   *   registration is rate limited.
+   * - The key is checked without a lock. A key deleted at the same moment
+   *   can leave its copy behind, which a live plan allows too: it takes a
+   *   copy for any key version.
    * - Add only. A copy already stored for that key is never replaced, and
    *   nothing is removed.
    * - Reads still leave a deleted plan's copies out. A stored copy is never
