@@ -3681,11 +3681,12 @@ describeIfEnv('Plan deletion integration', () => {
 
         let adding: Promise<unknown> | undefined;
         try {
-          await restored;
+          // Also ends when the restore itself fails, with its error.
+          await Promise.race([restored, restoring]);
           adding = encryption.storeEncryptedDek(copyForNewDevice(ownerId));
-          // The copy still sees a deleted plan and waits at its insert,
-          // not at a lock of its own on the plan row.
-          await waitForLockWait('insert into "encrypted_deks"');
+          // The copy's live lookup still sees a deleted plan and doesn't
+          // wait. Its second lookup waits for the plan's row.
+          await waitForLockWait('select "id"');
         } finally {
           commitRestore();
           await restoring;
@@ -3723,7 +3724,8 @@ describeIfEnv('Plan deletion integration', () => {
 
         let adding: Promise<string> | undefined;
         try {
-          await removed;
+          // Also ends when the removal itself fails, with its error.
+          await Promise.race([removed, removing]);
           adding = encryption.storeEncryptedDek(copyForNewDevice(ownerId)).then(
             () => 'added',
             (error: unknown) =>
@@ -3731,8 +3733,8 @@ describeIfEnv('Plan deletion integration', () => {
                 ? `${error.getStatus()} ${error.message}`
                 : `threw ${String(error)}`,
           );
-          // The copy still sees the plan and waits at its insert.
-          await waitForLockWait('insert into "encrypted_deks"');
+          // The copy still sees the plan and waits for its row.
+          await waitForLockWait('select "id"');
         } finally {
           commitRemoval();
           await removing;
