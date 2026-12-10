@@ -6,6 +6,8 @@ import { DeviceLinkingService } from './device-linking.service';
 import { LostDeviceService } from './lost-device.service';
 import { DeactivateKeyDto } from './dto/deactivate-key.dto';
 import { BadRequestException } from '@nestjs/common';
+import { ROUTE_ARGS_METADATA } from '@nestjs/common/constants';
+import { RouteParamtypes } from '@nestjs/common/enums/route-paramtypes.enum';
 import { ZodValidationPipe } from 'nestjs-zod';
 import { ApiClsService } from '../lib/api-cls.service';
 
@@ -94,6 +96,19 @@ describe('EncryptionController', () => {
       expect(mockLostDeviceService.reportLost).toHaveBeenCalledWith(2, {
         signOutOtherDevices: false,
       });
+    });
+
+    it('reads the flag from the request body', () => {
+      // Nest records each handler argument as `<kind>:<position>`.
+      const handlerArguments = Object.keys(
+        Reflect.getMetadata(
+          ROUTE_ARGS_METADATA,
+          EncryptionController,
+          'deactivateKey',
+        ) as Record<string, unknown>,
+      );
+
+      expect(handlerArguments).toContain(`${RouteParamtypes.BODY}:1`);
     });
 
     it.each([

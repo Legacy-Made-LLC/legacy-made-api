@@ -24,10 +24,11 @@ const LIVE_SESSION_STATUSES: readonly string[] = ['active', 'pending'];
 const SESSION_PAGE_SIZE = 500;
 
 /**
- * The most pages one listing reads (20 x 500 = 10,000 sessions). Past that
- * the listing fails instead of guessing which sessions are live.
+ * The most requests one listing makes. At Clerk's 500 a page that is 10,000
+ * sessions. Past that the listing fails instead of guessing which sessions
+ * are live.
  */
-const MAX_SESSION_PAGES = 20;
+const MAX_SESSION_PAGES = 21;
 
 /** What revokeSessionsExcept answers when the session to keep has ended. */
 const CALLER_SIGNED_OUT = Symbol('caller signed out');
@@ -200,7 +201,7 @@ export class LostDeviceService {
    *
    * @param userId - the Clerk user whose sessions to list
    * @returns the ids, across every page Clerk has
-   * @throws Error when the user has more sessions than MAX_SESSION_PAGES holds
+   * @throws Error when the list has not ended after MAX_SESSION_PAGES requests
    */
   private async liveSessionIds(userId: string): Promise<Set<string>> {
     const sessionIds = new Set<string>();
@@ -213,18 +214,20 @@ export class LostDeviceService {
         limit: SESSION_PAGE_SIZE,
         offset: sessionsRead,
       });
+      // Only an empty page ends the list. A short page, or Clerk's own
+      // count, could end it early and leave a live session unread.
+      if (page.data.length === 0) {
+        return sessionIds;
+      }
       for (const session of page.data) {
         if (LIVE_SESSION_STATUSES.includes(session.status)) {
           sessionIds.add(session.id);
         }
       }
       sessionsRead += page.data.length;
-      if (page.data.length === 0 || sessionsRead >= page.totalCount) {
-        return sessionIds;
-      }
     }
     throw new Error(
-      `The user has more than ${MAX_SESSION_PAGES * SESSION_PAGE_SIZE} sessions`,
+      `The list of sessions did not end within ${MAX_SESSION_PAGES} requests`,
     );
   }
 }

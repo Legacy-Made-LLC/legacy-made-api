@@ -184,7 +184,8 @@ describe('LostDeviceService', () => {
     const askedFor = getSessionList.mock.calls.map(
       ([request]: [ListRequest]) => request.userId,
     );
-    expect(askedFor).toEqual([USER_ID]);
+    expect(askedFor.length).toBeGreaterThan(0);
+    expect(new Set(askedFor)).toEqual(new Set([USER_ID]));
   });
 
   it('ends a pending session too, since it can become a signed-in one', async () => {
@@ -222,7 +223,8 @@ describe('LostDeviceService', () => {
 
     await service.reportLost(2, SIGN_OUT);
 
-    expect(getSessionList).toHaveBeenCalledTimes(3);
+    // Three pages with sessions, then the empty one that ends the list.
+    expect(getSessionList).toHaveBeenCalledTimes(4);
     expect(revokeSession).toHaveBeenCalledTimes(402);
     expect(signedIn()).toEqual([REPORTING_SESSION]);
     // Listing was finished before the first session was ended.
@@ -231,11 +233,12 @@ describe('LostDeviceService', () => {
     );
   });
 
-  it('reads every session when Clerk answers with shorter pages than asked for', async () => {
+  it('reads every session when Clerk answers with short pages and a count that is too low', async () => {
     for (let index = 0; index < 250; index++) {
       sessionsInClerk.set(`sess_${index}`, 'active');
     }
-    // Clerk hands back at most 100 a page, whatever the limit says.
+    // Clerk hands back at most 100 a page, whatever the limit says, and
+    // claims there are only 100 sessions.
     getSessionList.mockImplementation(({ offset }: ListRequest) => {
       const sessions = [...sessionsInClerk].map(([id, status]) => ({
         id,
@@ -243,18 +246,18 @@ describe('LostDeviceService', () => {
       }));
       return Promise.resolve({
         data: sessions.slice(offset, offset + 100),
-        totalCount: sessions.length,
+        totalCount: 100,
       });
     });
 
     await service.reportLost(2, SIGN_OUT);
 
-    expect(getSessionList).toHaveBeenCalledTimes(3);
+    expect(getSessionList).toHaveBeenCalledTimes(4);
     expect(signedIn()).toEqual([REPORTING_SESSION]);
   });
 
-  it('refuses, and ends no session, when the list of sessions never finishes', async () => {
-    // A listing that always claims there is more.
+  it('refuses, and ends no session, when the list of sessions never ends', async () => {
+    // A listing that always has one more session.
     getSessionList.mockImplementation(({ offset }: ListRequest) =>
       Promise.resolve({
         data: [{ id: `sess_old_${offset}`, status: 'ended' }],
@@ -266,7 +269,7 @@ describe('LostDeviceService', () => {
       ServiceUnavailableException,
     );
 
-    expect(getSessionList).toHaveBeenCalledTimes(20);
+    expect(getSessionList).toHaveBeenCalledTimes(21);
     expect(revokeSession).not.toHaveBeenCalled();
     expect(mockEncryptionService.deactivateKey).not.toHaveBeenCalled();
   });

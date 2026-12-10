@@ -611,7 +611,7 @@ describeIfEnv('DEK copies integration', () => {
         // Clerk with the phone and the tablet signed in, and an old session.
         const clerk = {
           sessions: {
-            getSessionList: () => {
+            getSessionList: ({ offset }: { offset: number }) => {
               if (clerkIsDown) {
                 return Promise.reject(new Error('Clerk is down'));
               }
@@ -621,7 +621,7 @@ describeIfEnv('DEK copies integration', () => {
                 { id: 'sess_old', status: 'ended' },
               ].filter((session) => !endedSessions.includes(session.id));
               return Promise.resolve({
-                data: sessions,
+                data: sessions.slice(offset),
                 totalCount: sessions.length,
               });
             },
