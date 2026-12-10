@@ -1,4 +1,7 @@
+import { NotFoundException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
+import { SQL } from 'drizzle-orm';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import { InvitationActionsService } from '../access-invitations/invitation-actions.service';
 import { DbService } from '../db/db.service';
 import { ApiClsService } from '../lib/api-cls.service';
@@ -127,5 +130,103 @@ describe('SharedPlansService', () => {
         expect(planColumns(select)).not.toHaveProperty(privateField);
       }
     });
+  });
+
+  // Against a real database: test/plan-delete.integration.e2e-spec.ts.
+  describe('deleted plans', () => {
+    /**
+     * Mock tx: the first select answers the user's email, the second one
+     * answers `rows`, however it is joined. Records the second one's filter
+     * and columns.
+     */
+    function setupQuery(rows: unknown[]) {
+      const filters: SQL[] = [];
+      const selections: Record<string, unknown>[] = [];
+      const select = jest
+        .fn()
+        .mockReturnValueOnce({
+          from: jest.fn().mockReturnValue({
+            where: jest.fn().mockResolvedValue([{ email: 'dana@test.com' }]),
+          }),
+        })
+        .mockImplementationOnce((columns: Record<string, unknown>) => {
+          selections.push(columns);
+          const query = {
+            from: jest.fn(() => query),
+            innerJoin: jest.fn(() => query),
+            where: jest.fn((condition: SQL) => {
+              filters.push(condition);
+              return Object.assign(Promise.resolve(rows), {
+                orderBy: jest.fn().mockResolvedValue(rows),
+              });
+            }),
+          };
+          return query;
+        });
+      mockClsService.requireUserId.mockReturnValue('contact-user');
+      mockDbService.bypassRls.mockImplementation(
+        async (cb: (tx: unknown) => unknown) => cb({ select }),
+      );
+      return {
+        /** The plan query's filter, as SQL text. */
+        filterSql: () => new PgDialect().sqlToQuery(filters[0]).sql,
+        columns: () => selections[0],
+      };
+    }
+
+    beforeEach(() => {
+      jest.clearAllMocks();
+    });
+
+    it('lists live plans only', async () => {
+      const query = setupQuery([]);
+
+      await expect(service.findAll()).resolves.toEqual([]);
+
+      expect(query.filterSql()).toContain('"plans"."deleted_at" is null');
+    });
+
+    it('answers not-found for a deleted plan, like one that was never shared', async () => {
+      // The filter matches no row for a deleted plan.
+      const query = setupQuery([]);
+
+      await expect(service.findOne('plan-1')).rejects.toThrow(
+        new NotFoundException('Shared plan not found'),
+      );
+
+      expect(query.filterSql()).toContain('"plans"."deleted_at" is null');
+    });
+
+    it('never loads when a plan was deleted, or whether it is the owner’s original plan', async () => {
+      const query = setupQuery([]);
+
+      await service.findAll();
+
+      for (const ownerOnlyField of ['deletedAt', 'purgeAt', 'isOriginalPlan']) {
+        expect(query.columns()).not.toHaveProperty(ownerOnlyField);
+      }
+    });
+
+    it.each([
+      ['acceptInvitation', () => service.acceptInvitation('plan-1')],
+      ['declineInvitation', () => service.declineInvitation('plan-1')],
+    ])(
+      '%s finds no invitation to a deleted plan, and changes nothing',
+      async (_name, call) => {
+        const query = setupQuery([]);
+
+        await expect(call()).rejects.toThrow(
+          new NotFoundException('Invitation not found'),
+        );
+
+        expect(query.filterSql()).toContain('"plans"."deleted_at" is null');
+        expect(
+          mockInvitationActionsService.performAccept,
+        ).not.toHaveBeenCalled();
+        expect(
+          mockInvitationActionsService.performDecline,
+        ).not.toHaveBeenCalled();
+      },
+    );
   });
 });

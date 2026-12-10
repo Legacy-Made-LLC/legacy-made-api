@@ -1,4 +1,6 @@
 import { Test, TestingModule } from '@nestjs/testing';
+import { SQL } from 'drizzle-orm';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import {
   NotFoundException,
   BadRequestException,
@@ -1480,6 +1482,111 @@ describe('EncryptionService', () => {
         expect(planColumns).not.toHaveProperty('forCalledName');
         expect(planColumns).not.toHaveProperty('forEmail');
       });
+    });
+  });
+
+  // =========================================================================
+  // Key copies of a deleted plan
+  // =========================================================================
+
+  // Against a real database, for the owner and a trusted contact:
+  // test/plan-delete.integration.e2e-spec.ts.
+  describe('key copies of a deleted plan', () => {
+    afterEach(() => {
+      mockPlanAccessService.isPlanDeleted.mockReset().mockResolvedValue(false);
+    });
+
+    it('hands the recipient no copy, without reading any', async () => {
+      mockPlanAccessService.isPlanDeleted.mockResolvedValue(true);
+
+      await expect(
+        service.getMyEncryptedDeks('owner-1', 'plan-123'),
+      ).resolves.toEqual([]);
+
+      expect(mockPlanAccessService.isPlanDeleted).toHaveBeenCalledWith(
+        'plan-123',
+      );
+      expect(mockDbService.rls).not.toHaveBeenCalled();
+    });
+
+    it('still hands the recipient their copies of a live plan', async () => {
+      const copies = [{ id: 'dek-1' }];
+      const where = jest.fn().mockResolvedValue(copies);
+      mockDbService.rls.mockImplementation(async (cb) =>
+        cb({
+          select: jest.fn().mockReturnThis(),
+          from: jest.fn().mockReturnThis(),
+          where,
+        }),
+      );
+
+      await expect(
+        service.getMyEncryptedDeks('owner-1', 'plan-123'),
+      ).resolves.toBe(copies);
+    });
+
+    it('lists the owner only the copies of live plans', async () => {
+      const where = jest.fn((condition: SQL) => {
+        void condition;
+        return Promise.resolve([{ dek: { id: 'dek-1' } }]);
+      });
+      mockDbService.rls.mockImplementation(async (cb) =>
+        cb({
+          select: jest.fn().mockReturnThis(),
+          from: jest.fn().mockReturnThis(),
+          innerJoin: jest.fn().mockReturnThis(),
+          where,
+        }),
+      );
+
+      await expect(service.getEncryptedDeksForOwner()).resolves.toEqual([
+        { id: 'dek-1' },
+      ]);
+
+      expect(new PgDialect().sqlToQuery(where.mock.calls[0][0]).sql).toBe(
+        '("encrypted_deks"."owner_id" = $1 and "plans"."deleted_at" is null)',
+      );
+    });
+
+    it('refuses to delete copies, so a restore brings the plan back with its keys', async () => {
+      const deleteFrom = jest.fn();
+      const insert = jest.fn();
+      mockDbService.rls.mockImplementation(async (cb) =>
+        cb({
+          select: jest.fn().mockReturnThis(),
+          from: jest.fn().mockReturnThis(),
+          // The user's own deleted plan is found.
+          where: jest.fn().mockResolvedValue([{ id: 'plan-123' }]),
+          delete: deleteFrom,
+          insert,
+        }),
+      );
+
+      await expect(service.deleteDeks('plan-123', 'recovery')).rejects.toThrow(
+        new NotFoundException('Plan not found'),
+      );
+
+      expect(deleteFrom).not.toHaveBeenCalled();
+      expect(insert).not.toHaveBeenCalled();
+    });
+
+    it('still deletes copies of a live plan', async () => {
+      const deleteWhere = jest.fn().mockResolvedValue(undefined);
+      mockDbService.rls.mockImplementation(async (cb) =>
+        cb({
+          select: jest.fn().mockReturnThis(),
+          from: jest.fn().mockReturnThis(),
+          // No deleted plan of the user's has this id.
+          where: jest.fn().mockResolvedValue([]),
+          delete: jest.fn().mockReturnValue({ where: deleteWhere }),
+        }),
+      );
+
+      await expect(service.deleteDeks('plan-123', 'device')).resolves.toEqual({
+        deleted: true,
+      });
+
+      expect(deleteWhere).toHaveBeenCalledTimes(1);
     });
   });
 });

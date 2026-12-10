@@ -133,9 +133,9 @@ export class EntriesService {
   }
 
   /**
-   * Internal: Find a entry of one plan within an existing transaction.
+   * Internal: Find an entry of one plan within an existing transaction.
    *
-   * The plan filter matters: RLS alone would also return a entry from
+   * The plan filter matters: RLS alone would also return an entry from
    * another plan the user can read, including a deleted plan, which no
    * route may show. The route's plan is live (PlanAccessGuard checked it).
    *

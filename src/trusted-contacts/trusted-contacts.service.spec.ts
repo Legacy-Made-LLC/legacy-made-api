@@ -1,4 +1,4 @@
-import { BadRequestException } from '@nestjs/common';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { SQL } from 'drizzle-orm';
 import { PgDialect } from 'drizzle-orm/pg-core';
@@ -99,6 +99,7 @@ describe('TrustedContactsService', () => {
     mockEntitlementsService.requireQuotaInTx
       .mockReset()
       .mockResolvedValue(undefined);
+    mockPlanAccessService.isPlanDeleted.mockReset().mockResolvedValue(false);
   });
 
   it('should be defined', () => {
@@ -664,6 +665,106 @@ describe('TrustedContactsService', () => {
         "Sam Rivera invited you as a trusted contact for Linda Rivera's plan.",
         { type: 'invitation_received', planId: 'plan-1' },
       );
+    });
+  });
+
+  // Against a real database, for the owner and for the contact themselves:
+  // test/plan-delete.integration.e2e-spec.ts.
+  describe('a deleted plan', () => {
+    const PLAN_ID = 'deleted-plan-id';
+    const CONTACT_ID = 'contact-row-id';
+
+    beforeEach(() => {
+      mockPlanAccessService.isPlanDeleted.mockResolvedValue(true);
+    });
+
+    it('lists no contacts', async () => {
+      await expect(service.findAll(PLAN_ID)).resolves.toEqual([]);
+
+      expect(mockPlanAccessService.isPlanDeleted).toHaveBeenCalledWith(PLAN_ID);
+      expect(mockDbService.rls).not.toHaveBeenCalled();
+    });
+
+    it('takes no new contact, and reserves no slot for one', async () => {
+      await expect(
+        service.create(PLAN_ID, {
+          email: 'new-contact@example.com',
+          firstName: 'Alex',
+          lastName: 'Rivera',
+          accessLevel: 'full_view',
+          accessTiming: 'immediate',
+        }),
+      ).rejects.toThrow(new NotFoundException('Plan not found'));
+
+      expect(mockDbService.rls).not.toHaveBeenCalled();
+      expect(mockEntitlementsService.requireQuotaInTx).not.toHaveBeenCalled();
+      expect(mockEmailService.sendInvitation).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['findOne', () => service.findOne(CONTACT_ID, PLAN_ID)],
+      ['update', () => service.update(CONTACT_ID, PLAN_ID, { notes: 'New' })],
+      ['revoke', () => service.revoke(CONTACT_ID, PLAN_ID)],
+      ['delete', () => service.delete(CONTACT_ID, PLAN_ID)],
+      ['resendInvitation', () => service.resendInvitation(CONTACT_ID, PLAN_ID)],
+    ])(
+      '%s answers not-found before reading or changing anything',
+      async (_name, call) => {
+        await expect(call()).rejects.toThrow(
+          new NotFoundException('Trusted contact not found'),
+        );
+
+        expect(mockPlanAccessService.isPlanDeleted).toHaveBeenCalledWith(
+          PLAN_ID,
+        );
+        expect(mockDbService.rls).not.toHaveBeenCalled();
+        expect(
+          mockEncryptionService.deleteDekCopyForContact,
+        ).not.toHaveBeenCalled();
+        expect(mockEmailService.sendInvitation).not.toHaveBeenCalled();
+        expect(mockPushNotificationsService.sendToUser).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  describe('create, when the plan is deleted while the request runs', () => {
+    it('finds no plan inside the transaction and rolls back', async () => {
+      // The check before the transaction saw a live plan. The lookup inside
+      // it filters on deleted_at too, and that one is authoritative.
+      const where = jest.fn((condition: SQL) => {
+        void condition;
+        return Promise.resolve([]);
+      });
+      mockDbService.rls.mockImplementation(async (cb) =>
+        cb({
+          execute: jest.fn().mockResolvedValue(undefined),
+          select: jest.fn().mockReturnThis(),
+          from: jest.fn().mockReturnThis(),
+          innerJoin: jest.fn().mockReturnThis(),
+          where,
+          insert: jest.fn().mockReturnThis(),
+          values: jest.fn().mockReturnThis(),
+          returning: jest.fn().mockResolvedValue([{ id: 'contact-row-id' }]),
+        }),
+      );
+
+      await expect(
+        service.create('plan-id', {
+          email: 'new-contact@example.com',
+          firstName: 'Alex',
+          lastName: 'Rivera',
+          accessLevel: 'full_view',
+          accessTiming: 'immediate',
+        }),
+      ).rejects.toThrow(NotFoundException);
+
+      const planLookups = where.mock.calls
+        .map(([condition]) => new PgDialect().sqlToQuery(condition).sql)
+        .filter((text) => text.includes('"plans"."id"'));
+      expect(planLookups).toEqual([
+        expect.stringContaining('"plans"."deleted_at" is null'),
+      ]);
+      expect(mockEmailService.sendInvitation).not.toHaveBeenCalled();
     });
   });
 });

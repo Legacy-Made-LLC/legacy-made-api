@@ -1,4 +1,7 @@
+import { NotFoundException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
+import { SQL } from 'drizzle-orm';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import { ActivityLogService } from '../activity-log/activity-log.service';
 import { DbService } from '../db/db.service';
 import { EmailService } from '../email/email.service';
@@ -375,6 +378,92 @@ describe('AccessInvitationsService', () => {
       expect(ownerColumns).toEqual(
         expect.objectContaining(OWNER_FACING_PLAN_COLUMNS),
       );
+    });
+  });
+
+  // Against a real database, with a real invitation token:
+  // test/plan-delete.integration.e2e-spec.ts.
+  describe('an invitation to a deleted plan', () => {
+    /**
+     * Mock tx whose one lookup finds nothing, as the live-plan filter makes
+     * it for a deleted plan. Records the lookup's filter.
+     */
+    function setupLookupThatFindsNothing() {
+      const filters: SQL[] = [];
+      const query = {
+        from: jest.fn(() => query),
+        innerJoin: jest.fn(() => query),
+        where: jest.fn((condition: SQL) => {
+          filters.push(condition);
+          return Promise.resolve([]);
+        }),
+      };
+      const tx = {
+        select: jest.fn(() => query),
+        update: jest.fn(),
+        delete: jest.fn(),
+      };
+      mockDbService.bypassRls.mockImplementation(async (cb) => cb(tx));
+      mockInvitationTokenService.verifyToken.mockReturnValue({
+        trustedContactId: 'tc-1',
+        planId: 'plan-1',
+        email: 'dana@test.com',
+      });
+      return {
+        tx,
+        /** The lookup's filter, as SQL text. */
+        filterSql: () => new PgDialect().sqlToQuery(filters[0]).sql,
+      };
+    }
+
+    it('answers not-found for the link, naming nobody', async () => {
+      const lookup = setupLookupThatFindsNothing();
+
+      await expect(service.getInvitationDetails('token')).rejects.toThrow(
+        new NotFoundException('Invitation not found'),
+      );
+
+      expect(lookup.filterSql()).toBe(
+        '("trusted_contacts"."id" = $1 and "plans"."deleted_at" is null)',
+      );
+    });
+
+    it.each([
+      ['acceptInvitation', () => service.acceptInvitation('token')],
+      ['declineInvitation', () => service.declineInvitation('token')],
+    ])('%s answers not-found and changes nothing', async (_name, call) => {
+      const lookup = setupLookupThatFindsNothing();
+
+      await expect(call()).rejects.toThrow(
+        new NotFoundException('Invitation not found'),
+      );
+
+      expect(lookup.filterSql()).toBe(
+        '("trusted_contacts"."id" = $1 and "plans"."deleted_at" is null)',
+      );
+      expect(mockInvitationActionsService.performAccept).not.toHaveBeenCalled();
+      expect(
+        mockInvitationActionsService.performDecline,
+      ).not.toHaveBeenCalled();
+    });
+
+    it('does not let a contact leave a deleted plan: their access stays for a restore', async () => {
+      const lookup = setupLookupThatFindsNothing();
+
+      await expect(service.revokeOwnAccess('plan-1')).rejects.toThrow(
+        NotFoundException,
+      );
+
+      expect(lookup.filterSql()).toBe(
+        '("trusted_contacts"."plan_id" = $1 and ' +
+          '"trusted_contacts"."clerk_user_id" = $2 and ' +
+          '"plans"."deleted_at" is null)',
+      );
+      expect(lookup.tx.update).not.toHaveBeenCalled();
+      expect(lookup.tx.delete).not.toHaveBeenCalled();
+      expect(
+        mockEmailService.sendAccessRevokedByContact,
+      ).not.toHaveBeenCalled();
     });
   });
 });

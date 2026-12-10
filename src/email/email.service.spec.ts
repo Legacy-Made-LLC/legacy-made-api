@@ -555,4 +555,226 @@ describe('EmailService', () => {
       );
     });
   });
+
+  describe('sendPlanDeletedToOwner', () => {
+    const deleted = {
+      to: 'sam@example.com',
+      firstName: 'Sam',
+      restoreUntil: new Date('2027-01-08T21:30:00Z'),
+      timeZone: 'America/Denver',
+    };
+
+    it('tells the owner their own plan was deleted and until when it can be restored', async () => {
+      await service.sendPlanDeletedToOwner(deleted);
+
+      const { subject, preview, text } = sentEmail();
+      expect(subject).toBe('A plan was deleted from your Legacy Made account');
+      expect(preview).toBe(
+        'You can restore it until January 8, 2027 at 2:30 PM MST',
+      );
+      expect(text).toContain(asPlainTextHeading('A plan was deleted'));
+      expect(text).toContain('Hi Sam,');
+      expect(text).toContain(
+        'Your own plan was deleted from your Legacy Made account.',
+      );
+      expect(text).toContain(
+        'Nothing has been removed yet. You can restore the plan, with everything in it, from the Legacy Made app until January 8, 2027 at 2:30 PM MST. After that, the plan and everything in it will be removed for good.',
+      );
+      expect(text).toContain(
+        "While the plan is deleted, the people you shared it with can't open it. If you restore it, their access comes back as it was.",
+      );
+      expect(text).toContain('support@example.com');
+    });
+
+    it('names a dependent plan in the body, never in the subject', async () => {
+      await service.sendPlanDeletedToOwner({
+        ...deleted,
+        planSubjectName: 'Mom',
+      });
+
+      const { subject, preview, text } = sentEmail();
+      // Same subject as a self plan: the called name is owner-editable text.
+      expect(subject).toBe('A plan was deleted from your Legacy Made account');
+      expect(preview).not.toContain('Mom');
+      expect(text).toContain(
+        "Mom's plan was deleted from your Legacy Made account.",
+      );
+    });
+
+    it('prints the deadline in the owner’s time zone', async () => {
+      await service.sendPlanDeletedToOwner({
+        ...deleted,
+        timeZone: 'America/New_York',
+      });
+
+      expect(sentEmail().text).toContain(
+        'until January 8, 2027 at 4:30 PM EST.',
+      );
+    });
+
+    it('prints the deadline in UTC when the stored time zone is not a real one', async () => {
+      await service.sendPlanDeletedToOwner({
+        ...deleted,
+        timeZone: 'Not/A_Zone',
+      });
+
+      expect(sentEmail().text).toContain(
+        'until January 8, 2027 at 9:30 PM UTC.',
+      );
+    });
+
+    it('goes to the owner from the updates address, with replies to support', async () => {
+      await service.sendPlanDeletedToOwner(deleted);
+
+      expect(mockSend.mock.calls[0][0]).toMatchObject({
+        from: 'Test App <updates@notify.example.com>',
+        replyTo: 'support@example.com',
+        to: 'sam@example.com',
+      });
+    });
+
+    it('rethrows a failed send, for the caller to log', async () => {
+      mockSend.mockRejectedValue(new Error('email is down'));
+
+      await expect(service.sendPlanDeletedToOwner(deleted)).rejects.toThrow(
+        'email is down',
+      );
+    });
+  });
+
+  describe('sendPlanDeletedToContact', () => {
+    const removed = {
+      to: 'dana@example.com',
+      contactFirstName: 'Dana',
+      ownerName: 'Sam Rivers',
+      accessTiming: 'immediate' as const,
+    };
+
+    it('tells a contact with access now that the owner’s own plan was removed', async () => {
+      await service.sendPlanDeletedToContact(removed);
+
+      const { subject, preview, text } = sentEmail();
+      expect(subject).toBe(
+        'Sam Rivers removed a Legacy Made plan they shared with you',
+      );
+      expect(preview).toBe(
+        'Sam Rivers removed a Legacy Made plan they shared with you',
+      );
+      expect(text).toContain(
+        asPlainTextHeading('A plan shared with you was removed'),
+      );
+      expect(text).toContain('Hi Dana,');
+      expect(text).toContain('Sam Rivers has removed their Legacy Made plan.');
+      expect(text).toContain(
+        'The plan no longer appears in Legacy Made for you. If Sam Rivers restores it, your access will return as it was.',
+      );
+      expect(text).toContain('There is nothing you need to do.');
+    });
+
+    it('names who a dependent plan is for in the body, never in the subject', async () => {
+      await service.sendPlanDeletedToContact({
+        ...removed,
+        subjectFirstName: 'Linda',
+      });
+
+      const { subject, preview, text } = sentEmail();
+      expect(subject).toBe(
+        'Sam Rivers removed a Legacy Made plan they shared with you',
+      );
+      expect(preview).not.toContain('Linda');
+      expect(text).toContain(
+        'Sam Rivers has removed the Legacy Made plan they manage for Linda.',
+      );
+    });
+
+    it('words it for a contact who was to get access later', async () => {
+      await service.sendPlanDeletedToContact({
+        ...removed,
+        accessTiming: 'upon_passing',
+      });
+
+      const { text } = sentEmail();
+      expect(text).toContain(
+        'You are no longer set up as a trusted contact for this plan. If Sam Rivers restores it, your role will return as it was.',
+      );
+      expect(text).not.toContain('no longer appears');
+    });
+
+    it('says nothing about when the plan is removed for good', async () => {
+      await service.sendPlanDeletedToContact(removed);
+
+      // The recovery window is the owner's business.
+      const { text } = sentEmail();
+      expect(text).not.toMatch(/\b(30|days|deadline|until)\b/i);
+    });
+
+    it('goes to the contact from the updates address', async () => {
+      await service.sendPlanDeletedToContact(removed);
+
+      expect(mockSend.mock.calls[0][0]).toMatchObject({
+        from: 'Test App <updates@notify.example.com>',
+        replyTo: 'support@example.com',
+        to: 'dana@example.com',
+      });
+    });
+  });
+
+  describe('sendPlanRestoredToContact', () => {
+    const restored = {
+      to: 'dana@example.com',
+      contactFirstName: 'Dana',
+      ownerName: 'Sam Rivers',
+      accessTiming: 'immediate' as const,
+    };
+
+    it('tells a contact with access now that the owner’s own plan is back', async () => {
+      await service.sendPlanRestoredToContact(restored);
+
+      const { subject, preview, text } = sentEmail();
+      expect(subject).toBe(
+        'Sam Rivers restored a Legacy Made plan they shared with you',
+      );
+      expect(preview).toBe(
+        'Sam Rivers restored a Legacy Made plan they shared with you',
+      );
+      expect(text).toContain(
+        asPlainTextHeading('A plan shared with you is back'),
+      );
+      expect(text).toContain('Hi Dana,');
+      expect(text).toContain('Sam Rivers has restored their Legacy Made plan.');
+      expect(text).toContain(
+        'The plan is back in Legacy Made for you, and your access is the same as before.',
+      );
+      expect(text).toContain('There is nothing you need to do.');
+    });
+
+    it('names who a dependent plan is for in the body, never in the subject', async () => {
+      await service.sendPlanRestoredToContact({
+        ...restored,
+        subjectFirstName: 'Linda',
+      });
+
+      const { subject, preview, text } = sentEmail();
+      expect(subject).toBe(
+        'Sam Rivers restored a Legacy Made plan they shared with you',
+      );
+      expect(preview).not.toContain('Linda');
+      expect(text).toContain(
+        'Sam Rivers has restored the Legacy Made plan they manage for Linda.',
+      );
+    });
+
+    it('words it for a contact who is to get access later', async () => {
+      await service.sendPlanRestoredToContact({
+        ...restored,
+        accessTiming: 'upon_passing',
+      });
+
+      const { text } = sentEmail();
+      expect(text).toContain(
+        'You are a trusted contact for this plan again, the same as before.',
+      );
+      expect(text).not.toContain('is back in Legacy Made for you');
+    });
+  });
 });
