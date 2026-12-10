@@ -1016,7 +1016,12 @@ describe('EncryptionService', () => {
 
       mockDbService.rls.mockImplementation(async (cb) => {
         const tx = {
-          select: jest.fn().mockReturnValue(mockLockingSelect([])),
+          select: jest
+            .fn()
+            // The live plan lookup, which locks the row.
+            .mockReturnValueOnce(mockLockingSelect([]))
+            // The deleted plan lookup, which doesn't.
+            .mockReturnValueOnce(mockSelectRows([])),
         };
         return cb(tx);
       });
@@ -1925,13 +1930,9 @@ describe('EncryptionService', () => {
         insertedRows: unknown[] = [],
         activeDeviceKeyRows: unknown[] = [{ id: 'key-2' }],
       ) {
-        const deletedPlanLock = jest.fn((strength: string) => {
-          void strength;
-          return Promise.resolve(deletedPlanRows);
-        });
         const deletedPlanWhere = jest.fn((condition: SQL) => {
           void condition;
-          return { for: deletedPlanLock };
+          return Promise.resolve(deletedPlanRows);
         });
         const livePlanLookup = mockLockingSelect([]);
         const activeDeviceKeyWhere = jest.fn((condition: SQL) => {
@@ -1965,7 +1966,6 @@ describe('EncryptionService', () => {
           select,
           livePlanLock: livePlanLookup.lock,
           deletedPlanWhere,
-          deletedPlanLock,
           activeDeviceKeyWhere,
           insert,
           values,
@@ -1991,10 +1991,9 @@ describe('EncryptionService', () => {
         expect(lookup.sql).toContain('"plans"."deleted_at" IS NOT NULL');
         expect(lookup.sql).toContain('clock_timestamp()');
         expect(lookup.params.slice(0, 2)).toEqual(['plan-123', 'user-123']);
-        // Both lookups hold the plan's row until the copy is written: no
-        // delete, restore or purge of the plan can land in between.
+        // The live lookup holds the plan's row, so a delete can't land
+        // between it and the write.
         expect(tx.livePlanLock).toHaveBeenCalledWith('share');
-        expect(tx.deletedPlanLock).toHaveBeenCalledWith('share');
         expect(tx.values).toHaveBeenCalledWith({
           planId: 'plan-123',
           ownerId: 'user-123',

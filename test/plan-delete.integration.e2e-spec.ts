@@ -3654,6 +3654,54 @@ describeIfEnv('Plan deletion integration', () => {
         ]);
       });
 
+      it('adds a copy sent during a restore to the restored plan', async () => {
+        // Another transaction restores the plan the way the service does
+        // (row locked, then marked live) and hasn't committed yet.
+        let commitRestore!: () => void;
+        const mayCommit = new Promise<void>((resolve) => {
+          commitRestore = resolve;
+        });
+        let markRestored!: () => void;
+        const restored = new Promise<void>((resolve) => {
+          markRestored = resolve;
+        });
+        const restoring = asOwner(async (tx) => {
+          await tx
+            .select({ id: plans.id })
+            .from(plans)
+            .where(eq(plans.id, planId))
+            .for('update');
+          await tx
+            .update(plans)
+            .set({ deletedAt: null })
+            .where(eq(plans.id, planId));
+          markRestored();
+          await mayCommit;
+        });
+
+        let adding: Promise<unknown> | undefined;
+        try {
+          await restored;
+          adding = encryption.storeEncryptedDek(copyForNewDevice(ownerId));
+          // The copy still sees a deleted plan and waits at its insert,
+          // not at a lock of its own on the plan row.
+          await waitForLockWait('insert into "encrypted_deks"');
+        } finally {
+          commitRestore();
+          await restoring;
+        }
+
+        await expect(adding).resolves.toMatchObject({
+          planId,
+          dekType: 'device',
+          keyVersion: 2,
+        });
+        expect(await storedCopies()).toContain(
+          'device:2:wrapped-for-the-new-device',
+        );
+        expect((await planRow(planId))?.deletedAt).toBeNull();
+      });
+
       it('lets the owner add a recovery copy', async () => {
         await encryption.storeEncryptedDek({
           ...copyForNewDevice(ownerId),

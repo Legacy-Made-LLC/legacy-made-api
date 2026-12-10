@@ -741,10 +741,12 @@ export class EncryptionService {
           eq(plans.userId, ownerId),
           planInRecoveryWindow(),
         ),
-      )
-      // Held until the copy is written, so the purge can't remove the plan
-      // in between (it skips a plan that is locked).
-      .for('share');
+      );
+    // Read without a lock on the row, on purpose. A lock here would wait
+    // for a restore in progress and then find the plan live, turning a copy
+    // the restored plan needs into a 404. Without it the insert below waits
+    // for the restore (its foreign-key check) and adds the copy to the live
+    // plan.
     if (!deletedPlan) {
       throw new NotFoundException('Plan not found');
     }
