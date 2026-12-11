@@ -115,10 +115,14 @@ export class WishesService {
   /**
    * Find a single wish by ID with files included.
    * RLS policy ensures only wishes from user's plans are visible.
+   *
+   * @param id - The wish's id.
+   * @param planId - The plan in the URL, which the guards checked access to.
+   * @throws NotFoundException when the wish isn't in that plan.
    */
-  async findOne(id: string): Promise<WishResponseDto> {
+  async findOne(id: string, planId: string): Promise<WishResponseDto> {
     const wish = await this.db.rls(async (tx) => {
-      return this.findOneInTx(tx, id);
+      return this.findOneInTx(tx, id, planId);
     });
 
     // Fetch files for this wish
@@ -130,9 +134,20 @@ export class WishesService {
 
   /**
    * Internal: Find wish within an existing transaction.
+   *
+   * The lookup is by id and plan. The guards check access (level, pillar,
+   * quota) on the plan in the URL, so a wish of another plan must not be
+   * found through it, even one the caller could reach under its own plan.
    */
-  private async findOneInTx(tx: DrizzleTransaction, id: string) {
-    const [wish] = await tx.select().from(wishes).where(eq(wishes.id, id));
+  private async findOneInTx(
+    tx: DrizzleTransaction,
+    id: string,
+    planId: string,
+  ) {
+    const [wish] = await tx
+      .select()
+      .from(wishes)
+      .where(and(eq(wishes.id, id), eq(wishes.planId, planId)));
 
     if (!wish) {
       throw new NotFoundException(`Wish with id ${id} not found`);
@@ -145,9 +160,9 @@ export class WishesService {
    * Update a wish.
    * RLS policy ensures user can only update wishes in their own plans.
    */
-  async update(id: string, updateWishDto: UpdateWishDto) {
+  async update(id: string, planId: string, updateWishDto: UpdateWishDto) {
     return this.db.rls(async (tx) => {
-      const existing = await this.findOneInTx(tx, id);
+      const existing = await this.findOneInTx(tx, id, planId);
 
       const updatedMetadata = mergeMetadata(
         existing.metadata,
@@ -179,9 +194,9 @@ export class WishesService {
    * Delete a wish.
    * RLS policy ensures user can only delete wishes in their own plans.
    */
-  async remove(id: string) {
+  async remove(id: string, planId: string) {
     return this.db.rls(async (tx) => {
-      const existing = await this.findOneInTx(tx, id);
+      const existing = await this.findOneInTx(tx, id, planId);
       await tx.delete(wishes).where(eq(wishes.id, id));
       await this.activityLog.log(tx, {
         planId: existing.planId,
