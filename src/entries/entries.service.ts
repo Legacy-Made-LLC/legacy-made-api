@@ -136,7 +136,7 @@ export class EntriesService {
    * Internal: Find entry within an existing transaction.
    *
    * The lookup is by id and plan. The guards check access (level, pillar,
-   * quota) on the plan in the URL, so a entry of another plan must not be
+   * quota) on the plan in the URL, so an entry of another plan must not be
    * found through it, even one the caller could reach under its own plan.
    */
   private async findOneInTx(
