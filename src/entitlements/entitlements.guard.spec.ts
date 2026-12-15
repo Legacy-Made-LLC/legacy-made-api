@@ -18,11 +18,25 @@ describe('EntitlementsGuard', () => {
     Pick<EntitlementsService, 'checkGuardEntitlements'>
   >;
 
-  const createMockExecutionContext = (): ExecutionContext =>
+  /**
+   * @param params - the request's route params; omit for a route with none
+   */
+  const createMockExecutionContext = (
+    params?: Record<string, string | string[]>,
+  ): ExecutionContext =>
     ({
       getHandler: jest.fn(),
       getClass: jest.fn(),
+      switchToHttp: () => ({ getRequest: () => ({ params }) }),
     }) as unknown as ExecutionContext;
+
+  /** The argument of the only checkGuardEntitlements call. */
+  const checkedParams = () => {
+    expect(
+      mockEntitlementsService.checkGuardEntitlements,
+    ).toHaveBeenCalledTimes(1);
+    return mockEntitlementsService.checkGuardEntitlements.mock.calls[0][0];
+  };
 
   beforeEach(async () => {
     mockReflector = {
@@ -66,6 +80,7 @@ describe('EntitlementsGuard', () => {
         pillar: undefined,
         viewPillar: undefined,
         quota: undefined,
+        planId: undefined,
       },
     );
   });
@@ -84,6 +99,7 @@ describe('EntitlementsGuard', () => {
         pillar: 'important_info',
         viewPillar: undefined,
         quota: undefined,
+        planId: undefined,
       },
     );
   });
@@ -102,6 +118,7 @@ describe('EntitlementsGuard', () => {
         pillar: undefined,
         viewPillar: 'messages',
         quota: undefined,
+        planId: undefined,
       },
     );
   });
@@ -120,6 +137,7 @@ describe('EntitlementsGuard', () => {
         pillar: undefined,
         viewPillar: undefined,
         quota: 'entries',
+        planId: undefined,
       },
     );
   });
@@ -140,8 +158,97 @@ describe('EntitlementsGuard', () => {
         pillar: 'important_info',
         viewPillar: 'messages',
         quota: 'entries',
+        planId: undefined,
       },
     );
+  });
+
+  describe('planId from the route', () => {
+    const PLAN_ID = '0b9d6c1e-4f6a-4c53-9d3e-2a1f5b7c8d90';
+    const OTHER_PLAN_ID = '7c1e2d3f-8a9b-4c0d-b1e2-f3a4b5c6d7e8';
+
+    beforeEach(() => {
+      mockReflector.getAllAndOverride.mockImplementation((key) => {
+        if (key === REQUIRED_QUOTA) return 'trusted_contacts';
+        return undefined;
+      });
+    });
+
+    it('should pass the planId route param to checkGuardEntitlements', async () => {
+      const context = createMockExecutionContext({
+        planId: PLAN_ID,
+        id: 'contact-1',
+      });
+
+      await expect(guard.canActivate(context)).resolves.toBe(true);
+
+      expect(checkedParams()).toEqual({
+        pillar: undefined,
+        viewPillar: undefined,
+        quota: 'trusted_contacts',
+        planId: PLAN_ID,
+      });
+    });
+
+    it('should pass an undefined planId when the route has no planId param', async () => {
+      const context = createMockExecutionContext({ id: 'contact-1' });
+
+      await expect(guard.canActivate(context)).resolves.toBe(true);
+
+      const params = checkedParams();
+      expect(params.quota).toBe('trusted_contacts');
+      expect(params.planId).toBeUndefined();
+    });
+
+    it('should pass an undefined planId when the request has no route params', async () => {
+      const context = createMockExecutionContext();
+
+      await expect(guard.canActivate(context)).resolves.toBe(true);
+
+      expect(checkedParams().planId).toBeUndefined();
+    });
+
+    it('should pass the first value when the planId param is repeated', async () => {
+      const context = createMockExecutionContext({
+        planId: [PLAN_ID, OTHER_PLAN_ID],
+      });
+
+      await guard.canActivate(context);
+
+      expect(checkedParams().planId).toBe(PLAN_ID);
+    });
+
+    // Guards run before ParseUUIDPipe. A malformed id must not reach Postgres
+    // (it fails the uuid cast with a 500); the pipe answers 400 after the guard.
+    it.each([
+      'not-a-uuid',
+      `${PLAN_ID}x`,
+      `${PLAN_ID}' OR '1'='1`,
+      PLAN_ID.replace(/-/g, ''),
+    ])(
+      'should pass an undefined planId for the malformed id %s',
+      async (malformedPlanId) => {
+        const context = createMockExecutionContext({
+          planId: malformedPlanId,
+        });
+
+        await expect(guard.canActivate(context)).resolves.toBe(true);
+
+        const params = checkedParams();
+        expect(params.quota).toBe('trusted_contacts');
+        expect(params.planId).toBeUndefined();
+      },
+    );
+
+    it('should accept an uppercase UUID, as ParseUUIDPipe does', async () => {
+      const context = createMockExecutionContext({
+        planId: PLAN_ID.toUpperCase(),
+      });
+
+      await guard.canActivate(context);
+
+      expect(checkedParams().planId).toBe(PLAN_ID.toUpperCase());
+    });
   });
 
   it('should propagate EntitlementException from service', async () => {

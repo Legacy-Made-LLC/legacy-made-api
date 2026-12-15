@@ -1,29 +1,53 @@
 import { Button, Link, Text } from '@react-email/components';
 import * as React from 'react';
-import { BaseEmail, buttonPrimary, linkStyle, paragraph, secondaryText } from './base';
+import { DependentPlanSubject } from '../../plans/plan-display';
+import {
+  BaseEmail,
+  buttonPrimary,
+  linkStyle,
+  paragraph,
+  secondaryText,
+} from './base';
 
 interface InvitationUponPassingEmailProps {
   contactFirstName: string;
   ownerName: string;
   invitationUrl: string;
+  /**
+   * Dependent plans only: the person the owner manages the plan for. Access
+   * begins after this person's passing, not the owner's. Omit for a self plan.
+   */
+  dependentSubject?: DependentPlanSubject;
 }
 
 export const InvitationUponPassingEmail = ({
   contactFirstName,
   ownerName,
   invitationUrl,
+  dependentSubject,
 }: InvitationUponPassingEmailProps) => {
+  const title = dependentSubject
+    ? `${ownerName} has chosen you as a trusted contact for ${dependentSubject.fullName}'s plan`
+    : `${ownerName} has chosen you as a trusted contact`;
+
   return (
-    <BaseEmail
-      preview={`${ownerName} has chosen you as a trusted contact`}
-      heading={`${ownerName} has chosen you as a trusted contact`}
-    >
+    <BaseEmail preview={title} heading={title}>
       <Text style={paragraph}>Hi {contactFirstName},</Text>
-      <Text style={paragraph}>
-        {ownerName} has designated you as a trusted contact for their Legacy
-        Made plan. When the time comes, you'll be given access to the
-        information they've prepared for you.
-      </Text>
+      {dependentSubject ? (
+        <Text style={paragraph}>
+          {ownerName} manages a Legacy Made plan for{' '}
+          {dependentSubject.firstName} and has designated you as a trusted
+          contact for it. When the time comes, after{' '}
+          {dependentSubject.firstName}'s passing, you'll be given access to the
+          information prepared for you.
+        </Text>
+      ) : (
+        <Text style={paragraph}>
+          {ownerName} has designated you as a trusted contact for their Legacy
+          Made plan. When the time comes, you'll be given access to the
+          information they've prepared for you.
+        </Text>
+      )}
       <Text style={paragraph}>
         Legacy Made helps people organize and share what matters most —
         important information, wishes, and personal messages — with the people

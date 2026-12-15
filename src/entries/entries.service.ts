@@ -84,7 +84,7 @@ export class EntriesService {
           .from(entries)
           .where(and(...conditions))
           .orderBy(entries.sortOrder),
-        this.entitlementsService.getQuotaStatusInTx(tx, 'entries'),
+        this.entitlementsService.getQuotaStatusInTx(tx, 'entries', planId),
       ]);
 
       return { entryList: data, quota: quotaStatus };

@@ -9,8 +9,14 @@ import {
 import { eq, and, sql, desc, inArray, ne } from 'drizzle-orm';
 import { DbService, DrizzleTransaction } from '../db/db.service';
 import { ApiClsService } from '../lib/api-cls.service';
+import { waitForUserRow } from '../lib/wait-for-user';
 import { EmailService } from '../email/email.service';
 import { PushNotificationsService } from '../push-notifications/push-notifications.service';
+import {
+  getPlanDisplay,
+  OWNER_FACING_PLAN_COLUMNS,
+  UNNAMED_OWNER,
+} from '../plans/plan-display';
 import { KmsService } from './kms.service';
 import {
   userKeys,
@@ -20,6 +26,7 @@ import {
   users,
   trustedContacts,
   type KeyRecoveryEventType,
+  type Plan,
   type TrustedContact,
 } from '../schema';
 import {
@@ -30,6 +37,25 @@ import {
   InitiateRecoveryDto,
   SetupEncryptionDto,
 } from './dto';
+
+type OwnerFacingPlanRow = Pick<
+  Plan,
+  'planType' | 'forName' | 'forLastName' | 'forCalledName'
+>;
+
+/**
+ * What to call a plan's subject in a notification sent to the plan's owner.
+ *
+ * @param plan the plan's naming columns; undefined when the plan wasn't found
+ * @returns the owner's name for the subject ("Mom") for a dependent plan, or
+ *   undefined for a self plan, where the text says "your"
+ */
+function ownerFacingPlanName(
+  plan: OwnerFacingPlanRow | undefined,
+): string | undefined {
+  if (!plan) return undefined;
+  return getPlanDisplay(plan).ownerFacingName ?? undefined;
+}
 
 @Injectable()
 export class EncryptionService {
@@ -48,11 +74,20 @@ export class EncryptionService {
   // =========================================================================
 
   /**
-   * First-launch setup: register the first public key and store the initial
-   * owner DEK copy atomically. Throws ConflictException if any keys exist.
+   * First-launch setup: register a device key and store the plan's first
+   * owner DEK copy atomically.
    *
-   * The key gets version 1, or the next unused version when the account
-   * deleted every key it had (see nextKeyVersionInTx).
+   * Allowed while the plan has no DEK copy and isn't marked encrypted:
+   * - an account with no keys gets key version 1, or the next unused
+   *   version when it deleted every key it had (see nextKeyVersionInTx)
+   * - an account that has keys but a plan with no DEK: the first key was
+   *   registered without a plan (see registerPublicKey).
+   *   - Set up from the device that holds that key: the key keeps its
+   *     version and only the DEK copy is added.
+   *   - Set up from another device: that device's key gets the next version.
+   *
+   * @throws ConflictException when the plan is already set up: the device
+   *   needs recovery or linking, not a second DEK
    */
   async setupEncryption(dto: SetupEncryptionDto) {
     const userId = this.cls.requireUserId();
@@ -60,7 +95,7 @@ export class EncryptionService {
     return this.db.rls(async (tx) => {
       // Verify plan ownership before inserting DEK
       const [plan] = await tx
-        .select({ id: plans.id })
+        .select({ id: plans.id, e2eeEnabled: plans.e2eeEnabled })
         .from(plans)
         .where(eq(plans.id, dto.planId));
 
@@ -68,31 +103,62 @@ export class EncryptionService {
         throw new NotFoundException('Plan not found');
       }
 
+      // Serialized with every other key registration for this user, and
+      // with a second setup of the same plan.
       await this.lockUserKeysInTx(tx, userId);
 
-      const [existing] = await tx
-        .select({ id: userKeys.id })
-        .from(userKeys)
-        .where(eq(userKeys.userId, userId));
+      const [existingDek] = await tx
+        .select({ id: encryptedDeks.id })
+        .from(encryptedDeks)
+        .where(eq(encryptedDeks.planId, dto.planId))
+        .limit(1);
 
-      if (existing) {
+      // A plan marked encrypted with no copy left is not a fresh plan either.
+      if (existingDek || plan.e2eeEnabled) {
         throw new ConflictException(
           'Encryption already set up. Use POST /encryption/keys to add more keys.',
         );
       }
 
-      const keyVersion = await this.nextKeyVersionInTx(tx, userId, 0);
+      // A device whose key is already registered doesn't get a second row.
+      // Only an active device key counts; the newest wins if there are two.
+      const [registeredKey] = await tx
+        .select({
+          id: userKeys.id,
+          keyVersion: userKeys.keyVersion,
+          deviceLabel: userKeys.deviceLabel,
+        })
+        .from(userKeys)
+        .where(
+          and(
+            eq(userKeys.userId, userId),
+            eq(userKeys.publicKey, dto.publicKey),
+            eq(userKeys.keyType, 'device'),
+            eq(userKeys.isActive, true),
+          ),
+        )
+        .orderBy(desc(userKeys.keyVersion))
+        .limit(1);
 
-      const [key] = await tx
-        .insert(userKeys)
-        .values({
+      const keyVersion =
+        registeredKey?.keyVersion ??
+        (await this.nextKeyVersionInTx(tx, userId));
+
+      if (!registeredKey) {
+        await tx.insert(userKeys).values({
           userId,
           publicKey: dto.publicKey,
           keyVersion,
           keyType: 'device',
           deviceLabel: dto.deviceLabel,
-        })
-        .returning();
+        });
+      } else if (!registeredKey.deviceLabel && dto.deviceLabel) {
+        // A key registered without a label takes the one sent now.
+        await tx
+          .update(userKeys)
+          .set({ deviceLabel: dto.deviceLabel })
+          .where(eq(userKeys.id, registeredKey.id));
+      }
 
       const [dek] = await tx
         .insert(encryptedDeks)
@@ -106,34 +172,39 @@ export class EncryptionService {
         })
         .returning();
 
-      return { keyVersion: key.keyVersion, dekId: dek.id };
+      return { keyVersion, dekId: dek.id };
     });
   }
 
   /**
-   * Register an additional public key for the current user.
-   * Requires at least one key to exist (use setupEncryption for the first key).
-   * Holds the user's key lock, so two registrations can't pick the same
-   * version (see lockUserKeysInTx).
+   * Register a public key for the current user, with the next key version.
+   *
+   * - Registrations for one user run one at a time (the user's key lock,
+   *   see lockUserKeysInTx), so two can't pick the same version.
+   * - An account with no keys can register its first device key here, as
+   *   version 1. That is for a user who owns no plan (someone invited as a
+   *   trusted contact): a plan's owner needs the key to share the plan's DEK
+   *   with them. A user with a plan registers their first key together with
+   *   the plan's first DEK copy, through setupEncryption.
+   *
+   * @throws NotFoundException when a recovery key is sent as the first key
    */
   async registerPublicKey(dto: RegisterPublicKeyDto) {
     const userId = this.cls.requireUserId();
 
+    // The user row can lag sign-up, and a first key needs it. Wait with no
+    // transaction open, so the wait holds no connection and no lock.
+    await waitForUserRow(this.db, userId);
+
     return this.db.rls(async (tx) => {
       await this.lockUserKeysInTx(tx, userId);
 
-      // The user's keys, newest first
-      const rows = await tx.execute(
-        sql`SELECT key_version FROM user_keys WHERE user_id = ${userId} ORDER BY key_version DESC FOR UPDATE`,
-      );
-
-      if (!rows.rows.length) {
+      const maxVersion = await this.maxKeyVersionInTx(tx, userId);
+      if (maxVersion === 0 && dto.keyType !== 'device') {
         throw new NotFoundException(
-          'No keys registered. Use POST /encryption/setup first.',
+          'No keys registered. Register a device key first.',
         );
       }
-
-      const maxVersion = rows.rows[0].key_version as number;
       const nextVersion = await this.nextKeyVersionInTx(tx, userId, maxVersion);
 
       const [key] = await tx
@@ -187,6 +258,24 @@ export class EncryptionService {
   }
 
   /**
+   * The user's highest key version among the keys they have now, counting
+   * deactivated keys. Call it after lockUserKeysInTx.
+   * @returns 0 when the user has no keys
+   */
+  private async maxKeyVersionInTx(
+    tx: DrizzleTransaction,
+    userId: string,
+  ): Promise<number> {
+    const [newestKey] = await tx
+      .select({ keyVersion: userKeys.keyVersion })
+      .from(userKeys)
+      .where(eq(userKeys.userId, userId))
+      .orderBy(desc(userKeys.keyVersion))
+      .limit(1);
+    return newestKey?.keyVersion ?? 0;
+  }
+
+  /**
    * The version for a user's next key: one more than the highest version the
    * account has had since deleted versions were first recorded.
    *
@@ -199,20 +288,22 @@ export class EncryptionService {
    * signed-in session could delete the new device's key, register its own
    * under the same version, and receive the plan keys.
    *
-   * @param highestCurrentVersion the highest version among the keys the user
-   *   has now, 0 for none
+   * @param highestCurrentVersion the result of maxKeyVersionInTx, when the
+   *   caller already has it
    * @returns the version to give the next key
    */
   private async nextKeyVersionInTx(
     tx: DrizzleTransaction,
     userId: string,
-    highestCurrentVersion: number,
+    highestCurrentVersion?: number,
   ): Promise<number> {
+    const highestCurrent =
+      highestCurrentVersion ?? (await this.maxKeyVersionInTx(tx, userId));
     const [user] = await tx
       .select({ keyVersionFloor: users.keyVersionFloor })
       .from(users)
       .where(eq(users.id, userId));
-    return Math.max(highestCurrentVersion, user?.keyVersionFloor ?? 0) + 1;
+    return Math.max(highestCurrent, user?.keyVersionFloor ?? 0) + 1;
   }
 
   /**
@@ -488,10 +579,16 @@ export class EncryptionService {
   async storeEncryptedDek(dto: StoreEncryptedDekDto) {
     const ownerId = this.cls.requireUserId();
 
-    const dek = await this.db.rls(async (tx) => {
-      // Verify plan ownership before inserting DEK
+    const { dek, plan } = await this.db.rls(async (tx) => {
+      // Verify plan ownership before inserting DEK. The name columns word the
+      // recipient's push notification; the owner's called name stays out.
       const [plan] = await tx
-        .select({ id: plans.id })
+        .select({
+          id: plans.id,
+          planType: plans.planType,
+          forName: plans.forName,
+          forLastName: plans.forLastName,
+        })
         .from(plans)
         .where(eq(plans.id, dto.planId));
 
@@ -543,7 +640,7 @@ export class EncryptionService {
         })
         .returning();
 
-      return result;
+      return { dek: result, plan };
     });
 
     // Notify trusted contact when a contact DEK is shared
@@ -552,6 +649,7 @@ export class EncryptionService {
         ownerId,
         dto.recipientId,
         dto.planId,
+        plan,
       ).catch((error) => {
         this.logger.error('Failed to send DEK shared push notification', error);
       });
@@ -815,15 +913,17 @@ export class EncryptionService {
     const userId = this.cls.requireUserId();
 
     // Verify plan ownership before expensive KMS call
-    await this.db.rls(async (tx) => {
+    const plan = await this.db.rls(async (tx) => {
       const [plan] = await tx
-        .select({ id: plans.id })
+        .select({ id: plans.id, ...OWNER_FACING_PLAN_COLUMNS })
         .from(plans)
         .where(eq(plans.id, dto.planId));
 
       if (!plan) {
         throw new NotFoundException('Plan not found');
       }
+
+      return plan;
     });
 
     // Verify the ciphertext is valid RSA-OAEP by trial-decrypting, then discard
@@ -866,9 +966,11 @@ export class EncryptionService {
     });
 
     // Send email notification (fire and forget)
-    this.sendEscrowEnabledNotification(userId).catch((error) => {
-      this.logger.error('Failed to send escrow enabled notification', error);
-    });
+    this.sendEscrowEnabledNotification(userId, ownerFacingPlanName(plan)).catch(
+      (error) => {
+        this.logger.error('Failed to send escrow enabled notification', error);
+      },
+    );
 
     return result;
   }
@@ -880,7 +982,7 @@ export class EncryptionService {
   async revokeEscrow(planId: string) {
     const userId = this.cls.requireUserId();
 
-    const result = await this.db.rls(async (tx) => {
+    const { result, plan } = await this.db.rls(async (tx) => {
       const deleted = await tx
         .delete(encryptedDeks)
         .where(
@@ -907,13 +1009,18 @@ export class EncryptionService {
         details: { planId },
       });
 
-      return { revoked: true };
+      // Only used to name the plan in the email below
+      const plan = await this.findOwnerFacingPlanRow(tx, planId);
+
+      return { result: { revoked: true }, plan };
     });
 
     // Send email notification (fire and forget)
-    this.sendEscrowRevokedNotification(userId).catch((error) => {
-      this.logger.error('Failed to send escrow revoked notification', error);
-    });
+    this.sendEscrowRevokedNotification(userId, ownerFacingPlanName(plan)).catch(
+      (error) => {
+        this.logger.error('Failed to send escrow revoked notification', error);
+      },
+    );
 
     return result;
   }
@@ -928,7 +1035,7 @@ export class EncryptionService {
 
     try {
       // Single RLS transaction: log initiation, fetch escrow DEK, log completion
-      const escrowDek = await this.db.rls(async (tx) => {
+      const { escrowDek, plan } = await this.db.rls(async (tx) => {
         await tx.insert(keyRecoveryEvents).values({
           userId,
           eventType: 'escrow_recovery_initiated' satisfies KeyRecoveryEventType,
@@ -955,7 +1062,10 @@ export class EncryptionService {
           );
         }
 
-        return dek;
+        // Only used to name the plan in the email below
+        const plan = await this.findOwnerFacingPlanRow(tx, dto.planId);
+
+        return { escrowDek: dek, plan };
       });
 
       // Decrypt via KMS (outside transaction — no DB needed)
@@ -977,9 +1087,11 @@ export class EncryptionService {
       });
 
       // Send email notification (fire and forget)
-      this.sendRecoveryNotification(userId).catch((error) => {
-        this.logger.error('Failed to send recovery notification', error);
-      });
+      this.sendRecoveryNotification(userId, ownerFacingPlanName(plan)).catch(
+        (error) => {
+          this.logger.error('Failed to send recovery notification', error);
+        },
+      );
 
       return { dekPlaintext: dekPlaintextBase64 };
     } catch (error) {
@@ -1206,9 +1318,20 @@ export class EncryptionService {
   // Private helpers
   // =========================================================================
 
-  private async getUserForNotification(
-    userId: string,
-  ): Promise<{ email: string; firstName: string } | null> {
+  /**
+   * Load who a notification is to or about.
+   *
+   * @param userId the user to look up
+   * @returns null when the user has no email. Otherwise:
+   *   - `firstName`: for a greeting ("Hi Sam,"); "there" when they have none.
+   *   - `givenFirstName`: the stored first name, null when they have none.
+   *     For text that names the person, where "there" would read wrong.
+   */
+  private async getUserForNotification(userId: string): Promise<{
+    email: string;
+    firstName: string;
+    givenFirstName: string | null;
+  } | null> {
     const user = await this.db.bypassRls(async (tx) => {
       const [u] = await tx
         .select({
@@ -1226,26 +1349,80 @@ export class EncryptionService {
       return null;
     }
 
-    return { email: user.email, firstName: user.firstName ?? 'there' };
+    return {
+      email: user.email,
+      firstName: user.firstName ?? 'there',
+      givenFirstName: user.firstName,
+    };
   }
 
+  /**
+   * Loads the columns that name a plan in a notification to its owner.
+   *
+   * @param tx the caller's transaction, so its RLS context still applies
+   * @param planId plan to look up
+   * @returns the naming columns, or undefined when the plan isn't visible
+   */
+  private async findOwnerFacingPlanRow(
+    tx: DrizzleTransaction,
+    planId: string,
+  ): Promise<OwnerFacingPlanRow | undefined> {
+    const [plan] = await tx
+      .select(OWNER_FACING_PLAN_COLUMNS)
+      .from(plans)
+      .where(eq(plans.id, planId));
+
+    return plan;
+  }
+
+  /**
+   * Tell a trusted contact that they can now open a plan.
+   *
+   * @param ownerId the plan's owner
+   * @param recipientId the trusted contact who received the DEK copy
+   * @param planId plan that was shared
+   * @param plan the plan's type and subject name. The push goes to someone
+   *   other than the owner, so it must not carry the owner's called name.
+   */
   private async sendDekSharedNotification(
     ownerId: string,
     recipientId: string,
     planId: string,
+    plan: Pick<Plan, 'planType' | 'forName' | 'forLastName'>,
   ): Promise<void> {
     const owner = await this.getUserForNotification(ownerId);
-    const ownerName = owner?.firstName ?? 'Someone';
+    const display = getPlanDisplay({
+      ...plan,
+      ownerFirstName: owner?.givenFirstName,
+    });
+    // Only the first name was passed in, so this is the owner's first name.
+    const ownerName = display.ownerFullName || UNNAMED_OWNER;
+
+    // A dependent plan is named after the person it is about, and says who
+    // granted the access. A self plan is named after its owner.
+    const message = display.isDependent
+      ? `${ownerName} gave you access to ${display.subjectFirstName}'s plan.`
+      : `You now have access to ${ownerName}'s plan.`;
 
     await this.pushNotifications.sendToUser(
       recipientId,
       'Plan Access Granted',
-      `You now have access to ${ownerName}'s plan.`,
+      message,
       { type: 'dek_shared', planId },
     );
   }
 
-  private async sendRecoveryNotification(userId: string): Promise<void> {
+  /**
+   * Email the user that a key recovery was performed.
+   *
+   * @param userId the plan's owner, who ran the recovery
+   * @param planSubjectName dependent plans only: what the owner calls the
+   *   person the recovered plan is about
+   */
+  private async sendRecoveryNotification(
+    userId: string,
+    planSubjectName?: string,
+  ): Promise<void> {
     const user = await this.getUserForNotification(userId);
     if (!user) return;
 
@@ -1255,10 +1432,21 @@ export class EncryptionService {
       ipAddress: this.cls.getIpAddress(),
       userAgent: this.cls.getUserAgent(),
       recoveredAt: new Date(),
+      planSubjectName,
     });
   }
 
-  private async sendEscrowEnabledNotification(userId: string): Promise<void> {
+  /**
+   * Email the user that Legacy Made recovery was turned on for a plan.
+   *
+   * @param userId the plan's owner
+   * @param planSubjectName dependent plans only: what the owner calls the
+   *   person the plan is about
+   */
+  private async sendEscrowEnabledNotification(
+    userId: string,
+    planSubjectName?: string,
+  ): Promise<void> {
     const user = await this.getUserForNotification(userId);
     if (!user) return;
 
@@ -1266,10 +1454,21 @@ export class EncryptionService {
       to: user.email,
       firstName: user.firstName,
       enabledAt: new Date(),
+      planSubjectName,
     });
   }
 
-  private async sendEscrowRevokedNotification(userId: string): Promise<void> {
+  /**
+   * Email the user that Legacy Made recovery was turned off for a plan.
+   *
+   * @param userId the plan's owner
+   * @param planSubjectName dependent plans only: what the owner calls the
+   *   person the plan is about
+   */
+  private async sendEscrowRevokedNotification(
+    userId: string,
+    planSubjectName?: string,
+  ): Promise<void> {
     const user = await this.getUserForNotification(userId);
     if (!user) return;
 
@@ -1277,6 +1476,7 @@ export class EncryptionService {
       to: user.email,
       firstName: user.firstName,
       revokedAt: new Date(),
+      planSubjectName,
     });
   }
 }

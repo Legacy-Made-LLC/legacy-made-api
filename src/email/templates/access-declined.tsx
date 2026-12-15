@@ -6,13 +6,21 @@ interface AccessDeclinedEmailProps {
   ownerFirstName: string;
   contactName: string;
   declinedAt: Date;
+  /**
+   * Dependent plans only: what the owner calls the person the plan is about
+   * ("Mom"). Omit for a self plan.
+   */
+  planSubjectName?: string;
 }
 
 export const AccessDeclinedEmail = ({
   ownerFirstName,
   contactName,
   declinedAt,
+  planSubjectName,
 }: AccessDeclinedEmailProps) => {
+  const planPossessive = planSubjectName ? `${planSubjectName}'s` : 'your';
+
   return (
     <BaseEmail
       preview={`${contactName} declined your invitation`}
@@ -20,8 +28,8 @@ export const AccessDeclinedEmail = ({
     >
       <Text style={paragraph}>Hi {ownerFirstName},</Text>
       <Text style={paragraph}>
-        {contactName} has declined your invitation to access your Legacy Made
-        plan. Everyone has their own comfort level, and that's okay.
+        {contactName} has declined your invitation to access {planPossessive}{' '}
+        Legacy Made plan. Everyone has their own comfort level, and that's okay.
       </Text>
       <Text style={paragraph}>
         If you'd like, you can always reach out to them directly or send a new

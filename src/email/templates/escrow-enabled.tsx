@@ -6,23 +6,32 @@ interface EscrowEnabledEmailProps {
   firstName: string;
   enabledAt: Date;
   supportEmail: string;
+  /**
+   * Dependent plans only: what the owner calls the person the plan is about
+   * ("Mom"). Omit for a self plan.
+   */
+  planSubjectName?: string;
 }
 
 export const EscrowEnabledEmail = ({
   firstName,
   enabledAt,
   supportEmail,
+  planSubjectName,
 }: EscrowEnabledEmailProps) => {
+  // "Legacy Made" is already in "Legacy Made recovery" right before this.
+  const scope = planSubjectName ? `${planSubjectName}'s plan` : 'your account';
+
   return (
     <BaseEmail
-      preview="Legacy Made recovery has been turned on for your account"
+      preview={`Legacy Made recovery has been turned on for ${scope}`}
       heading="Legacy Made recovery turned on"
     >
       <Text style={paragraph}>Hi {firstName},</Text>
       <Text style={paragraph}>
-        Legacy Made recovery has been turned on for your account. This means
-        that if you ever lose access to all of your devices, Legacy Made can
-        help you recover your encrypted data.
+        Legacy Made recovery has been turned on for {scope}. This means that if
+        you ever lose access to all of your devices, Legacy Made can help you
+        recover your encrypted data.
       </Text>
       <Text style={paragraph}>
         If you prefer fully private encryption and managing your own recovery

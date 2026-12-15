@@ -4,13 +4,20 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { ActivityLogService } from '../activity-log/activity-log.service';
 import { ApiConfigService } from '../config/api-config.service';
-import { DbService } from '../db/db.service';
+import { DbService, DrizzleTransaction } from '../db/db.service';
 import { EmailService } from '../email/email.service';
 import { EncryptionService } from '../encryption/encryption.service';
+import { EntitlementsService } from '../entitlements/entitlements.service';
 import { AccessLevel } from '../lib/types/cls';
+import {
+  getPlanDisplay,
+  UNNAMED_OWNER,
+  type DependentPlanSubject,
+  type PlanDisplayInput,
+} from '../plans/plan-display';
 import { PushNotificationsService } from '../push-notifications/push-notifications.service';
 import {
   encryptedDeks,
@@ -37,19 +44,33 @@ export class TrustedContactsService {
     private readonly activityLog: ActivityLogService,
     private readonly config: ApiConfigService,
     private readonly pushNotifications: PushNotificationsService,
+    private readonly entitlements: EntitlementsService,
   ) {
     this.invitationBaseUrl = this.config.get('INVITATION_BASE_URL');
   }
 
   /**
-   * Create a new trusted contact and send invitation email
+   * Create a new trusted contact and send invitation email.
+   *
+   * The plan's trusted-contact limit is checked here, inside the transaction
+   * and under a per-plan lock. EntitlementsGuard checks it first, but in its
+   * own transaction, so on its own it lets parallel requests pass together.
+   *
+   * @throws BadRequestException when the email is already pending or accepted
+   *   on this plan
+   * @throws EntitlementException (quota_exceeded, feature 'trusted_contacts')
+   *   when the plan has no free slot
    */
   async create(
     planId: string,
     dto: CreateTrustedContactDto,
   ): Promise<TrustedContact> {
-    return this.db.rls(async (tx) => {
+    // Step 1: save the contact, in one transaction.
+    const saved = await this.db.rls(async (tx) => {
       const { deks: deksData, ...contactFields } = dto;
+
+      // One invitation at a time per plan, until this transaction ends.
+      await this.lockPlanContacts(tx, planId);
 
       // Check if a trusted contact with this email already exists for this plan
       const [existing] = await tx
@@ -75,7 +96,15 @@ export class TrustedContactsService {
           );
         }
 
-        // Re-invite: update the existing record with new values, reset status
+        // Re-invite: a declined or revoked contact holds no slot, so inviting
+        // them again takes one.
+        await this.entitlements.requireQuotaInTx(
+          tx,
+          'trusted_contacts',
+          planId,
+        );
+
+        // Update the existing record with new values, reset status
         const [updated] = await tx
           .update(trustedContacts)
           .set({
@@ -90,6 +119,13 @@ export class TrustedContactsService {
 
         trustedContact = updated;
       } else {
+        // A new contact takes a slot.
+        await this.entitlements.requireQuotaInTx(
+          tx,
+          'trusted_contacts',
+          planId,
+        );
+
         // Insert new trusted contact
         const [inserted] = await tx
           .insert(trustedContacts)
@@ -109,6 +145,9 @@ export class TrustedContactsService {
           ownerId: plans.userId,
           ownerFirstName: users.firstName,
           ownerLastName: users.lastName,
+          planType: plans.planType,
+          forName: plans.forName,
+          forLastName: plans.forLastName,
         })
         .from(plans)
         .innerJoin(users, eq(plans.userId, users.id))
@@ -128,48 +167,6 @@ export class TrustedContactsService {
         );
       }
 
-      const ownerName = `${plan.ownerFirstName} ${plan.ownerLastName}`.trim();
-
-      // Generate invitation token
-      const invitationToken = this.invitationTokenService.generateToken({
-        trustedContactId: trustedContact.id,
-        planId: trustedContact.planId,
-        email: trustedContact.email,
-      });
-
-      const invitationUrl = `${this.invitationBaseUrl}/invitations/${invitationToken}`;
-
-      // Send invitation email
-      try {
-        await this.emailService.sendInvitation({
-          to: trustedContact.email,
-          contactFirstName: trustedContact.firstName,
-          ownerName,
-          accessLevel: trustedContact.accessLevel as AccessLevel,
-          accessTiming: trustedContact.accessTiming as
-            | 'immediate'
-            | 'upon_passing',
-          invitationUrl,
-        });
-
-        this.logger.log(
-          `Invitation sent to ${trustedContact.email} for plan ${planId}`,
-        );
-      } catch (error) {
-        this.logger.error(
-          `Failed to send invitation email to ${trustedContact.email}`,
-          error,
-        );
-        // We don't throw here - the contact was created, email can be resent
-      }
-
-      // Send push notification if the invitee is already a user
-      await this.sendInvitationPushNotification(
-        trustedContact.email,
-        ownerName,
-        planId,
-      );
-
       await this.activityLog.log(tx, {
         planId,
         action: existing ? 'updated' : 'created',
@@ -180,8 +177,57 @@ export class TrustedContactsService {
           : undefined,
       });
 
-      return trustedContact;
+      return { trustedContact, ...this.invitationNames(plan) };
     });
+
+    // Step 2: tell the invitee, after the transaction has committed.
+    // - Nothing is sent for an invitation that was rolled back.
+    // - The per-plan lock and the transaction's connection aren't held while
+    //   the email provider is called or the push lookup takes a second
+    //   connection.
+    const { trustedContact, ownerName, dependentSubject } = saved;
+
+    try {
+      const invitationToken = this.invitationTokenService.generateToken({
+        trustedContactId: trustedContact.id,
+        planId: trustedContact.planId,
+        email: trustedContact.email,
+      });
+
+      const invitationUrl = `${this.invitationBaseUrl}/invitations/${invitationToken}`;
+
+      await this.emailService.sendInvitation({
+        to: trustedContact.email,
+        contactFirstName: trustedContact.firstName,
+        ownerName,
+        accessLevel: trustedContact.accessLevel as AccessLevel,
+        accessTiming: trustedContact.accessTiming as
+          | 'immediate'
+          | 'upon_passing',
+        invitationUrl,
+        dependentSubject,
+      });
+
+      this.logger.log(
+        `Invitation sent to ${trustedContact.email} for plan ${planId}`,
+      );
+    } catch (error) {
+      this.logger.error(
+        `Failed to send invitation email to ${trustedContact.email}`,
+        error,
+      );
+      // We don't throw here - the contact was created, email can be resent
+    }
+
+    // Send push notification if the invitee is already a user
+    await this.sendInvitationPushNotification(
+      trustedContact.email,
+      ownerName,
+      planId,
+      dependentSubject,
+    );
+
+    return trustedContact;
   }
 
   /**
@@ -400,6 +446,9 @@ export class TrustedContactsService {
         .select({
           ownerFirstName: users.firstName,
           ownerLastName: users.lastName,
+          planType: plans.planType,
+          forName: plans.forName,
+          forLastName: plans.forLastName,
         })
         .from(plans)
         .innerJoin(users, eq(plans.userId, users.id))
@@ -409,7 +458,7 @@ export class TrustedContactsService {
         throw new NotFoundException('Plan not found');
       }
 
-      const ownerName = `${plan.ownerFirstName} ${plan.ownerLastName}`.trim();
+      const { ownerName, dependentSubject } = this.invitationNames(plan);
 
       // Generate new invitation token
       const invitationToken = this.invitationTokenService.generateToken({
@@ -430,6 +479,7 @@ export class TrustedContactsService {
           | 'immediate'
           | 'upon_passing',
         invitationUrl,
+        dependentSubject,
       });
 
       // Send push notification if the invitee is already a user
@@ -437,6 +487,7 @@ export class TrustedContactsService {
         trustedContact.email,
         ownerName,
         planId,
+        dependentSubject,
       );
 
       this.logger.log(`Resent invitation to ${trustedContact.email}`);
@@ -444,13 +495,65 @@ export class TrustedContactsService {
   }
 
   /**
+   * Serialize invitations to one plan for the rest of the transaction, so
+   * parallel requests can't each see a free slot and together pass the limit.
+   *
+   * The key is namespaced like the other advisory locks ('plans:<userId>',
+   * 'push-tokens:<userId>', 'reminder:<userId>'), so it can't be mistaken for
+   * one of them.
+   *
+   * @param tx the transaction that will hold the lock
+   * @param planId plan being invited to
+   */
+  private async lockPlanContacts(
+    tx: DrizzleTransaction,
+    planId: string,
+  ): Promise<void> {
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtext(${'trusted-contacts:' + planId}))`,
+    );
+  }
+
+  /**
+   * Names used in an invitation's email and push notification.
+   *
+   * @param plan the plan's type and subject name, with its owner's name. Must
+   *   not carry `forCalledName`: invitations go to someone other than the owner.
+   * @returns the owner's full name ("Someone" when their account has no
+   *   name), plus the plan's subject for a dependent plan (undefined for a
+   *   self plan)
+   */
+  private invitationNames(plan: Omit<PlanDisplayInput, 'forCalledName'>): {
+    ownerName: string;
+    dependentSubject?: DependentPlanSubject;
+  } {
+    const display = getPlanDisplay(plan);
+
+    return {
+      ownerName: display.ownerFullName || UNNAMED_OWNER,
+      dependentSubject: display.isDependent
+        ? {
+            fullName: display.subjectFullName,
+            firstName: display.subjectFirstName,
+          }
+        : undefined,
+    };
+  }
+
+  /**
    * Send a push notification to an invitee if they already have an account.
    * Errors are logged, not thrown (fire-and-forget).
+   *
+   * @param inviteeEmail email the invitation was sent to
+   * @param ownerName full name of the plan's owner, who sent the invitation
+   * @param planId plan the invitation is for
+   * @param dependentSubject dependent plans only: the person the plan is about
    */
   private async sendInvitationPushNotification(
     inviteeEmail: string,
     ownerName: string,
     planId: string,
+    dependentSubject?: DependentPlanSubject,
   ): Promise<void> {
     try {
       const [existingUser] = await this.db.bypassRls(async (tx) => {
@@ -465,7 +568,9 @@ export class TrustedContactsService {
         await this.pushNotifications.sendToUser(
           existingUser.id,
           "You've Been Invited",
-          `${ownerName} invited you as a trusted contact.`,
+          dependentSubject
+            ? `${ownerName} invited you as a trusted contact for ${dependentSubject.fullName}'s plan.`
+            : `${ownerName} invited you as a trusted contact.`,
           { type: 'invitation_received', planId },
         );
       }

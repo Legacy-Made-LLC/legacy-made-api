@@ -20,7 +20,7 @@ import {
 export const REQUIRED_ACCESS_LEVEL = 'required_access_level';
 
 /** Any RFC 4122 UUID, the shape ParseUUIDPipe accepts. */
-const UUID_PATTERN =
+export const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
