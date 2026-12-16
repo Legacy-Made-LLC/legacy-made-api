@@ -2,6 +2,8 @@ import { BadGatewayException, Injectable, Logger } from '@nestjs/common';
 import { and, eq, ne } from 'drizzle-orm';
 import { ApiConfigService } from 'src/config/api-config.service';
 import { DbService, type DrizzleTransaction } from 'src/db/db.service';
+import { EmailService } from 'src/email/email.service';
+import { readPlanStates } from 'src/email/loops-plan';
 import type { SubscriptionTier } from 'src/entitlements/entitlements.types';
 import { processedRevenuecatEvents, subscriptions } from 'src/schema';
 import type { RcWebhookEvent } from './dto/webhook.dto';
@@ -57,6 +59,7 @@ export class RevenuecatService {
   constructor(
     private readonly db: DbService,
     private readonly config: ApiConfigService,
+    private readonly email: EmailService,
   ) {
     this.entitlementIndividual = this.config.get(
       'RC_ENTITLEMENT_ID_INDIVIDUAL',
@@ -91,9 +94,14 @@ export class RevenuecatService {
    * fix it inline. For those we run reconcileFromRc after the dedupe
    * tx commits — best-effort, since RC won't redeliver the event once
    * dedupe is recorded. A reconcile failure is logged for follow-up.
+   *
+   * After a handled event, the user's plan is pushed to Loops from the
+   * stored row (reconcile pushes its own). Loops errors never fail this.
    */
   async processEvent(event: RcWebhookEvent): Promise<EventOutcome> {
-    const outcome = await this.db.bypassRls(async (tx) => {
+    const userIds = [event.app_user_id];
+    const { outcome, before, after } = await this.db.bypassRls(async (tx) => {
+      const before = await readPlanStates(tx, userIds);
       const o = await this.dispatch(tx, event);
       await tx
         .insert(processedRevenuecatEvents)
@@ -103,7 +111,7 @@ export class RevenuecatService {
           outcome: o,
         })
         .onConflictDoNothing({ target: processedRevenuecatEvents.eventId });
-      return o;
+      return { outcome: o, before, after: await readPlanStates(tx, userIds) };
     });
 
     if (RECONCILE_AFTER_EVENT_TYPES.has(event.type)) {
@@ -122,6 +130,8 @@ export class RevenuecatService {
           err,
         );
       }
+    } else if (outcome === 'handled') {
+      await this.email.syncPlanChanges(before, after);
     }
 
     return outcome;
@@ -384,83 +394,97 @@ export class RevenuecatService {
    * a webhook-set value (notably `rcOriginalTransactionId`, which the
    * subscriber endpoint omits) — those fields are left untouched so the
    * webhook-anchored row identity survives a reconcile.
+   *
+   * Pushes the resulting plan to Loops; Loops errors never fail this.
    */
   async reconcileFromRc(userId: string): Promise<ReconcileResult> {
     const payload = await this.fetchSubscriber(userId);
     const desired = this.deriveDesiredState(payload);
 
-    return this.db.bypassRls(async (tx) => {
-      const [existing] = await tx
-        .select({
-          tier: subscriptions.tier,
-          status: subscriptions.status,
-          currentPeriodEnd: subscriptions.currentPeriodEnd,
-          unsubscribeDetectedAt: subscriptions.unsubscribeDetectedAt,
-        })
-        .from(subscriptions)
-        .where(eq(subscriptions.userId, userId));
-
-      // Lifetime users: don't touch the row, just report current state.
-      // The notLifetime() guard on the UPDATE below covers a row flipping
-      // to lifetime mid-transaction; this short-circuit avoids an unneeded
-      // write attempt for the common case.
-      if (existing?.tier === 'lifetime') {
-        return {
-          tier: 'lifetime',
-          status: existing.status as SubscriptionStatus | null,
-          currentPeriodEnd: existing.currentPeriodEnd,
-          cancellationPending: existing.unsubscribeDetectedAt !== null,
-        };
-      }
-
-      // Build the SET payload by including only fields the RC payload
-      // gave us authoritative values for. Drizzle-set-with-undefined
-      // would still write a column, so we strip undefined first.
-      const setPayload: Record<string, unknown> = {
-        tier: desired.tier,
-        status: desired.status,
-        currentPeriodEnd: desired.currentPeriodEnd,
-      };
-      if (desired.rcProductId !== undefined) {
-        setPayload.rcProductId = desired.rcProductId;
-      }
-      if (desired.rcStore !== undefined) {
-        setPayload.rcStore = desired.rcStore;
-      }
-      if (desired.unsubscribeDetectedAt !== undefined) {
-        setPayload.unsubscribeDetectedAt = desired.unsubscribeDetectedAt;
-      }
-
-      const result = await tx
-        .update(subscriptions)
-        .set(setPayload)
-        .where(this.notLifetime(userId))
-        .returning({ userId: subscriptions.userId });
-
-      if (result.length === 0) {
-        // No row exists for this user. The user-bootstrap flow (sign-up)
-        // is responsible for creating the free-tier row; we don't insert
-        // here so reconcile stays a pure "align with RC" operation.
-        this.logger.warn({
-          msg: 'revenuecat_reconcile_no_row',
-          userId,
-          desiredTier: desired.tier,
-        });
-      }
-
-      return {
-        tier: desired.tier,
-        status: desired.status,
-        currentPeriodEnd: desired.currentPeriodEnd,
-        // Report the existing flag if RC didn't give us a fresh value,
-        // so callers don't observe a transient "cancellation cleared".
-        cancellationPending:
-          desired.unsubscribeDetectedAt !== undefined
-            ? desired.unsubscribeDetectedAt !== null
-            : existing?.unsubscribeDetectedAt !== null &&
-              existing?.unsubscribeDetectedAt !== undefined,
-      };
+    const { result, before, after } = await this.db.bypassRls(async (tx) => {
+      const before = await readPlanStates(tx, [userId]);
+      const result = await this.applyReconcile(tx, userId, desired);
+      return { result, before, after: await readPlanStates(tx, [userId]) };
     });
+    await this.email.syncPlanChanges(before, after);
+    return result;
+  }
+
+  private async applyReconcile(
+    tx: DrizzleTransaction,
+    userId: string,
+    desired: ReturnType<RevenuecatService['deriveDesiredState']>,
+  ): Promise<ReconcileResult> {
+    const [existing] = await tx
+      .select({
+        tier: subscriptions.tier,
+        status: subscriptions.status,
+        currentPeriodEnd: subscriptions.currentPeriodEnd,
+        unsubscribeDetectedAt: subscriptions.unsubscribeDetectedAt,
+      })
+      .from(subscriptions)
+      .where(eq(subscriptions.userId, userId));
+
+    // Lifetime users: don't touch the row, just report current state.
+    // The notLifetime() guard on the UPDATE below covers a row flipping
+    // to lifetime mid-transaction; this short-circuit avoids an unneeded
+    // write attempt for the common case.
+    if (existing?.tier === 'lifetime') {
+      return {
+        tier: 'lifetime',
+        status: existing.status as SubscriptionStatus | null,
+        currentPeriodEnd: existing.currentPeriodEnd,
+        cancellationPending: existing.unsubscribeDetectedAt !== null,
+      };
+    }
+
+    // Build the SET payload by including only fields the RC payload
+    // gave us authoritative values for. Drizzle-set-with-undefined
+    // would still write a column, so we strip undefined first.
+    const setPayload: Record<string, unknown> = {
+      tier: desired.tier,
+      status: desired.status,
+      currentPeriodEnd: desired.currentPeriodEnd,
+    };
+    if (desired.rcProductId !== undefined) {
+      setPayload.rcProductId = desired.rcProductId;
+    }
+    if (desired.rcStore !== undefined) {
+      setPayload.rcStore = desired.rcStore;
+    }
+    if (desired.unsubscribeDetectedAt !== undefined) {
+      setPayload.unsubscribeDetectedAt = desired.unsubscribeDetectedAt;
+    }
+
+    const result = await tx
+      .update(subscriptions)
+      .set(setPayload)
+      .where(this.notLifetime(userId))
+      .returning({ userId: subscriptions.userId });
+
+    if (result.length === 0) {
+      // No row exists for this user. The user-bootstrap flow (sign-up)
+      // is responsible for creating the free-tier row; we don't insert
+      // here so reconcile stays a pure "align with RC" operation.
+      this.logger.warn({
+        msg: 'revenuecat_reconcile_no_row',
+        userId,
+        desiredTier: desired.tier,
+      });
+    }
+
+    return {
+      tier: desired.tier,
+      status: desired.status,
+      currentPeriodEnd: desired.currentPeriodEnd,
+      // Report the existing flag if RC didn't give us a fresh value,
+      // so callers don't observe a transient "cancellation cleared".
+      cancellationPending:
+        desired.unsubscribeDetectedAt !== undefined
+          ? desired.unsubscribeDetectedAt !== null
+          : existing?.unsubscribeDetectedAt !== null &&
+            existing?.unsubscribeDetectedAt !== undefined,
+    };
   }
 
   private async fetchSubscriber(userId: string): Promise<RcSubscriberPayload> {

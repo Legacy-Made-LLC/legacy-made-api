@@ -7,20 +7,22 @@ import { EmailService } from 'src/email/email.service';
 describe('UsersService', () => {
   let service: UsersService;
   let mockConfigService: { get: jest.Mock };
+  let bypassRls: jest.Mock;
+  let updateSubscriberProperties: jest.Mock;
 
   beforeEach(async () => {
     mockConfigService = {
       get: jest.fn().mockReturnValue(false),
     };
+    bypassRls = jest.fn();
+    updateSubscriberProperties = jest.fn();
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         UsersService,
         {
           provide: DbService,
-          useValue: {
-            drizzle: {},
-          },
+          useValue: { bypassRls },
         },
         {
           provide: ApiConfigService,
@@ -28,9 +30,7 @@ describe('UsersService', () => {
         },
         {
           provide: EmailService,
-          useValue: {
-            updateSubscriberProperties: jest.fn(),
-          },
+          useValue: { updateSubscriberProperties },
         },
       ],
     }).compile();
@@ -51,6 +51,66 @@ describe('UsersService', () => {
     it('should return lifetime when GRANT_LIFETIME_TO_NEW_USERS is true', () => {
       mockConfigService.get.mockReturnValue(true);
       expect(service.getDefaultSubscription()).toBe('lifetime');
+    });
+  });
+
+  describe('upsertUser', () => {
+    const user = {
+      id: 'user-1',
+      email: 'member@example.com',
+      firstName: 'Pat',
+      lastName: null,
+      createdAt: new Date('2026-12-01T12:00:00Z'),
+    };
+
+    /** A tx whose subscription insert returns `insertedSubscriptions`. */
+    function mockTx(insertedSubscriptions: unknown[]) {
+      const returning = jest
+        .fn()
+        .mockResolvedValueOnce([user])
+        .mockResolvedValueOnce(insertedSubscriptions);
+      const chain = {
+        insert: () => chain,
+        values: () => chain,
+        onConflictDoUpdate: () => chain,
+        onConflictDoNothing: () => chain,
+        returning,
+      };
+      bypassRls.mockImplementation((fn: (tx: unknown) => unknown) => fn(chain));
+    }
+
+    it('sends the new free plan with the Loops contact at sign-up', async () => {
+      mockTx([
+        {
+          tier: 'free',
+          status: null,
+          currentPeriodEnd: null,
+          createdAt: user.createdAt,
+        },
+      ]);
+
+      await service.upsertUser(user);
+
+      expect(updateSubscriberProperties).toHaveBeenCalledWith(
+        expect.objectContaining({
+          email: 'member@example.com',
+          plan: {
+            planTier: 'free',
+            subscriptionActive: false,
+            planChangedAt: user.createdAt,
+          },
+        }),
+      );
+    });
+
+    it('leaves the plan out on a later profile update', async () => {
+      mockTx([]);
+
+      await service.upsertUser(user);
+
+      expect(updateSubscriberProperties).toHaveBeenCalledWith(
+        expect.objectContaining({ plan: undefined }),
+      );
     });
   });
 });

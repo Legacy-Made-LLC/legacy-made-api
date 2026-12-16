@@ -2,6 +2,8 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { and, inArray, lt, not, sql } from 'drizzle-orm';
 import { DbService } from '../db/db.service';
+import { EmailService } from '../email/email.service';
+import { readPlanStates } from '../email/loops-plan';
 import { subscriptions } from '../schema';
 import {
   NON_EXPIRING_TIERS,
@@ -19,7 +21,10 @@ export interface ExpiredSubscription {
 export class SubscriptionExpirationService {
   private readonly logger = new Logger(SubscriptionExpirationService.name);
 
-  constructor(private readonly db: DbService) {}
+  constructor(
+    private readonly db: DbService,
+    private readonly email: EmailService,
+  ) {}
 
   /**
    * Scheduled job that runs every hour to find and downgrade expired subscriptions.
@@ -92,7 +97,8 @@ export class SubscriptionExpirationService {
   }
 
   /**
-   * Downgrade a list of expired subscriptions to the free tier.
+   * Downgrade a list of expired subscriptions to the free tier, then push
+   * the new plan to Loops (Loops errors are logged, never thrown).
    * Returns the list of subscriptions that were downgraded.
    */
   async downgradeExpiredSubscriptions(
@@ -103,13 +109,17 @@ export class SubscriptionExpirationService {
     }
 
     const ids = expired.map((sub) => sub.id);
+    const userIds = expired.map((sub) => sub.userId);
 
-    await this.db.bypassRls(async (tx) => {
+    const { before, after } = await this.db.bypassRls(async (tx) => {
+      const before = await readPlanStates(tx, userIds);
       await tx
         .update(subscriptions)
         .set({ tier: 'free' })
         .where(inArray(subscriptions.id, ids));
+      return { before, after: await readPlanStates(tx, userIds) };
     });
+    await this.email.syncPlanChanges(before, after);
 
     return expired;
   }

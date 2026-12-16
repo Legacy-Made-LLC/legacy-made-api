@@ -13,6 +13,7 @@ import { InvitationUponPassingEmail } from './templates/invitation-upon-passing'
 import { EscrowEnabledEmail } from './templates/escrow-enabled';
 import { EscrowRevokedEmail } from './templates/escrow-revoked';
 import { KeyRecoveryEmail } from './templates/key-recovery';
+import { planPropertiesFor, PlanProperties, PlanState } from './loops-plan';
 
 export interface SendInvitationEmailData {
   to: string;
@@ -71,6 +72,8 @@ export interface UpdateSubscriberPropertiesData {
   firstName: string | null;
   lastName: string | null;
   signedUpAt?: Date | null;
+  /** Set when the user's subscription row was just created. */
+  plan?: PlanProperties;
 }
 
 @Injectable()
@@ -364,7 +367,73 @@ export class EmailService {
 
     await this.loops.updateContact({
       email: data.email,
-      properties,
+      properties: { ...properties, ...toLoopsPlan(data.plan) },
     });
   }
+
+  /**
+   * Set the plan properties on a Loops contact, creating the contact if none
+   * has this email. Throws on a Loops error; callers decide whether to catch.
+   * @param email - email that identifies the Loops contact
+   */
+  async updatePlanProperties(
+    email: string,
+    plan: PlanProperties,
+  ): Promise<void> {
+    await this.loops.updateContact({ email, properties: toLoopsPlan(plan) });
+  }
+
+  /**
+   * Whether Loops has a contact with this email. Throws on a Loops error.
+   * @param email - email to look up
+   */
+  async hasLoopsContact(email: string): Promise<boolean> {
+    const contacts = await this.loops.findContact({ email });
+    return contacts.length > 0;
+  }
+
+  /**
+   * Push each user's plan to Loops after a subscription write.
+   * - planChangedAt is set to now only when the tier or active status differs
+   *   from `before` (or the user had no state before).
+   * - Users without an email are skipped.
+   * - Never throws: a Loops failure is logged so it can't fail the caller.
+   * @param before - states read before the write
+   * @param after - states read after the write, in the same transaction
+   */
+  async syncPlanChanges(
+    before: PlanState[],
+    after: PlanState[],
+  ): Promise<void> {
+    const now = new Date();
+    for (const state of after) {
+      if (!state.email) continue;
+      const plan = planPropertiesFor(state);
+      const prior = before.find((b) => b.userId === state.userId);
+      const priorPlan = prior && planPropertiesFor(prior);
+      const changed =
+        priorPlan?.planTier !== plan.planTier ||
+        priorPlan.subscriptionActive !== plan.subscriptionActive;
+      try {
+        await this.updatePlanProperties(state.email, {
+          ...plan,
+          ...(changed && { planChangedAt: now }),
+        });
+      } catch (error) {
+        this.logger.error(
+          `Failed to update Loops plan properties for user ${state.userId}`,
+          error,
+        );
+      }
+    }
+  }
+}
+
+/** Loops contact properties for a plan; dates go as ISO 8601 strings. */
+function toLoopsPlan(plan: PlanProperties | undefined): ContactProperties {
+  if (!plan) return {};
+  const { planChangedAt, ...rest } = plan;
+  return planChangedAt
+    ? { ...rest, planChangedAt: planChangedAt.toISOString() }
+    : rest;
 }

@@ -1,6 +1,9 @@
 import { Test, TestingModule } from '@nestjs/testing';
+import { LoopsClient } from 'loops';
 import { ApiConfigService } from 'src/config/api-config.service';
 import { DbService } from 'src/db/db.service';
+import { EmailService } from 'src/email/email.service';
+import type { PlanState } from 'src/email/loops-plan';
 import { RevenuecatService } from './revenuecat.service';
 import type { RcWebhookEvent } from './dto/webhook.dto';
 
@@ -12,6 +15,8 @@ function makeConfigMock(overrides: Record<string, string> = {}): {
     RC_ENTITLEMENT_ID_FAMILY: 'family',
     REVENUECAT_REST_API_KEY: 'sk_test_rest_key',
     REVENUECAT_API_BASE_URL: 'https://api.revenuecat.test/v1',
+    RESEND_API_KEY: 're_test_key',
+    LOOPS_API_KEY: 'test_loops_key',
   };
   const values = { ...defaults, ...overrides };
   return { get: jest.fn((key: string) => values[key]) };
@@ -41,6 +46,8 @@ function makeTxMock(
   opts: {
     returningResult?: unknown[];
     selectResult?: unknown[];
+    // Results for successive selects, in order; then selectResult.
+    selectResults?: unknown[][];
   } = {},
 ) {
   const setCalls: Record<string, unknown>[] = [];
@@ -64,32 +71,68 @@ function makeTxMock(
   chain.onConflictDoNothing = () => Promise.resolve(undefined);
   chain.select = () => chain;
   chain.from = () => chain;
+  chain.innerJoin = () => chain;
+  chain.orderBy = () => chain;
   // Make the chain itself thenable so `await tx.select().from().where()`
   // resolves. Default: empty result (used by isEventProcessed); reconcile
   // tests pass `selectResult` to simulate an existing subscription row.
-  const terminal = Promise.resolve(opts.selectResult ?? ([] as unknown[]));
-  (chain as { then: typeof terminal.then }).then = terminal.then.bind(terminal);
+  const selectQueue = [...(opts.selectResults ?? [])];
+  chain.then = (
+    resolve: (rows: unknown[]) => unknown,
+    reject: (err: unknown) => unknown,
+  ) =>
+    Promise.resolve(
+      selectQueue.shift() ?? opts.selectResult ?? ([] as unknown[]),
+    ).then(resolve, reject);
   return { chain, setCalls, insertValues, returning };
 }
+
+/** A stored plan row as readPlanStates returns it. */
+function makePlanState(overrides: Partial<PlanState> = {}): PlanState {
+  return {
+    userId: 'user_abc',
+    email: 'member@example.com',
+    tier: 'free',
+    status: null,
+    currentPeriodEnd: null,
+    updatedAt: new Date('2026-01-01T00:00:00Z'),
+    ...overrides,
+  };
+}
+
+const activeIndividual = makePlanState({
+  tier: 'individual',
+  status: 'active',
+  currentPeriodEnd: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
+});
 
 describe('RevenuecatService', () => {
   let service: RevenuecatService;
   let bypassRls: jest.Mock;
   let tx: ReturnType<typeof makeTxMock>;
+  let updateContact: jest.SpyInstance;
 
   beforeEach(async () => {
     tx = makeTxMock();
     bypassRls = jest.fn(async (fn: (t: unknown) => unknown) => fn(tx.chain));
+    updateContact = jest
+      .spyOn(LoopsClient.prototype, 'updateContact')
+      .mockResolvedValue({ success: true, id: 'contact_1' });
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         RevenuecatService,
+        EmailService,
         { provide: DbService, useValue: { bypassRls } },
         { provide: ApiConfigService, useValue: makeConfigMock() },
       ],
     }).compile();
 
     service = module.get<RevenuecatService>(RevenuecatService);
+  });
+
+  afterEach(() => {
+    updateContact.mockRestore();
   });
 
   it('should be defined', () => {
@@ -162,6 +205,7 @@ describe('RevenuecatService', () => {
       const module = await Test.createTestingModule({
         providers: [
           RevenuecatService,
+          EmailService,
           { provide: DbService, useValue: { bypassRls: lifetimeBypassRls } },
           { provide: ApiConfigService, useValue: makeConfigMock() },
         ],
@@ -313,6 +357,110 @@ describe('RevenuecatService', () => {
     });
   });
 
+  describe('Loops plan sync', () => {
+    // processEvent reads the user's plan before and after dispatch, in the
+    // same transaction: selectResults are [before, after].
+    function useTx(before: PlanState[], after: PlanState[]) {
+      tx = makeTxMock({ selectResults: [before, after] });
+    }
+
+    it('pushes the new plan with planChangedAt after a purchase', async () => {
+      useTx([makePlanState()], [activeIndividual]);
+
+      await service.processEvent(makeEvent());
+
+      expect(updateContact).toHaveBeenCalledTimes(1);
+      expect(updateContact).toHaveBeenCalledWith({
+        email: 'member@example.com',
+        properties: {
+          planTier: 'individual',
+          subscriptionActive: true,
+          planChangedAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T.*Z$/),
+        },
+      });
+    });
+
+    it('pushes the plan without planChangedAt when a cancellation leaves the tier and access as they were', async () => {
+      useTx([activeIndividual], [activeIndividual]);
+
+      await service.processEvent(makeEvent({ type: 'CANCELLATION' }));
+
+      expect(updateContact).toHaveBeenCalledWith({
+        email: 'member@example.com',
+        properties: { planTier: 'individual', subscriptionActive: true },
+      });
+    });
+
+    it('pushes free and inactive with planChangedAt after an expiration', async () => {
+      // EXPIRATION reads the row's tier between the before and after reads.
+      tx = makeTxMock({
+        selectResults: [
+          [activeIndividual],
+          [{ tier: 'individual' }],
+          [makePlanState({ status: 'expired' })],
+        ],
+      });
+
+      await service.processEvent(makeEvent({ type: 'EXPIRATION' }));
+
+      expect(updateContact).toHaveBeenCalledWith({
+        email: 'member@example.com',
+        properties: {
+          planTier: 'free',
+          subscriptionActive: false,
+          planChangedAt: expect.any(String),
+        },
+      });
+    });
+
+    it('still handles and records the event when Loops fails', async () => {
+      useTx([makePlanState()], [activeIndividual]);
+      updateContact.mockRejectedValueOnce(new Error('Loops is down'));
+      const errorSpy = jest
+        .spyOn(
+          (service['email'] as unknown as { logger: { error: jest.Mock } })
+            .logger,
+          'error',
+        )
+        .mockImplementation(() => undefined);
+
+      await expect(service.processEvent(makeEvent())).resolves.toBe('handled');
+      expect(tx.insertValues).toEqual([
+        expect.objectContaining({ eventId: 'evt_1' }),
+      ]);
+      expect(errorSpy).toHaveBeenCalled();
+    });
+
+    it('skips users with no email', async () => {
+      useTx([], [{ ...activeIndividual, email: null }]);
+
+      await service.processEvent(makeEvent());
+
+      expect(updateContact).not.toHaveBeenCalled();
+    });
+
+    it('does not push for skipped event types', async () => {
+      useTx([activeIndividual], [activeIndividual]);
+
+      await service.processEvent(makeEvent({ type: 'TEST' }));
+
+      expect(updateContact).not.toHaveBeenCalled();
+    });
+
+    it('leaves the push to the reconcile for SUBSCRIBER_ALIAS, so it sends once', async () => {
+      useTx([activeIndividual], [activeIndividual]);
+      const reconcileSpy = jest
+        .spyOn(service, 'reconcileFromRc')
+        .mockResolvedValue({} as never);
+
+      await service.processEvent(makeEvent({ type: 'SUBSCRIBER_ALIAS' }));
+
+      expect(reconcileSpy).toHaveBeenCalledWith('user_abc');
+      expect(updateContact).not.toHaveBeenCalled();
+      reconcileSpy.mockRestore();
+    });
+  });
+
   describe('configurable entitlement identifiers', () => {
     it('honors a custom entitlement identifier from config', async () => {
       const customTx = makeTxMock();
@@ -322,6 +470,7 @@ describe('RevenuecatService', () => {
       const module = await Test.createTestingModule({
         providers: [
           RevenuecatService,
+          EmailService,
           { provide: DbService, useValue: { bypassRls: customBypassRls } },
           {
             provide: ApiConfigService,
@@ -415,6 +564,29 @@ describe('RevenuecatService', () => {
 
     afterEach(() => {
       fetchSpy?.mockRestore();
+    });
+
+    it('pushes the reconciled plan to Loops', async () => {
+      // Reads: plan before, existing row, plan after.
+      tx = makeTxMock({
+        selectResults: [
+          [makePlanState()],
+          [{ tier: 'free', status: null }],
+          [activeIndividual],
+        ],
+      });
+      mockFetchOnce(buildSubscriberPayload({ tierEntitlement: 'individual' }));
+
+      await service.reconcileFromRc('user_abc');
+
+      expect(updateContact).toHaveBeenCalledWith({
+        email: 'member@example.com',
+        properties: {
+          planTier: 'individual',
+          subscriptionActive: true,
+          planChangedAt: expect.any(String),
+        },
+      });
     });
 
     it('writes individual tier when RC reports an active individual entitlement', async () => {
@@ -540,6 +712,7 @@ describe('RevenuecatService', () => {
       const module: TestingModule = await Test.createTestingModule({
         providers: [
           RevenuecatService,
+          EmailService,
           { provide: DbService, useValue: { bypassRls: lifetimeBypass } },
           { provide: ApiConfigService, useValue: makeConfigMock() },
         ],
@@ -582,6 +755,7 @@ describe('RevenuecatService', () => {
       const module: TestingModule = await Test.createTestingModule({
         providers: [
           RevenuecatService,
+          EmailService,
           { provide: DbService, useValue: { bypassRls: noRowBypass } },
           { provide: ApiConfigService, useValue: makeConfigMock() },
         ],

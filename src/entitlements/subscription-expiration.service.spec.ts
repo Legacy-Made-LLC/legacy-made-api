@@ -1,5 +1,6 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { DbService } from '../db/db.service';
+import { EmailService } from '../email/email.service';
 import {
   ExpiredSubscription,
   SubscriptionExpirationService,
@@ -8,11 +9,13 @@ import {
 describe('SubscriptionExpirationService', () => {
   let service: SubscriptionExpirationService;
   let mockDbService: { bypassRls: jest.Mock };
+  let mockEmailService: { syncPlanChanges: jest.Mock };
 
   beforeEach(async () => {
     mockDbService = {
       bypassRls: jest.fn(),
     };
+    mockEmailService = { syncPlanChanges: jest.fn() };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -21,6 +24,7 @@ describe('SubscriptionExpirationService', () => {
           provide: DbService,
           useValue: mockDbService,
         },
+        { provide: EmailService, useValue: mockEmailService },
       ],
     }).compile();
 
@@ -85,20 +89,35 @@ describe('SubscriptionExpirationService', () => {
         },
       ];
 
+      // readPlanStates runs before and after the update, in the same tx.
+      const before = [{ userId: 'user-1', tier: 'individual' }];
+      const after = [{ userId: 'user-1', tier: 'free' }];
+      const orderBy = jest
+        .fn()
+        .mockResolvedValueOnce(before)
+        .mockResolvedValueOnce(after);
+      const set = jest.fn().mockReturnValue({
+        where: jest.fn().mockResolvedValue(undefined),
+      });
       mockDbService.bypassRls.mockImplementation(async (callback) => {
         const mockTx = {
-          update: jest.fn().mockReturnValue({
-            set: jest.fn().mockReturnValue({
-              where: jest.fn().mockResolvedValue(undefined),
+          select: jest.fn().mockReturnValue({
+            from: () => ({
+              innerJoin: () => ({ where: () => ({ orderBy }) }),
             }),
           }),
+          update: jest.fn().mockReturnValue({ set }),
         };
         return callback(mockTx);
       });
 
       const result = await service.downgradeExpiredSubscriptions(expired);
       expect(result).toEqual(expired);
-      expect(mockDbService.bypassRls).toHaveBeenCalled();
+      expect(set).toHaveBeenCalledWith({ tier: 'free' });
+      expect(mockEmailService.syncPlanChanges).toHaveBeenCalledWith(
+        before,
+        after,
+      );
     });
   });
 

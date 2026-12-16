@@ -3,6 +3,7 @@ import { eq } from 'drizzle-orm';
 import { ApiConfigService } from 'src/config/api-config.service';
 import { DbService } from 'src/db/db.service';
 import { EmailService } from 'src/email/email.service';
+import { planPropertiesFor } from 'src/email/loops-plan';
 import { SubscriptionTier } from 'src/entitlements';
 import { NewUser, subscriptions, users } from 'src/schema';
 
@@ -47,7 +48,7 @@ export class UsersService {
    * Creates the user with a default subscription if they don't exist yet.
    */
   async upsertUser(data: NewUser) {
-    const user = await this.db.bypassRls(async (tx) => {
+    const { user, newSubscription } = await this.db.bypassRls(async (tx) => {
       // eslint-disable-next-line @typescript-eslint/no-unused-vars
       const { id, createdAt, ...updateData } = data;
       const [upserted] = await tx
@@ -61,12 +62,13 @@ export class UsersService {
 
       // Ensure subscription exists (no-op if already present)
       const tier = this.getDefaultSubscription();
-      await tx
+      const [newSubscription] = await tx
         .insert(subscriptions)
         .values({ userId: upserted.id, tier })
-        .onConflictDoNothing();
+        .onConflictDoNothing()
+        .returning();
 
-      return upserted;
+      return { user: upserted, newSubscription };
     });
 
     if (user.email) {
@@ -77,6 +79,11 @@ export class UsersService {
           lastName: user.lastName,
           userId: user.id,
           signedUpAt: user.createdAt,
+          // Only on sign-up, so a later profile update keeps planChangedAt.
+          plan: newSubscription && {
+            ...planPropertiesFor(newSubscription),
+            planChangedAt: newSubscription.createdAt,
+          },
         });
       } catch (e) {
         this.logger.error(
