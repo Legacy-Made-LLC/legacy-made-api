@@ -132,6 +132,12 @@ describe('EmailService', () => {
         ['no Loops contact', paid, [], 'noContact'],
         ['a contact already in sync', paid, [inSyncContact], 'inSync'],
         [
+          'a contact in sync with subscriptionActive as a string',
+          paid,
+          [{ ...inSyncContact, subscriptionActive: 'true' }],
+          'inSync',
+        ],
+        [
           'a change in subscriptionActive alone',
           paid,
           [{ ...inSyncContact, subscriptionActive: false }],

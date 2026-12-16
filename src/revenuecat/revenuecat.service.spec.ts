@@ -396,6 +396,15 @@ describe('RevenuecatService', () => {
       );
     });
 
+    it('does not sync a skipped event, which wrote nothing', async () => {
+      tx = makeTxMock({ planStates: [planState] });
+
+      await expect(
+        service.processEvent(makeEvent({ type: 'TEST' })),
+      ).resolves.toBe('skipped');
+      expect(email.syncContactPlan).not.toHaveBeenCalled();
+    });
+
     it('still handles the event when Loops fails', async () => {
       tx = makeTxMock({ planStates: [planState] });
       email.syncContactPlan.mockRejectedValue(new Error('Loops is down'));
