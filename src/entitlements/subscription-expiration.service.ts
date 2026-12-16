@@ -110,12 +110,19 @@ export class SubscriptionExpirationService {
 
     const ids = expired.map((sub) => sub.id);
     const userIds = expired.map((sub) => sub.userId);
+    const gracePeriodAgo = new Date(Date.now() - SUBSCRIPTION_GRACE_PERIOD_MS);
 
     await withPlanSync(this.db, this.email, userIds, async (tx) => {
       await tx
         .update(subscriptions)
         .set({ tier: 'free' })
-        .where(inArray(subscriptions.id, ids));
+        .where(
+          and(
+            inArray(subscriptions.id, ids),
+            // Re-check: a renewal may have committed since the find.
+            lt(subscriptions.currentPeriodEnd, gracePeriodAgo),
+          ),
+        );
     });
 
     return expired;

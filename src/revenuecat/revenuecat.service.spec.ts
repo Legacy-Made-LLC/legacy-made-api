@@ -4,6 +4,7 @@ import { LoopsClient } from 'loops';
 import { ApiConfigService } from 'src/config/api-config.service';
 import { DbService } from 'src/db/db.service';
 import { EmailService } from 'src/email/email.service';
+import { subscriptions } from 'src/schema';
 import type { PlanState } from 'src/email/loops-plan';
 import { RevenuecatService } from './revenuecat.service';
 import type { RcWebhookEvent } from './dto/webhook.dto';
@@ -80,7 +81,11 @@ function makeTxMock(
     return chain;
   };
   chain.orderBy = () => chain;
-  chain.for = () => chain;
+  const lockCalls: unknown[][] = [];
+  chain.for = (...args: unknown[]) => {
+    lockCalls.push(args);
+    return chain;
+  };
   // Make the chain itself thenable so `await tx.select().from().where()`
   // resolves. Default: empty result (used by isEventProcessed); reconcile
   // tests pass `selectResult` to simulate an existing subscription row.
@@ -93,7 +98,7 @@ function makeTxMock(
     planRead = false;
     return Promise.resolve(rows).then(resolve, reject);
   };
-  return { chain, setCalls, insertValues, returning };
+  return { chain, setCalls, insertValues, returning, lockCalls };
 }
 
 /** A stored plan row as readPlanStates returns it. */
@@ -381,6 +386,8 @@ describe('RevenuecatService', () => {
       await service.processEvent(makeEvent());
 
       expect(findContact).toHaveBeenCalledWith({ email: 'member@example.com' });
+      // Only the before-read locks the subscription row.
+      expect(tx.lockCalls).toEqual([['update', { of: subscriptions }]]);
       expect(updateContact).toHaveBeenCalledTimes(1);
       expect(updateContact).toHaveBeenCalledWith({
         email: 'member@example.com',

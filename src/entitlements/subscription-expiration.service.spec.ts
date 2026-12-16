@@ -1,4 +1,5 @@
 import { Test, TestingModule } from '@nestjs/testing';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import { DbService } from '../db/db.service';
 import { EmailService } from '../email/email.service';
 import {
@@ -93,9 +94,8 @@ describe('SubscriptionExpirationService', () => {
       // it sees the downgrade only once the update has run.
       const before = [{ userId: 'user-1', tier: 'individual' }];
       const after = [{ userId: 'user-1', tier: 'free' }];
-      const set = jest.fn().mockReturnValue({
-        where: jest.fn().mockResolvedValue(undefined),
-      });
+      const where = jest.fn().mockResolvedValue(undefined);
+      const set = jest.fn().mockReturnValue({ where });
       const rows = async () => (set.mock.calls.length ? after : before);
       // The before-read locks its rows (.for); the after-read doesn't.
       const orderBy = () => Object.assign(rows(), { for: rows });
@@ -114,6 +114,10 @@ describe('SubscriptionExpirationService', () => {
       const result = await service.downgradeExpiredSubscriptions(expired);
       expect(result).toEqual(expired);
       expect(set).toHaveBeenCalledWith({ tier: 'free' });
+      // The update re-checks expiry, so a renewal since the find wins.
+      expect(new PgDialect().sqlToQuery(where.mock.calls[0][0]).sql).toContain(
+        '"subscriptions"."current_period_end" <',
+      );
       expect(mockEmailService.syncPlanChanges).toHaveBeenCalledWith(
         before,
         after,
