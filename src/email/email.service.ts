@@ -393,7 +393,8 @@ export class EmailService {
     const plan = planPropertiesFor(state);
     if (
       contact.planTier === plan.planTier &&
-      contact.subscriptionActive === plan.subscriptionActive &&
+      // String() in case Loops returns a boolean property as a string.
+      String(contact.subscriptionActive) === String(plan.subscriptionActive) &&
       contact.planChangedAt
     ) {
       return 'inSync';

@@ -111,7 +111,6 @@ export class RevenuecatService {
         .onConflictDoNothing({ target: processedRevenuecatEvents.eventId });
       return o;
     });
-    await syncStoredPlans(this.db, this.email, [event.app_user_id]);
 
     if (RECONCILE_AFTER_EVENT_TYPES.has(event.type)) {
       try {
@@ -129,6 +128,9 @@ export class RevenuecatService {
           err,
         );
       }
+    } else if (outcome === 'handled') {
+      // A reconcile syncs Loops itself; a skipped event wrote nothing.
+      await syncStoredPlans(this.db, this.email, [event.app_user_id]);
     }
 
     return outcome;

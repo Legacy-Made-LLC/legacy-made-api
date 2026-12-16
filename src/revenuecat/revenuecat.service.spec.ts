@@ -187,7 +187,6 @@ describe('RevenuecatService', () => {
           { provide: DbService, useValue: { bypassRls: lifetimeBypassRls } },
           { provide: ApiConfigService, useValue: makeConfigMock() },
           { provide: EmailService, useValue: email },
-          { provide: EmailService, useValue: email },
         ],
       }).compile();
       const lifetimeService = module.get<RevenuecatService>(RevenuecatService);
@@ -619,7 +618,6 @@ describe('RevenuecatService', () => {
           { provide: DbService, useValue: { bypassRls: lifetimeBypass } },
           { provide: ApiConfigService, useValue: makeConfigMock() },
           { provide: EmailService, useValue: email },
-          { provide: EmailService, useValue: email },
         ],
       }).compile();
       const lifetimeService = module.get<RevenuecatService>(RevenuecatService);
@@ -662,7 +660,6 @@ describe('RevenuecatService', () => {
           RevenuecatService,
           { provide: DbService, useValue: { bypassRls: noRowBypass } },
           { provide: ApiConfigService, useValue: makeConfigMock() },
-          { provide: EmailService, useValue: email },
           { provide: EmailService, useValue: email },
         ],
       }).compile();

@@ -27,7 +27,7 @@ import { ApiConfigModule } from 'src/config/api-config.module';
 import { DbService } from 'src/db/db.service';
 import { EmailModule } from 'src/email/email.module';
 import { EmailService } from 'src/email/email.service';
-import { planPropertiesFor, readPlanStates } from 'src/email/loops-plan';
+import { readPlanStates } from 'src/email/loops-plan';
 
 /**
  * Wait before each user's sync, in ms. A sync is at most two Loops requests
@@ -92,8 +92,7 @@ export async function backfillLoopsPlan(
         email.syncContactPlan(state, state.updatedAt, apply),
       );
       if (outcome === 'updated') {
-        const { planTier } = planPropertiesFor(state);
-        summary.byTier[planTier] = (summary.byTier[planTier] ?? 0) + 1;
+        summary.byTier[state.tier] = (summary.byTier[state.tier] ?? 0) + 1;
       } else {
         summary[outcome]++;
       }
