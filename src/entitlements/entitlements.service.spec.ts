@@ -2,6 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { DbService } from '../db/db.service';
 import { ApiClsService } from '../lib/api-cls.service';
 import {
+  isSubscriptionExpired,
   SUBSCRIPTION_GRACE_PERIOD_MS,
   TIER_CONFIG,
 } from './entitlements.config';
@@ -665,24 +666,22 @@ describe('EntitlementsService', () => {
   describe('isSubscriptionExpired', () => {
     it('should return false for free tier (non-expiring)', () => {
       const pastDate = new Date(Date.now() - 1000 * 60 * 60 * 48); // 48 hours ago
-      expect(service.isSubscriptionExpired('free', pastDate)).toBe(false);
+      expect(isSubscriptionExpired('free', pastDate)).toBe(false);
     });
 
     it('should return false for lifetime tier (non-expiring)', () => {
       const pastDate = new Date(Date.now() - 1000 * 60 * 60 * 48); // 48 hours ago
-      expect(service.isSubscriptionExpired('lifetime', pastDate)).toBe(false);
+      expect(isSubscriptionExpired('lifetime', pastDate)).toBe(false);
     });
 
     it('should return false for paid tier with null currentPeriodEnd', () => {
-      expect(service.isSubscriptionExpired('individual', null)).toBe(false);
+      expect(isSubscriptionExpired('individual', null)).toBe(false);
     });
 
     it('should return false for paid tier within grace period', () => {
       // Expired 12 hours ago (within 24-hour grace period)
       const recentlyExpired = new Date(Date.now() - 1000 * 60 * 60 * 12);
-      expect(service.isSubscriptionExpired('individual', recentlyExpired)).toBe(
-        false,
-      );
+      expect(isSubscriptionExpired('individual', recentlyExpired)).toBe(false);
     });
 
     it('should return true for paid tier past grace period', () => {
@@ -690,33 +689,27 @@ describe('EntitlementsService', () => {
       const expiredPastGrace = new Date(
         Date.now() - SUBSCRIPTION_GRACE_PERIOD_MS - 1000 * 60 * 60 * 12,
       );
-      expect(
-        service.isSubscriptionExpired('individual', expiredPastGrace),
-      ).toBe(true);
+      expect(isSubscriptionExpired('individual', expiredPastGrace)).toBe(true);
     });
 
     it('should return true for family tier past grace period', () => {
       const expiredPastGrace = new Date(
         Date.now() - SUBSCRIPTION_GRACE_PERIOD_MS - 1000,
       );
-      expect(service.isSubscriptionExpired('family', expiredPastGrace)).toBe(
-        true,
-      );
+      expect(isSubscriptionExpired('family', expiredPastGrace)).toBe(true);
     });
 
     it('should return false for subscription that has not expired yet', () => {
       const futureDate = new Date(Date.now() + 1000 * 60 * 60 * 24 * 30); // 30 days from now
-      expect(service.isSubscriptionExpired('individual', futureDate)).toBe(
-        false,
-      );
+      expect(isSubscriptionExpired('individual', futureDate)).toBe(false);
     });
 
     describe('status-aware behavior', () => {
       it('returns true immediately for status=expired, even with a future period end', () => {
         const future = new Date(Date.now() + 1000 * 60 * 60 * 24 * 30);
-        expect(
-          service.isSubscriptionExpired('individual', future, 'expired'),
-        ).toBe(true);
+        expect(isSubscriptionExpired('individual', future, 'expired')).toBe(
+          true,
+        );
       });
 
       it('returns false for status=in_grace_period while within currentPeriodEnd', () => {
@@ -724,11 +717,7 @@ describe('EntitlementsService', () => {
         // the user still has access with no extra buffer.
         const graceEnd = new Date(Date.now() + 1000 * 60 * 60); // 1h from now
         expect(
-          service.isSubscriptionExpired(
-            'individual',
-            graceEnd,
-            'in_grace_period',
-          ),
+          isSubscriptionExpired('individual', graceEnd, 'in_grace_period'),
         ).toBe(false);
       });
 
@@ -737,18 +726,12 @@ describe('EntitlementsService', () => {
         // active"; the status-aware path says expired.
         const graceEnd = new Date(Date.now() - 1000 * 60);
         expect(
-          service.isSubscriptionExpired(
-            'individual',
-            graceEnd,
-            'in_grace_period',
-          ),
+          isSubscriptionExpired('individual', graceEnd, 'in_grace_period'),
         ).toBe(true);
       });
 
       it('lifetime tier ignores status (never expires)', () => {
-        expect(service.isSubscriptionExpired('lifetime', null, 'expired')).toBe(
-          false,
-        );
+        expect(isSubscriptionExpired('lifetime', null, 'expired')).toBe(false);
       });
     });
   });

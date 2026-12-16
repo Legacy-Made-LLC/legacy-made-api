@@ -13,10 +13,9 @@ import {
 } from '../schema';
 import {
   ACTIVE_TRUSTED_CONTACT_STATUSES,
-  NON_EXPIRING_TIERS,
+  isSubscriptionExpired,
   PILLAR_DISPLAY_NAMES,
   QUOTA_DISPLAY_NAMES,
-  SUBSCRIPTION_GRACE_PERIOD_MS,
   TIER_CONFIG,
   UPGRADE_PATH,
 } from './entitlements.config';
@@ -215,44 +214,12 @@ export class EntitlementsService {
       const tier = subscription.tier as SubscriptionTier;
       const status = subscription.status as SubscriptionStatus | null;
 
-      if (
-        this.isSubscriptionExpired(tier, subscription.currentPeriodEnd, status)
-      ) {
+      if (isSubscriptionExpired(tier, subscription.currentPeriodEnd, status)) {
         return 'free';
       }
 
       return tier;
     });
-  }
-
-  /**
-   * Check if a subscription has expired.
-   *
-   * - Non-expiring tiers (free, lifetime) never expire.
-   * - Explicit `status === 'expired'` from the webhook wins immediately,
-   *   even if currentPeriodEnd is somehow in the future.
-   * - `status === 'in_grace_period'` honors currentPeriodEnd as-is — RC
-   *   already negotiated the provider-side grace (typically 16 days on
-   *   App Store); we don't stack our own on top.
-   * - Otherwise (status null or 'active') we add a small buffer to absorb
-   *   webhook lag and client/server clock skew.
-   */
-  isSubscriptionExpired(
-    tier: SubscriptionTier,
-    currentPeriodEnd: Date | null,
-    status: SubscriptionStatus | null = null,
-  ): boolean {
-    if (NON_EXPIRING_TIERS.includes(tier)) return false;
-    if (status === 'expired') return true;
-    if (!currentPeriodEnd) return false;
-
-    if (status === 'in_grace_period') {
-      return Date.now() > currentPeriodEnd.getTime();
-    }
-
-    const expirationWithGrace =
-      currentPeriodEnd.getTime() + SUBSCRIPTION_GRACE_PERIOD_MS;
-    return Date.now() > expirationWithGrace;
   }
 
   // ---------------------------------------------------------------------------
@@ -509,7 +476,7 @@ export class EntitlementsService {
       let tier: SubscriptionTier = 'free';
       if (subscription) {
         const rawTier = subscription.tier as SubscriptionTier;
-        tier = this.isSubscriptionExpired(
+        tier = isSubscriptionExpired(
           rawTier,
           subscription.currentPeriodEnd,
           subscription.status as SubscriptionStatus | null,
@@ -654,7 +621,7 @@ export class EntitlementsService {
         null) as SubscriptionStatus | null;
       if (subscription) {
         const rawTier = subscription.tier as SubscriptionTier;
-        tier = this.isSubscriptionExpired(
+        tier = isSubscriptionExpired(
           rawTier,
           subscription.currentPeriodEnd,
           status,

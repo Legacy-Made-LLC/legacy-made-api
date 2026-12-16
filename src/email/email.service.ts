@@ -13,6 +13,7 @@ import { InvitationUponPassingEmail } from './templates/invitation-upon-passing'
 import { EscrowEnabledEmail } from './templates/escrow-enabled';
 import { EscrowRevokedEmail } from './templates/escrow-revoked';
 import { KeyRecoveryEmail } from './templates/key-recovery';
+import { planPropertiesFor, PlanProperties, PlanState } from './loops-plan';
 
 export interface SendInvitationEmailData {
   to: string;
@@ -71,6 +72,8 @@ export interface UpdateSubscriberPropertiesData {
   firstName: string | null;
   lastName: string | null;
   signedUpAt?: Date | null;
+  /** The user's plan; planChangedAt only when the subscription row is new. */
+  plan?: PlanProperties;
 }
 
 @Injectable()
@@ -364,7 +367,56 @@ export class EmailService {
 
     await this.loops.updateContact({
       email: data.email,
-      properties,
+      properties: { ...properties, ...toLoopsPlan(data.plan) },
     });
   }
+
+  /**
+   * Bring a user's Loops contact in line with their stored plan.
+   * - Updates only when planTier or subscriptionActive differs, or the
+   *   contact has no planChangedAt yet.
+   * - Only updates an existing contact: Loops' update call would otherwise
+   *   create one, which could start the welcome series for an old user.
+   * - Throws on a Loops error; callers decide whether to catch.
+   * @param state - the user's stored plan and email
+   * @param planChangedAt - sent with an update
+   * @param apply - false to report the outcome without writing
+   */
+  async syncContactPlan(
+    state: PlanState,
+    planChangedAt: Date,
+    apply = true,
+  ): Promise<PlanSyncOutcome> {
+    if (!state.email) return 'noEmail';
+    const [contact] = await this.loops.findContact({ email: state.email });
+    if (!contact) return 'noContact';
+    const plan = planPropertiesFor(state);
+    if (
+      contact.planTier === plan.planTier &&
+      // String() in case Loops returns a boolean property as a string.
+      String(contact.subscriptionActive) === String(plan.subscriptionActive) &&
+      contact.planChangedAt
+    ) {
+      return 'inSync';
+    }
+    if (apply) {
+      await this.loops.updateContact({
+        email: state.email,
+        properties: toLoopsPlan({ ...plan, planChangedAt }),
+      });
+    }
+    return 'updated';
+  }
+}
+
+/** What syncContactPlan found or did for one user. */
+export type PlanSyncOutcome = 'noEmail' | 'noContact' | 'inSync' | 'updated';
+
+/** Loops contact properties for a plan; dates go as ISO 8601 strings. */
+function toLoopsPlan(plan: PlanProperties | undefined): ContactProperties {
+  if (!plan) return {};
+  const { planChangedAt, ...rest } = plan;
+  return planChangedAt
+    ? { ...rest, planChangedAt: planChangedAt.toISOString() }
+    : rest;
 }

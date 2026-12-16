@@ -1,5 +1,6 @@
 import {
   QuotaFeature,
+  SubscriptionStatus,
   SubscriptionTier,
   TierConfig,
 } from './entitlements.types';
@@ -15,6 +16,36 @@ export const SUBSCRIPTION_GRACE_PERIOD_MS = 24 * 60 * 60 * 1000; // 24 hours
  * These are either free or lifetime access tiers.
  */
 export const NON_EXPIRING_TIERS: SubscriptionTier[] = ['free', 'lifetime'];
+
+/**
+ * Check if a subscription has expired.
+ *
+ * - Non-expiring tiers (free, lifetime) never expire.
+ * - Explicit `status === 'expired'` from the webhook wins immediately,
+ *   even if currentPeriodEnd is somehow in the future.
+ * - `status === 'in_grace_period'` honors currentPeriodEnd as-is — RC
+ *   already negotiated the provider-side grace (typically 16 days on
+ *   App Store); we don't stack our own on top.
+ * - Otherwise (status null or 'active') we add a small buffer to absorb
+ *   webhook lag and client/server clock skew.
+ */
+export function isSubscriptionExpired(
+  tier: SubscriptionTier,
+  currentPeriodEnd: Date | null,
+  status: SubscriptionStatus | null = null,
+): boolean {
+  if (NON_EXPIRING_TIERS.includes(tier)) return false;
+  if (status === 'expired') return true;
+  if (!currentPeriodEnd) return false;
+
+  if (status === 'in_grace_period') {
+    return Date.now() > currentPeriodEnd.getTime();
+  }
+
+  const expirationWithGrace =
+    currentPeriodEnd.getTime() + SUBSCRIPTION_GRACE_PERIOD_MS;
+  return Date.now() > expirationWithGrace;
+}
 
 /**
  * Trusted-contact statuses that use one of the plan's trusted_contacts slots.

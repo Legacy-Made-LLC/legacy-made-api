@@ -3,6 +3,11 @@ import { eq } from 'drizzle-orm';
 import { ApiConfigService } from 'src/config/api-config.service';
 import { DbService } from 'src/db/db.service';
 import { EmailService } from 'src/email/email.service';
+import {
+  planPropertiesFor,
+  PlanProperties,
+  readPlanStates,
+} from 'src/email/loops-plan';
 import { SubscriptionTier } from 'src/entitlements';
 import { NewUser, subscriptions, users } from 'src/schema';
 
@@ -47,7 +52,7 @@ export class UsersService {
    * Creates the user with a default subscription if they don't exist yet.
    */
   async upsertUser(data: NewUser) {
-    const user = await this.db.bypassRls(async (tx) => {
+    const { user, plan } = await this.db.bypassRls(async (tx) => {
       // eslint-disable-next-line @typescript-eslint/no-unused-vars
       const { id, createdAt, ...updateData } = data;
       const [upserted] = await tx
@@ -61,12 +66,22 @@ export class UsersService {
 
       // Ensure subscription exists (no-op if already present)
       const tier = this.getDefaultSubscription();
-      await tx
+      const [newSubscription] = await tx
         .insert(subscriptions)
         .values({ userId: upserted.id, tier })
-        .onConflictDoNothing();
+        .onConflictDoNothing()
+        .returning();
 
-      return upserted;
+      // Send the stored plan with every contact update so a contact Loops
+      // creates later (e.g. after an email change) still gets it.
+      // planChangedAt only on sign-up, so a profile update keeps the date.
+      const [state] = await readPlanStates(tx, [upserted.id]);
+      const plan: PlanProperties | undefined = state && {
+        ...planPropertiesFor(state),
+        ...(newSubscription && { planChangedAt: newSubscription.createdAt }),
+      };
+
+      return { user: upserted, plan };
     });
 
     if (user.email) {
@@ -77,6 +92,7 @@ export class UsersService {
           lastName: user.lastName,
           userId: user.id,
           signedUpAt: user.createdAt,
+          plan,
         });
       } catch (e) {
         this.logger.error(
