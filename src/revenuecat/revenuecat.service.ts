@@ -3,7 +3,7 @@ import { and, eq, ne } from 'drizzle-orm';
 import { ApiConfigService } from 'src/config/api-config.service';
 import { DbService, type DrizzleTransaction } from 'src/db/db.service';
 import { EmailService } from 'src/email/email.service';
-import { withPlanSync } from 'src/email/loops-plan';
+import { syncStoredPlans } from 'src/email/loops-plan';
 import type { SubscriptionTier } from 'src/entitlements/entitlements.types';
 import { processedRevenuecatEvents, subscriptions } from 'src/schema';
 import type { RcWebhookEvent } from './dto/webhook.dto';
@@ -95,28 +95,23 @@ export class RevenuecatService {
    * tx commits — best-effort, since RC won't redeliver the event once
    * dedupe is recorded. A reconcile failure is logged for follow-up.
    *
-   * A plan change is pushed to Loops after commit; Loops errors never
-   * fail the event.
+   * After commit, the user's Loops contact is synced with the stored plan;
+   * Loops errors never fail the event.
    */
   async processEvent(event: RcWebhookEvent): Promise<EventOutcome> {
-    const userIds = [event.app_user_id];
-    const outcome = await withPlanSync(
-      this.db,
-      this.email,
-      userIds,
-      async (tx) => {
-        const o = await this.dispatch(tx, event);
-        await tx
-          .insert(processedRevenuecatEvents)
-          .values({
-            eventId: event.id,
-            eventType: event.type,
-            outcome: o,
-          })
-          .onConflictDoNothing({ target: processedRevenuecatEvents.eventId });
-        return o;
-      },
-    );
+    const outcome = await this.db.bypassRls(async (tx) => {
+      const o = await this.dispatch(tx, event);
+      await tx
+        .insert(processedRevenuecatEvents)
+        .values({
+          eventId: event.id,
+          eventType: event.type,
+          outcome: o,
+        })
+        .onConflictDoNothing({ target: processedRevenuecatEvents.eventId });
+      return o;
+    });
+    await syncStoredPlans(this.db, this.email, [event.app_user_id]);
 
     if (RECONCILE_AFTER_EVENT_TYPES.has(event.type)) {
       try {
@@ -397,14 +392,14 @@ export class RevenuecatService {
    * subscriber endpoint omits) — those fields are left untouched so the
    * webhook-anchored row identity survives a reconcile.
    *
-   * A plan change is pushed to Loops after commit; Loops errors never
-   * fail the reconcile.
+   * After commit, the user's Loops contact is synced with the stored plan;
+   * Loops errors never fail the reconcile.
    */
   async reconcileFromRc(userId: string): Promise<ReconcileResult> {
     const payload = await this.fetchSubscriber(userId);
     const desired = this.deriveDesiredState(payload);
 
-    return withPlanSync(this.db, this.email, [userId], async (tx) => {
+    const result = await this.db.bypassRls<ReconcileResult>(async (tx) => {
       const [existing] = await tx
         .select({
           tier: subscriptions.tier,
@@ -476,6 +471,8 @@ export class RevenuecatService {
               existing?.unsubscribeDetectedAt !== undefined,
       };
     });
+    await syncStoredPlans(this.db, this.email, [userId]);
+    return result;
   }
 
   private async fetchSubscriber(userId: string): Promise<RcSubscriberPayload> {

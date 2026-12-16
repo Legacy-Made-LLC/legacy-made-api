@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { eq, inArray } from 'drizzle-orm';
 import type { DbService, DrizzleTransaction } from 'src/db/db.service';
 import { isSubscriptionExpired } from 'src/entitlements/entitlements.config';
@@ -33,7 +34,10 @@ export interface PlanProperties {
  * @param userIds - users to read; omit to read every user
  * @returns one state per user, ordered by user ID
  */
-export function readPlanStates(tx: DrizzleTransaction, userIds?: string[]) {
+export function readPlanStates(
+  tx: DrizzleTransaction,
+  userIds?: string[],
+): Promise<PlanState[]> {
   return tx
     .select({
       userId: subscriptions.userId,
@@ -70,27 +74,34 @@ export function planPropertiesFor(
   };
 }
 
+const logger = new Logger('LoopsPlanSync');
+
 /**
- * Run a subscription write in one bypassRls transaction, then push any plan
- * change it made to Loops (after commit; Loops errors are logged, not thrown).
- * @param userIds - users whose plan the write can change
- * @param write - the write; its result is returned
+ * After a subscription write commits, bring each user's Loops contact in
+ * line with their stored plan, with planChangedAt = now on an update.
+ * Comparing against the contact makes a duplicate event a no-op and
+ * repairs a contact a failed push left stale.
+ * Never throws: a failure is logged so it can't fail the caller.
+ * @param userIds - users whose plan the write may have changed
  */
-export async function withPlanSync<T>(
+export async function syncStoredPlans(
   db: DbService,
-  email: Pick<EmailService, 'syncPlanChanges'>,
+  email: Pick<EmailService, 'syncContactPlan'>,
   userIds: string[],
-  write: (tx: DrizzleTransaction) => Promise<T>,
-): Promise<T> {
-  const { result, before, after } = await db.bypassRls(async (tx) => {
-    // Lock the rows so a concurrent write for the same user waits, then
-    // sees this one's result as its "before" and pushes only a real change.
-    const before = await readPlanStates(tx, userIds).for('update', {
-      of: subscriptions,
-    });
-    const result = await write(tx);
-    return { result, before, after: await readPlanStates(tx, userIds) };
-  });
-  await email.syncPlanChanges(before, after);
-  return result;
+): Promise<void> {
+  try {
+    const states = await db.bypassRls((tx) => readPlanStates(tx, userIds));
+    for (const state of states) {
+      try {
+        await email.syncContactPlan(state, new Date());
+      } catch (error) {
+        logger.error(
+          `Failed to sync Loops plan for user ${state.userId}`,
+          error,
+        );
+      }
+    }
+  } catch (error) {
+    logger.error('Failed to read plans for the Loops sync', error);
+  }
 }

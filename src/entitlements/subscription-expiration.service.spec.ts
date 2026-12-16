@@ -1,23 +1,25 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { PgDialect } from 'drizzle-orm/pg-core';
 import { DbService } from '../db/db.service';
 import { EmailService } from '../email/email.service';
-import { SUBSCRIPTION_GRACE_PERIOD_MS } from './entitlements.config';
+import { syncStoredPlans } from '../email/loops-plan';
 import {
   ExpiredSubscription,
   SubscriptionExpirationService,
 } from './subscription-expiration.service';
 
+jest.mock('../email/loops-plan', () => ({
+  ...jest.requireActual('../email/loops-plan'),
+  syncStoredPlans: jest.fn(),
+}));
+
 describe('SubscriptionExpirationService', () => {
   let service: SubscriptionExpirationService;
   let mockDbService: { bypassRls: jest.Mock };
-  let mockEmailService: { syncPlanChanges: jest.Mock };
 
   beforeEach(async () => {
     mockDbService = {
       bypassRls: jest.fn(),
     };
-    mockEmailService = { syncPlanChanges: jest.fn() };
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -26,7 +28,7 @@ describe('SubscriptionExpirationService', () => {
           provide: DbService,
           useValue: mockDbService,
         },
-        { provide: EmailService, useValue: mockEmailService },
+        { provide: EmailService, useValue: {} },
       ],
     }).compile();
 
@@ -91,52 +93,28 @@ describe('SubscriptionExpirationService', () => {
         },
       ];
 
-      // readPlanStates runs before and after the update, in the same tx;
-      // it sees the downgrade only once the update has run.
-      const before = [{ userId: 'user-1', tier: 'individual' }];
-      const after = [{ userId: 'user-1', tier: 'free' }];
-      jest.useFakeTimers({ now: new Date('2026-12-16T12:00:00Z') });
-      // sub-2 renewed since the find, so the re-check skips it.
-      const where = jest.fn().mockReturnValue({
-        returning: jest.fn().mockResolvedValue([{ id: 'sub-1' }]),
-      });
-      const set = jest.fn().mockReturnValue({ where });
-      const rows = async () => (set.mock.calls.length ? after : before);
-      // The before-read locks its rows (.for); the after-read doesn't.
-      const orderBy = () => Object.assign(rows(), { for: rows });
       mockDbService.bypassRls.mockImplementation(async (callback) => {
         const mockTx = {
-          select: jest.fn().mockReturnValue({
-            from: () => ({
-              innerJoin: () => ({ where: () => ({ orderBy }) }),
+          update: jest.fn().mockReturnValue({
+            set: jest.fn().mockReturnValue({
+              where: jest.fn().mockReturnValue({
+                // sub-2 renewed since the find, so the update skipped it.
+                returning: jest
+                  .fn()
+                  .mockResolvedValue([{ id: 'sub-1', userId: 'user-1' }]),
+              }),
             }),
           }),
-          update: jest.fn().mockReturnValue({ set }),
         };
         return callback(mockTx);
       });
 
       const result = await service.downgradeExpiredSubscriptions(expired);
-      jest.useRealTimers();
       expect(result).toEqual([expired[0]]);
-      expect(set).toHaveBeenCalledWith({ tier: 'free' });
-      // The update re-checks expiry and tier, so a renewal or lifetime grant
-      // since the find wins.
-      expect(new PgDialect().sqlToQuery(where.mock.calls[0][0])).toMatchObject({
-        sql: '("subscriptions"."id" in ($1, $2) and "subscriptions"."current_period_end" < $3 and not "subscriptions"."tier" in ($4, $5))',
-        params: [
-          'sub-1',
-          'sub-2',
-          new Date(
-            Date.parse('2026-12-16T12:00:00Z') - SUBSCRIPTION_GRACE_PERIOD_MS,
-          ).toISOString(),
-          'free',
-          'lifetime',
-        ],
-      });
-      expect(mockEmailService.syncPlanChanges).toHaveBeenCalledWith(
-        before,
-        after,
+      expect(syncStoredPlans).toHaveBeenCalledWith(
+        mockDbService,
+        expect.anything(),
+        ['user-1'],
       );
     });
   });

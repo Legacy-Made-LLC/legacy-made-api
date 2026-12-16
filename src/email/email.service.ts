@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { render } from '@react-email/components';
-import { Contact, ContactProperties, LoopsClient } from 'loops';
+import { ContactProperties, LoopsClient } from 'loops';
 import { Resend } from 'resend';
 import { ApiConfigService } from '../config/api-config.service';
 import { AccessLevel } from '../lib/types/cls';
@@ -372,65 +372,44 @@ export class EmailService {
   }
 
   /**
-   * Set the plan properties on a Loops contact, creating the contact if none
-   * has this email. Throws on a Loops error; callers decide whether to catch.
-   * @param email - email that identifies the Loops contact
-   */
-  async updatePlanProperties(
-    email: string,
-    plan: PlanProperties,
-  ): Promise<void> {
-    await this.loops.updateContact({ email, properties: toLoopsPlan(plan) });
-  }
-
-  /**
-   * Find the Loops contact with this email. Throws on a Loops error.
-   * @param email - email to look up
-   * @returns the contact with its properties, or undefined if there is none
-   */
-  async findLoopsContact(email: string): Promise<Contact | undefined> {
-    const [contact] = await this.loops.findContact({ email });
-    return contact;
-  }
-
-  /**
-   * Push plan changes to Loops after a subscription write.
-   * - Only users whose tier or active status changed are sent, with
-   *   planChangedAt set to now.
-   * - Only existing contacts are updated: Loops' update call would otherwise
+   * Bring a user's Loops contact in line with their stored plan.
+   * - Updates only when planTier or subscriptionActive differs, or the
+   *   contact has no planChangedAt yet.
+   * - Only updates an existing contact: Loops' update call would otherwise
    *   create one, which could start the welcome series for an old user.
-   * - Never throws: a Loops failure is logged so it can't fail the caller.
-   * @param before - states read before the write
-   * @param after - states read after the write, in the same transaction
+   * - Throws on a Loops error; callers decide whether to catch.
+   * @param state - the user's stored plan and email
+   * @param planChangedAt - sent with an update
+   * @param apply - false to report the outcome without writing
    */
-  async syncPlanChanges(
-    before: PlanState[],
-    after: PlanState[],
-  ): Promise<void> {
-    const now = new Date();
-    for (const state of after) {
-      const plan = planPropertiesFor(state);
-      const prior = before.find((b) => b.userId === state.userId);
-      const priorPlan = prior && planPropertiesFor(prior);
-      const changed =
-        priorPlan?.planTier !== plan.planTier ||
-        priorPlan.subscriptionActive !== plan.subscriptionActive;
-      if (!changed || !state.email) continue;
-      try {
-        if (!(await this.findLoopsContact(state.email))) continue;
-        await this.updatePlanProperties(state.email, {
-          ...plan,
-          planChangedAt: now,
-        });
-      } catch (error) {
-        this.logger.error(
-          `Failed to update Loops plan properties for user ${state.userId}`,
-          error,
-        );
-      }
+  async syncContactPlan(
+    state: PlanState,
+    planChangedAt: Date,
+    apply = true,
+  ): Promise<PlanSyncOutcome> {
+    if (!state.email) return 'noEmail';
+    const [contact] = await this.loops.findContact({ email: state.email });
+    if (!contact) return 'noContact';
+    const plan = planPropertiesFor(state);
+    if (
+      contact.planTier === plan.planTier &&
+      contact.subscriptionActive === plan.subscriptionActive &&
+      contact.planChangedAt
+    ) {
+      return 'inSync';
     }
+    if (apply) {
+      await this.loops.updateContact({
+        email: state.email,
+        properties: toLoopsPlan({ ...plan, planChangedAt }),
+      });
+    }
+    return 'updated';
   }
 }
+
+/** What syncContactPlan found or did for one user. */
+export type PlanSyncOutcome = 'noEmail' | 'noContact' | 'inSync' | 'updated';
 
 /** Loops contact properties for a plan; dates go as ISO 8601 strings. */
 function toLoopsPlan(plan: PlanProperties | undefined): ContactProperties {

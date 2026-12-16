@@ -1,9 +1,9 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
-import { and, inArray, lt, not, sql } from 'drizzle-orm';
+import { and, inArray, lt, not } from 'drizzle-orm';
 import { DbService } from '../db/db.service';
 import { EmailService } from '../email/email.service';
-import { withPlanSync } from '../email/loops-plan';
+import { syncStoredPlans } from '../email/loops-plan';
 import { subscriptions } from '../schema';
 import {
   NON_EXPIRING_TIERS,
@@ -15,6 +15,18 @@ export interface ExpiredSubscription {
   userId: string;
   tier: string;
   currentPeriodEnd: Date;
+}
+
+/**
+ * Subscriptions on an expiring tier whose period ended before the cutoff.
+ * A null period end never matches.
+ * @param cutoff - now minus the grace period
+ */
+function expiredWhere(cutoff: Date) {
+  return and(
+    lt(subscriptions.currentPeriodEnd, cutoff),
+    not(inArray(subscriptions.tier, NON_EXPIRING_TIERS)),
+  );
 }
 
 @Injectable()
@@ -81,26 +93,18 @@ export class SubscriptionExpirationService {
           currentPeriodEnd: subscriptions.currentPeriodEnd,
         })
         .from(subscriptions)
-        .where(
-          and(
-            // Has an expiration date set
-            sql`${subscriptions.currentPeriodEnd} IS NOT NULL`,
-            // Past the grace period
-            lt(subscriptions.currentPeriodEnd, gracePeriodAgo),
-            // Is on a paid tier (not free or lifetime)
-            not(inArray(subscriptions.tier, NON_EXPIRING_TIERS)),
-          ),
-        );
+        .where(expiredWhere(gracePeriodAgo));
 
       return expired as ExpiredSubscription[];
     });
   }
 
   /**
-   * Downgrade a list of expired subscriptions to the free tier, then push
-   * the new plan to Loops (Loops errors are logged, never thrown).
-   * Returns the subscriptions that were downgraded: a row renewed or moved
-   * to a non-expiring tier since the find is left alone and left out.
+   * Downgrade a list of expired subscriptions to the free tier, then sync
+   * each downgraded user's Loops contact (Loops errors are logged, never
+   * thrown). Expiry is re-checked in the update, so a renewal or lifetime
+   * grant since the find is left alone.
+   * @returns the subscriptions that were downgraded
    */
   async downgradeExpiredSubscriptions(
     expired: ExpiredSubscription[],
@@ -110,23 +114,21 @@ export class SubscriptionExpirationService {
     }
 
     const ids = expired.map((sub) => sub.id);
-    const userIds = expired.map((sub) => sub.userId);
     const gracePeriodAgo = new Date(Date.now() - SUBSCRIPTION_GRACE_PERIOD_MS);
 
-    const updated = await withPlanSync(this.db, this.email, userIds, (tx) =>
+    const updated = await this.db.bypassRls((tx) =>
       tx
         .update(subscriptions)
         .set({ tier: 'free' })
         .where(
-          and(
-            inArray(subscriptions.id, ids),
-            // Re-check: a renewal or lifetime grant may have committed
-            // since the find.
-            lt(subscriptions.currentPeriodEnd, gracePeriodAgo),
-            not(inArray(subscriptions.tier, NON_EXPIRING_TIERS)),
-          ),
+          and(inArray(subscriptions.id, ids), expiredWhere(gracePeriodAgo)),
         )
-        .returning({ id: subscriptions.id }),
+        .returning({ id: subscriptions.id, userId: subscriptions.userId }),
+    );
+    await syncStoredPlans(
+      this.db,
+      this.email,
+      updated.map((row) => row.userId),
     );
 
     const updatedIds = new Set(updated.map((row) => row.id));

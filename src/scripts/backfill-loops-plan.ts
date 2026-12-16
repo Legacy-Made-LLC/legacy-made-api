@@ -5,13 +5,9 @@
  *
  * - Dry run by default: reads the database and looks contacts up in Loops,
  *   writes nothing. Pass `--apply` to write.
- * - Only updates contacts that already exist in Loops. Loops' update call
- *   would otherwise create the contact, which could start the welcome series
- *   for a long-time user.
- * - Skips contacts whose planTier and subscriptionActive already match and
- *   that have planChangedAt, so it never overwrites a value the API sent
- *   correctly. A re-run fills gaps and repairs drift (e.g. a live push that
- *   failed).
+ * - Uses the API's own sync (EmailService.syncContactPlan): only existing
+ *   contacts, only when the plan differs or planChangedAt is missing. A
+ *   re-run fills gaps and repairs drift (e.g. a live push that failed).
  * - planChangedAt is the subscription row's updated_at, the closest stored
  *   time to the last plan change (a renewal also moves it).
  * - Unlike the API, it doesn't run migrations at start.
@@ -34,16 +30,17 @@ import { EmailService } from 'src/email/email.service';
 import { planPropertiesFor, readPlanStates } from 'src/email/loops-plan';
 
 /**
- * Wait before each Loops request, in ms. Requests run one at a time, so this
- * stays under 5 per second: half of Loops' 10 per second team limit, which
- * the live API shares.
+ * Wait before each user's sync, in ms. A sync is at most two Loops requests
+ * (lookup, update) and users run one at a time, so this stays at or under
+ * 5 requests per second: half of Loops' 10 per second team limit, which the
+ * live API shares.
  */
-export const REQUEST_SPACING_MS = 200;
+export const REQUEST_SPACING_MS = 400;
 
 /**
- * Run one Loops request after the spacing wait, retrying a 429 up to 5
+ * Run one user's Loops sync after the spacing wait, retrying a 429 up to 5
  * times with backoff (1 s, 2 s, 4 s...).
- * @param request - the Loops call to make
+ * @param request - the Loops calls to make
  */
 async function loopsRequest<T>(request: () => Promise<T>): Promise<T> {
   await new Promise((resolve) => setTimeout(resolve, REQUEST_SPACING_MS));
@@ -62,18 +59,18 @@ export interface BackfillSummary {
   byTier: Record<string, number>;
   noEmail: number;
   noContact: number;
-  alreadySynced: number;
+  inSync: number;
   failed: number;
 }
 
 /**
- * Set the Loops plan properties for every user with a Loops contact that
- * is missing them or has stale values.
+ * Sync every user's Loops contact with their stored plan, with
+ * planChangedAt from the subscription row's updated_at.
  * @param apply - false for a dry run: Loops is only read, never written
  */
 export async function backfillLoopsPlan(
   db: DbService,
-  email: EmailService,
+  email: Pick<EmailService, 'syncContactPlan'>,
   apply: boolean,
 ): Promise<BackfillSummary> {
   const states = await db.bypassRls((tx) => readPlanStates(tx));
@@ -82,7 +79,7 @@ export async function backfillLoopsPlan(
     byTier: {},
     noEmail: 0,
     noContact: 0,
-    alreadySynced: 0,
+    inSync: 0,
     failed: 0,
   };
 
@@ -90,35 +87,16 @@ export async function backfillLoopsPlan(
     if ((index + 1) % 100 === 0) {
       console.log(`...${index + 1} of ${states.length} users`);
     }
-    const contactEmail = state.email;
-    if (!contactEmail) {
-      summary.noEmail++;
-      continue;
-    }
     try {
-      const contact = await loopsRequest(() =>
-        email.findLoopsContact(contactEmail),
+      const outcome = await loopsRequest(() =>
+        email.syncContactPlan(state, state.updatedAt, apply),
       );
-      if (!contact) {
-        summary.noContact++;
-        continue;
+      if (outcome === 'updated') {
+        const { planTier } = planPropertiesFor(state);
+        summary.byTier[planTier] = (summary.byTier[planTier] ?? 0) + 1;
+      } else {
+        summary[outcome]++;
       }
-      const current = planPropertiesFor(state);
-      if (
-        contact.planTier === current.planTier &&
-        contact.subscriptionActive === current.subscriptionActive &&
-        contact.planChangedAt
-      ) {
-        summary.alreadySynced++;
-        continue;
-      }
-      const plan = { ...current, planChangedAt: state.updatedAt };
-      if (apply) {
-        await loopsRequest(() =>
-          email.updatePlanProperties(contactEmail, plan),
-        );
-      }
-      summary.byTier[plan.planTier] = (summary.byTier[plan.planTier] ?? 0) + 1;
     } catch (error) {
       summary.failed++;
       console.error(`User ${state.userId}: Loops request failed`, error);
@@ -171,7 +149,7 @@ async function main(): Promise<number> {
     for (const [tier, count] of Object.entries(summary.byTier)) {
       console.log(`  planTier ${tier}: ${count}`);
     }
-    console.log(`Skipped, already has planChangedAt: ${summary.alreadySynced}`);
+    console.log(`Skipped, already in sync: ${summary.inSync}`);
     console.log(`Skipped, no email: ${summary.noEmail}`);
     console.log(`Skipped, no Loops contact: ${summary.noContact}`);
     console.log(`Failed: ${summary.failed}`);
