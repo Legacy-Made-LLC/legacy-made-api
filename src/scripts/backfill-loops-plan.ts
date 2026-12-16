@@ -1,22 +1,24 @@
 /**
  * One-time backfill of the Loops plan properties (planTier,
- * subscriptionActive, planChangedAt) for every existing user, from their
- * stored subscription. New changes are pushed by the API as they happen.
+ * subscriptionActive, planChangedAt) for existing users, from their stored
+ * subscription. After deploy the API sends plan changes as they happen.
  *
  * - Dry run by default: reads the database and looks contacts up in Loops,
  *   writes nothing. Pass `--apply` to write.
  * - Only updates contacts that already exist in Loops. Loops' update call
  *   would otherwise create the contact, which could start the welcome series
  *   for a long-time user.
+ * - Skips contacts that already have planChangedAt, so it never overwrites
+ *   a value the API sent and a re-run only fills the gaps.
  * - planChangedAt is the subscription row's updated_at, the closest stored
- *   time to the last plan change.
- * - Safe to re-run: unchanged rows get the same values again.
- * - Boots like the API, so it applies any pending migrations first.
+ *   time to the last plan change (a renewal also moves it).
+ * - Unlike the API, it doesn't run migrations at start.
  *
  * Usage (after `npm run build`, with the API's environment):
- *   node dist/scripts/backfill-loops-plan          # dry run
- *   node dist/scripts/backfill-loops-plan --apply  # write
+ *   npm run loops:backfill-plan               # dry run
+ *   npm run loops:backfill-plan -- --apply    # write
  */
+import pRetry from '@n8n/p-retry';
 import { Module } from '@nestjs/common';
 import { ConfigModule } from '@nestjs/config';
 import { NestFactory } from '@nestjs/core';
@@ -24,45 +26,30 @@ import { RateLimitExceededError } from 'loops';
 import { AuthModule } from 'src/auth/auth.module';
 import { configSchema } from 'src/config';
 import { ApiConfigModule } from 'src/config/api-config.module';
-import { DbModule } from 'src/db/db.module';
 import { DbService } from 'src/db/db.service';
 import { EmailModule } from 'src/email/email.module';
 import { EmailService } from 'src/email/email.service';
 import { planPropertiesFor, readPlanStates } from 'src/email/loops-plan';
 
 /**
- * Loops allows 10 requests per second per team, shared with the live API.
- * Half of that leaves room for the API's own calls.
+ * Wait before each Loops request, in ms. Requests run one at a time, so this
+ * stays under 5 per second: half of Loops' 10 per second team limit, which
+ * the live API shares.
  */
-const MIN_REQUEST_INTERVAL_MS = 200;
-/** Retries after a 429 before giving up on a user, waiting 1 s, 2 s, 4 s... */
-const RATE_LIMIT_RETRIES = 5;
-
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
-let lastRequestAt = 0;
+export const REQUEST_SPACING_MS = 200;
 
 /**
- * Run one Loops request, spaced out to stay under the rate limit, and
- * retried with backoff on a 429.
+ * Run one Loops request after the spacing wait, retrying a 429 up to 5
+ * times with backoff (1 s, 2 s, 4 s...).
  * @param request - the Loops call to make
  */
 async function loopsRequest<T>(request: () => Promise<T>): Promise<T> {
-  for (let attempt = 0; ; attempt++) {
-    await sleep(lastRequestAt + MIN_REQUEST_INTERVAL_MS - Date.now());
-    lastRequestAt = Date.now();
-    try {
-      return await request();
-    } catch (error) {
-      if (
-        !(error instanceof RateLimitExceededError) ||
-        attempt >= RATE_LIMIT_RETRIES
-      ) {
-        throw error;
-      }
-      await sleep(1000 * 2 ** attempt);
-    }
-  }
+  await new Promise((resolve) => setTimeout(resolve, REQUEST_SPACING_MS));
+  return pRetry(request, {
+    retries: 5,
+    minTimeout: 1000,
+    shouldRetry: (error) => error instanceof RateLimitExceededError,
+  });
 }
 
 /** Counts from one backfill run. */
@@ -73,11 +60,13 @@ export interface BackfillSummary {
   byTier: Record<string, number>;
   noEmail: number;
   noContact: number;
+  alreadySynced: number;
   failed: number;
 }
 
 /**
- * Set the Loops plan properties for every user who has a Loops contact.
+ * Set the Loops plan properties for every user with a Loops contact that
+ * doesn't have them yet.
  * @param apply - false for a dry run: Loops is only read, never written
  */
 export async function backfillLoopsPlan(
@@ -91,6 +80,7 @@ export async function backfillLoopsPlan(
     byTier: {},
     noEmail: 0,
     noContact: 0,
+    alreadySynced: 0,
     failed: 0,
   };
 
@@ -104,8 +94,15 @@ export async function backfillLoopsPlan(
       continue;
     }
     try {
-      if (!(await loopsRequest(() => email.hasLoopsContact(contactEmail)))) {
+      const contact = await loopsRequest(() =>
+        email.findLoopsContact(contactEmail),
+      );
+      if (!contact) {
         summary.noContact++;
+        continue;
+      }
+      if (contact.planChangedAt) {
+        summary.alreadySynced++;
         continue;
       }
       const plan = {
@@ -139,8 +136,16 @@ async function main(): Promise<number> {
       }),
       ApiConfigModule,
       AuthModule, // provides the CLS service DbService needs
-      DbModule,
       EmailModule,
+    ],
+    providers: [
+      // DbModule's DbService runs migrations at start; a backfill must not.
+      {
+        provide: DbService,
+        useClass: class extends DbService {
+          override async onModuleInit() {}
+        },
+      },
     ],
   })
   class BackfillModule {}
@@ -162,6 +167,7 @@ async function main(): Promise<number> {
     for (const [tier, count] of Object.entries(summary.byTier)) {
       console.log(`  planTier ${tier}: ${count}`);
     }
+    console.log(`Skipped, already has planChangedAt: ${summary.alreadySynced}`);
     console.log(`Skipped, no email: ${summary.noEmail}`);
     console.log(`Skipped, no Loops contact: ${summary.noContact}`);
     console.log(`Failed: ${summary.failed}`);

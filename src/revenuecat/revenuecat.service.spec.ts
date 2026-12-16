@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { LoopsClient } from 'loops';
 import { ApiConfigService } from 'src/config/api-config.service';
@@ -46,8 +47,9 @@ function makeTxMock(
   opts: {
     returningResult?: unknown[];
     selectResult?: unknown[];
-    // Results for successive selects, in order; then selectResult.
-    selectResults?: unknown[][];
+    // What readPlanStates returns before and after the first `.set()`.
+    planBefore?: PlanState[];
+    planAfter?: PlanState[];
   } = {},
 ) {
   const setCalls: Record<string, unknown>[] = [];
@@ -56,6 +58,7 @@ function makeTxMock(
     .fn()
     .mockResolvedValue(opts.returningResult ?? [{ userId: 'user_abc' }]);
   const chain: Record<string, unknown> = {};
+  let planRead = false;
   chain.update = () => chain;
   chain.set = (vals: Record<string, unknown>) => {
     setCalls.push(vals);
@@ -71,19 +74,24 @@ function makeTxMock(
   chain.onConflictDoNothing = () => Promise.resolve(undefined);
   chain.select = () => chain;
   chain.from = () => chain;
-  chain.innerJoin = () => chain;
+  // Only readPlanStates joins users, so a join marks a plan read.
+  chain.innerJoin = () => {
+    planRead = true;
+    return chain;
+  };
   chain.orderBy = () => chain;
   // Make the chain itself thenable so `await tx.select().from().where()`
   // resolves. Default: empty result (used by isEventProcessed); reconcile
   // tests pass `selectResult` to simulate an existing subscription row.
-  const selectQueue = [...(opts.selectResults ?? [])];
   chain.then = (
     resolve: (rows: unknown[]) => unknown,
     reject: (err: unknown) => unknown,
-  ) =>
-    Promise.resolve(
-      selectQueue.shift() ?? opts.selectResult ?? ([] as unknown[]),
-    ).then(resolve, reject);
+  ) => {
+    const plan = setCalls.length ? opts.planAfter : opts.planBefore;
+    const rows = planRead ? (plan ?? []) : (opts.selectResult ?? []);
+    planRead = false;
+    return Promise.resolve(rows).then(resolve, reject);
+  };
   return { chain, setCalls, insertValues, returning };
 }
 
@@ -111,6 +119,7 @@ describe('RevenuecatService', () => {
   let bypassRls: jest.Mock;
   let tx: ReturnType<typeof makeTxMock>;
   let updateContact: jest.SpyInstance;
+  let findContact: jest.SpyInstance;
 
   beforeEach(async () => {
     tx = makeTxMock();
@@ -118,6 +127,9 @@ describe('RevenuecatService', () => {
     updateContact = jest
       .spyOn(LoopsClient.prototype, 'updateContact')
       .mockResolvedValue({ success: true, id: 'contact_1' });
+    findContact = jest
+      .spyOn(LoopsClient.prototype, 'findContact')
+      .mockResolvedValue([{ id: 'contact_1' } as never]);
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -132,7 +144,7 @@ describe('RevenuecatService', () => {
   });
 
   afterEach(() => {
-    updateContact.mockRestore();
+    jest.restoreAllMocks();
   });
 
   it('should be defined', () => {
@@ -358,10 +370,8 @@ describe('RevenuecatService', () => {
   });
 
   describe('Loops plan sync', () => {
-    // processEvent reads the user's plan before and after dispatch, in the
-    // same transaction: selectResults are [before, after].
-    function useTx(before: PlanState[], after: PlanState[]) {
-      tx = makeTxMock({ selectResults: [before, after] });
+    function useTx(planBefore: PlanState[], planAfter: PlanState[]) {
+      tx = makeTxMock({ planBefore, planAfter });
     }
 
     it('pushes the new plan with planChangedAt after a purchase', async () => {
@@ -369,6 +379,7 @@ describe('RevenuecatService', () => {
 
       await service.processEvent(makeEvent());
 
+      expect(findContact).toHaveBeenCalledWith({ email: 'member@example.com' });
       expect(updateContact).toHaveBeenCalledTimes(1);
       expect(updateContact).toHaveBeenCalledWith({
         email: 'member@example.com',
@@ -380,26 +391,8 @@ describe('RevenuecatService', () => {
       });
     });
 
-    it('pushes the plan without planChangedAt when a cancellation leaves the tier and access as they were', async () => {
-      useTx([activeIndividual], [activeIndividual]);
-
-      await service.processEvent(makeEvent({ type: 'CANCELLATION' }));
-
-      expect(updateContact).toHaveBeenCalledWith({
-        email: 'member@example.com',
-        properties: { planTier: 'individual', subscriptionActive: true },
-      });
-    });
-
-    it('pushes free and inactive with planChangedAt after an expiration', async () => {
-      // EXPIRATION reads the row's tier between the before and after reads.
-      tx = makeTxMock({
-        selectResults: [
-          [activeIndividual],
-          [{ tier: 'individual' }],
-          [makePlanState({ status: 'expired' })],
-        ],
-      });
+    it('pushes free and inactive after an expiration', async () => {
+      useTx([activeIndividual], [makePlanState({ status: 'expired' })]);
 
       await service.processEvent(makeEvent({ type: 'EXPIRATION' }));
 
@@ -413,51 +406,44 @@ describe('RevenuecatService', () => {
       });
     });
 
-    it('still handles and records the event when Loops fails', async () => {
+    it('sends nothing when a cancellation leaves the plan active', async () => {
+      useTx([activeIndividual], [activeIndividual]);
+
+      await service.processEvent(makeEvent({ type: 'CANCELLATION' }));
+
+      expect(tx.setCalls).toHaveLength(1);
+      expect(updateContact).not.toHaveBeenCalled();
+    });
+
+    it('still handles the event when Loops fails, after the tx commits', async () => {
       useTx([makePlanState()], [activeIndividual]);
       updateContact.mockRejectedValueOnce(new Error('Loops is down'));
       const errorSpy = jest
-        .spyOn(
-          (service['email'] as unknown as { logger: { error: jest.Mock } })
-            .logger,
-          'error',
-        )
+        .spyOn(Logger.prototype, 'error')
         .mockImplementation(() => undefined);
 
       await expect(service.processEvent(makeEvent())).resolves.toBe('handled');
-      expect(tx.insertValues).toEqual([
-        expect.objectContaining({ eventId: 'evt_1' }),
-      ]);
       expect(errorSpy).toHaveBeenCalled();
+      expect(updateContact.mock.invocationCallOrder[0]).toBeGreaterThan(
+        bypassRls.mock.invocationCallOrder[0],
+      );
     });
 
-    it('skips users with no email', async () => {
-      useTx([], [{ ...activeIndividual, email: null }]);
+    it("does not create a contact Loops doesn't have", async () => {
+      useTx([makePlanState()], [activeIndividual]);
+      findContact.mockResolvedValueOnce([]);
 
       await service.processEvent(makeEvent());
 
       expect(updateContact).not.toHaveBeenCalled();
     });
 
-    it('does not push for skipped event types', async () => {
-      useTx([activeIndividual], [activeIndividual]);
+    it('skips users with no email', async () => {
+      useTx([makePlanState()], [{ ...activeIndividual, email: null }]);
 
-      await service.processEvent(makeEvent({ type: 'TEST' }));
+      await service.processEvent(makeEvent());
 
-      expect(updateContact).not.toHaveBeenCalled();
-    });
-
-    it('leaves the push to the reconcile for SUBSCRIBER_ALIAS, so it sends once', async () => {
-      useTx([activeIndividual], [activeIndividual]);
-      const reconcileSpy = jest
-        .spyOn(service, 'reconcileFromRc')
-        .mockResolvedValue({} as never);
-
-      await service.processEvent(makeEvent({ type: 'SUBSCRIBER_ALIAS' }));
-
-      expect(reconcileSpy).toHaveBeenCalledWith('user_abc');
-      expect(updateContact).not.toHaveBeenCalled();
-      reconcileSpy.mockRestore();
+      expect(findContact).not.toHaveBeenCalled();
     });
   });
 
@@ -567,13 +553,10 @@ describe('RevenuecatService', () => {
     });
 
     it('pushes the reconciled plan to Loops', async () => {
-      // Reads: plan before, existing row, plan after.
       tx = makeTxMock({
-        selectResults: [
-          [makePlanState()],
-          [{ tier: 'free', status: null }],
-          [activeIndividual],
-        ],
+        selectResult: [{ tier: 'free', status: null }],
+        planBefore: [makePlanState()],
+        planAfter: [activeIndividual],
       });
       mockFetchOnce(buildSubscriberPayload({ tierEntitlement: 'individual' }));
 

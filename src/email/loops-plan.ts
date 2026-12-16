@@ -1,11 +1,12 @@
 import { eq, inArray } from 'drizzle-orm';
-import type { DrizzleTransaction } from 'src/db/db.service';
+import type { DbService, DrizzleTransaction } from 'src/db/db.service';
 import { isSubscriptionExpired } from 'src/entitlements/entitlements.config';
 import type {
   SubscriptionStatus,
   SubscriptionTier,
 } from 'src/entitlements/entitlements.types';
 import { subscriptions, users } from 'src/schema';
+import type { EmailService } from './email.service';
 
 /** A user's stored subscription, with the email that identifies their Loops contact. */
 export interface PlanState {
@@ -70,4 +71,25 @@ export function planPropertiesFor(
         state.status as SubscriptionStatus | null,
       ),
   };
+}
+
+/**
+ * Run a subscription write in one bypassRls transaction, then push any plan
+ * change it made to Loops (after commit; Loops errors are logged, not thrown).
+ * @param userIds - users whose plan the write can change
+ * @param write - the write; its result is returned
+ */
+export async function withPlanSync<T>(
+  db: DbService,
+  email: Pick<EmailService, 'syncPlanChanges'>,
+  userIds: string[],
+  write: (tx: DrizzleTransaction) => Promise<T>,
+): Promise<T> {
+  const { result, before, after } = await db.bypassRls(async (tx) => {
+    const before = await readPlanStates(tx, userIds);
+    const result = await write(tx);
+    return { result, before, after: await readPlanStates(tx, userIds) };
+  });
+  await email.syncPlanChanges(before, after);
+  return result;
 }

@@ -3,7 +3,7 @@ import { Cron, CronExpression } from '@nestjs/schedule';
 import { and, inArray, lt, not, sql } from 'drizzle-orm';
 import { DbService } from '../db/db.service';
 import { EmailService } from '../email/email.service';
-import { readPlanStates } from '../email/loops-plan';
+import { withPlanSync } from '../email/loops-plan';
 import { subscriptions } from '../schema';
 import {
   NON_EXPIRING_TIERS,
@@ -111,15 +111,12 @@ export class SubscriptionExpirationService {
     const ids = expired.map((sub) => sub.id);
     const userIds = expired.map((sub) => sub.userId);
 
-    const { before, after } = await this.db.bypassRls(async (tx) => {
-      const before = await readPlanStates(tx, userIds);
+    await withPlanSync(this.db, this.email, userIds, async (tx) => {
       await tx
         .update(subscriptions)
         .set({ tier: 'free' })
         .where(inArray(subscriptions.id, ids));
-      return { before, after: await readPlanStates(tx, userIds) };
     });
-    await this.email.syncPlanChanges(before, after);
 
     return expired;
   }

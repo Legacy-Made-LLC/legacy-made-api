@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { LoopsClient } from 'loops';
 import { ApiConfigService } from '../config/api-config.service';
@@ -55,15 +56,19 @@ describe('EmailService', () => {
 
   describe('Loops plan properties', () => {
     let updateContact: jest.SpyInstance;
+    let findContact: jest.SpyInstance;
 
     beforeEach(() => {
       updateContact = jest
         .spyOn(LoopsClient.prototype, 'updateContact')
         .mockResolvedValue({ success: true, id: 'contact-1' });
+      findContact = jest
+        .spyOn(LoopsClient.prototype, 'findContact')
+        .mockResolvedValue([{ id: 'contact-1' } as never]);
     });
 
     afterEach(() => {
-      updateContact.mockRestore();
+      jest.restoreAllMocks();
     });
 
     it('sends planChangedAt as an ISO 8601 string, identified by email', async () => {
@@ -107,12 +112,13 @@ describe('EmailService', () => {
       });
     });
 
-    it('syncPlanChanges sets planChangedAt only for users whose plan changed', async () => {
-      const paid = {
-        tier: 'individual',
-        status: 'active',
-        currentPeriodEnd: new Date(Date.now() + 30 * DAY_MS),
-      };
+    const paid = {
+      tier: 'individual',
+      status: 'active',
+      currentPeriodEnd: new Date(Date.now() + 30 * DAY_MS),
+    };
+
+    it('syncPlanChanges pushes only the users whose plan changed', async () => {
       await service.syncPlanChanges(
         [makePlanState(), makePlanState({ userId: 'user-2', ...paid })],
         [
@@ -125,6 +131,7 @@ describe('EmailService', () => {
         ],
       );
 
+      expect(updateContact).toHaveBeenCalledTimes(1);
       expect(updateContact).toHaveBeenCalledWith({
         email: 'member@example.com',
         properties: {
@@ -133,16 +140,37 @@ describe('EmailService', () => {
           planChangedAt: expect.any(String),
         },
       });
+    });
+
+    it('syncPlanChanges treats a change in subscriptionActive alone as a change', async () => {
+      await service.syncPlanChanges(
+        [makePlanState(paid)],
+        [makePlanState({ ...paid, status: 'expired' })],
+      );
+
       expect(updateContact).toHaveBeenCalledWith({
-        email: 'two@example.com',
-        properties: { planTier: 'individual', subscriptionActive: true },
+        email: 'member@example.com',
+        properties: {
+          planTier: 'individual',
+          subscriptionActive: false,
+          planChangedAt: expect.any(String),
+        },
       });
+    });
+
+    it('syncPlanChanges never creates a contact Loops does not have', async () => {
+      findContact.mockResolvedValueOnce([]);
+
+      await service.syncPlanChanges([], [makePlanState(paid)]);
+
+      expect(findContact).toHaveBeenCalledWith({ email: 'member@example.com' });
+      expect(updateContact).not.toHaveBeenCalled();
     });
 
     it('syncPlanChanges logs a Loops failure, keeps going, and never throws', async () => {
       updateContact.mockRejectedValueOnce(new Error('Loops is down'));
       const errorSpy = jest
-        .spyOn(service['logger'], 'error')
+        .spyOn(Logger.prototype, 'error')
         .mockImplementation(() => undefined);
 
       await expect(

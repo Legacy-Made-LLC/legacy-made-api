@@ -63,8 +63,20 @@ describe('UsersService', () => {
       createdAt: new Date('2026-12-01T12:00:00Z'),
     };
 
-    /** A tx whose subscription insert returns `insertedSubscriptions`. */
-    function mockTx(insertedSubscriptions: unknown[]) {
+    const freePlan = {
+      userId: user.id,
+      email: user.email,
+      tier: 'free',
+      status: null,
+      currentPeriodEnd: null,
+      updatedAt: user.createdAt,
+    };
+
+    /**
+     * A tx whose subscription insert returns `insertedSubscriptions` and
+     * whose plan read returns `storedPlans`.
+     */
+    function mockTx(insertedSubscriptions: unknown[], storedPlans: unknown[]) {
       const returning = jest
         .fn()
         .mockResolvedValueOnce([user])
@@ -75,19 +87,17 @@ describe('UsersService', () => {
         onConflictDoUpdate: () => chain,
         onConflictDoNothing: () => chain,
         returning,
+        select: () => chain,
+        from: () => chain,
+        innerJoin: () => chain,
+        where: () => chain,
+        orderBy: () => Promise.resolve(storedPlans),
       };
       bypassRls.mockImplementation((fn: (tx: unknown) => unknown) => fn(chain));
     }
 
-    it('sends the new free plan with the Loops contact at sign-up', async () => {
-      mockTx([
-        {
-          tier: 'free',
-          status: null,
-          currentPeriodEnd: null,
-          createdAt: user.createdAt,
-        },
-      ]);
+    it('sends the new free plan with planChangedAt at sign-up', async () => {
+      mockTx([{ createdAt: user.createdAt }], [freePlan]);
 
       await service.upsertUser(user);
 
@@ -103,13 +113,18 @@ describe('UsersService', () => {
       );
     });
 
-    it('leaves the plan out on a later profile update', async () => {
-      mockTx([]);
+    it('sends the stored plan without planChangedAt on a later profile update', async () => {
+      mockTx(
+        [],
+        [{ ...freePlan, tier: 'lifetime', updatedAt: new Date('2026-12-05') }],
+      );
 
       await service.upsertUser(user);
 
       expect(updateSubscriberProperties).toHaveBeenCalledWith(
-        expect.objectContaining({ plan: undefined }),
+        expect.objectContaining({
+          plan: { planTier: 'lifetime', subscriptionActive: true },
+        }),
       );
     });
   });

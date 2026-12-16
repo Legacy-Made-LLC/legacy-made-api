@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { render } from '@react-email/components';
-import { ContactProperties, LoopsClient } from 'loops';
+import { Contact, ContactProperties, LoopsClient } from 'loops';
 import { Resend } from 'resend';
 import { ApiConfigService } from '../config/api-config.service';
 import { AccessLevel } from '../lib/types/cls';
@@ -72,7 +72,7 @@ export interface UpdateSubscriberPropertiesData {
   firstName: string | null;
   lastName: string | null;
   signedUpAt?: Date | null;
-  /** Set when the user's subscription row was just created. */
+  /** The user's plan; planChangedAt only when the subscription row is new. */
   plan?: PlanProperties;
 }
 
@@ -384,19 +384,21 @@ export class EmailService {
   }
 
   /**
-   * Whether Loops has a contact with this email. Throws on a Loops error.
+   * Find the Loops contact with this email. Throws on a Loops error.
    * @param email - email to look up
+   * @returns the contact with its properties, or undefined if there is none
    */
-  async hasLoopsContact(email: string): Promise<boolean> {
-    const contacts = await this.loops.findContact({ email });
-    return contacts.length > 0;
+  async findLoopsContact(email: string): Promise<Contact | undefined> {
+    const [contact] = await this.loops.findContact({ email });
+    return contact;
   }
 
   /**
-   * Push each user's plan to Loops after a subscription write.
-   * - planChangedAt is set to now only when the tier or active status differs
-   *   from `before` (or the user had no state before).
-   * - Users without an email are skipped.
+   * Push plan changes to Loops after a subscription write.
+   * - Only users whose tier or active status changed are sent, with
+   *   planChangedAt set to now.
+   * - Only existing contacts are updated: Loops' update call would otherwise
+   *   create one, which could start the welcome series for an old user.
    * - Never throws: a Loops failure is logged so it can't fail the caller.
    * @param before - states read before the write
    * @param after - states read after the write, in the same transaction
@@ -407,17 +409,19 @@ export class EmailService {
   ): Promise<void> {
     const now = new Date();
     for (const state of after) {
-      if (!state.email) continue;
       const plan = planPropertiesFor(state);
       const prior = before.find((b) => b.userId === state.userId);
+      // A user with no prior state counts as changed.
       const priorPlan = prior && planPropertiesFor(prior);
       const changed =
         priorPlan?.planTier !== plan.planTier ||
         priorPlan.subscriptionActive !== plan.subscriptionActive;
+      if (!changed || !state.email) continue;
       try {
+        if (!(await this.findLoopsContact(state.email))) continue;
         await this.updatePlanProperties(state.email, {
           ...plan,
-          ...(changed && { planChangedAt: now }),
+          planChangedAt: now,
         });
       } catch (error) {
         this.logger.error(

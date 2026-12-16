@@ -2,7 +2,7 @@ import { RateLimitExceededError } from 'loops';
 import type { DbService } from 'src/db/db.service';
 import type { EmailService } from 'src/email/email.service';
 import type { PlanState } from 'src/email/loops-plan';
-import { backfillLoopsPlan } from './backfill-loops-plan';
+import { backfillLoopsPlan, REQUEST_SPACING_MS } from './backfill-loops-plan';
 
 const updatedAt = new Date('2026-03-01T10:00:00Z');
 
@@ -28,11 +28,27 @@ describe('backfillLoopsPlan', () => {
     }),
     makePlanState({ userId: 'user-3', email: null }),
     makePlanState({ userId: 'user-4', email: 'not-in-loops@example.com' }),
+    makePlanState({ userId: 'user-5', email: 'synced@example.com' }),
   ];
   let db: DbService;
-  let email: { hasLoopsContact: jest.Mock; updatePlanProperties: jest.Mock };
+  let email: { findLoopsContact: jest.Mock; updatePlanProperties: jest.Mock };
+  /** Fake-clock time of each Loops request, in ms. */
+  let requestTimes: number[];
+
+  /** Run the backfill to the end on the fake clock. */
+  async function run(apply: boolean) {
+    const result = backfillLoopsPlan(
+      db,
+      email as unknown as EmailService,
+      apply,
+    );
+    await jest.runAllTimersAsync();
+    return result;
+  }
 
   beforeEach(() => {
+    jest.useFakeTimers({ now: 0 });
+    requestTimes = [];
     // readPlanStates ends in orderBy; the tx mock resolves it to the states.
     const tx = {
       select: () => tx,
@@ -45,35 +61,41 @@ describe('backfillLoopsPlan', () => {
       bypassRls: (fn: (t: unknown) => unknown) => fn(tx),
     } as unknown as DbService;
     email = {
-      hasLoopsContact: jest.fn(
-        async (address: string) => address !== 'not-in-loops@example.com',
-      ),
-      updatePlanProperties: jest.fn().mockResolvedValue(undefined),
+      findLoopsContact: jest.fn(async (address: string) => {
+        requestTimes.push(Date.now());
+        if (address === 'not-in-loops@example.com') return undefined;
+        return address === 'synced@example.com'
+          ? { id: 'c', planChangedAt: '2026-12-01T00:00:00.000Z' }
+          : { id: 'c' };
+      }),
+      updatePlanProperties: jest.fn(async () => {
+        requestTimes.push(Date.now());
+      }),
     };
     jest.spyOn(console, 'error').mockImplementation(() => undefined);
   });
 
-  afterEach(() => jest.restoreAllMocks());
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+  });
 
   it('dry run counts the contacts it would update and writes nothing', async () => {
-    const summary = await backfillLoopsPlan(
-      db,
-      email as unknown as EmailService,
-      false,
-    );
+    const summary = await run(false);
 
     expect(email.updatePlanProperties).not.toHaveBeenCalled();
     expect(summary).toEqual({
-      users: 4,
+      users: 5,
       byTier: { free: 1, lifetime: 1 },
       noEmail: 1,
       noContact: 1,
+      alreadySynced: 1,
       failed: 0,
     });
   });
 
-  it('--apply updates only existing contacts, with planChangedAt from updated_at', async () => {
-    await backfillLoopsPlan(db, email as unknown as EmailService, true);
+  it('--apply updates only contacts without the plan, with planChangedAt from updated_at', async () => {
+    await run(true);
 
     expect(email.updatePlanProperties).toHaveBeenCalledTimes(2);
     expect(email.updatePlanProperties).toHaveBeenCalledWith('two@example.com', {
@@ -81,26 +103,45 @@ describe('backfillLoopsPlan', () => {
       subscriptionActive: true,
       planChangedAt: updatedAt,
     });
-    expect(email.updatePlanProperties).not.toHaveBeenCalledWith(
-      'not-in-loops@example.com',
-      expect.anything(),
-    );
+    for (const skipped of ['not-in-loops@example.com', 'synced@example.com']) {
+      expect(email.updatePlanProperties).not.toHaveBeenCalledWith(
+        skipped,
+        expect.anything(),
+      );
+    }
+  });
+
+  it('spaces Loops requests at least REQUEST_SPACING_MS apart', async () => {
+    await run(true);
+
+    // 4 lookups + 2 updates.
+    expect(requestTimes).toHaveLength(6);
+    requestTimes.forEach((time, index) => {
+      const previous = index === 0 ? 0 : requestTimes[index - 1];
+      expect(time - previous).toBeGreaterThanOrEqual(REQUEST_SPACING_MS);
+    });
   });
 
   it('retries a rate-limited request, then counts a hard failure and goes on', async () => {
-    email.hasLoopsContact
-      .mockRejectedValueOnce(new RateLimitExceededError(10, 0))
-      .mockResolvedValueOnce(true)
+    email.findLoopsContact
+      .mockImplementationOnce(async () => {
+        requestTimes.push(Date.now());
+        throw new RateLimitExceededError(10, 0);
+      })
+      .mockImplementationOnce(async () => {
+        requestTimes.push(Date.now());
+        return { id: 'c' };
+      })
       .mockRejectedValueOnce(new Error('Loops is down'));
 
-    const summary = await backfillLoopsPlan(
-      db,
-      email as unknown as EmailService,
-      true,
-    );
+    const summary = await run(true);
 
-    // user-1: 429 then retried; user-2: failed; user-4: no contact.
+    // The retry waits out the 1 s backoff after the 429.
+    expect(requestTimes[1] - requestTimes[0]).toBeGreaterThanOrEqual(1000);
+    // user-1: 429 then retried; user-2: failed; user-4: no contact;
+    // user-5: already synced.
     expect(summary.failed).toBe(1);
+    expect(summary.alreadySynced).toBe(1);
     expect(summary.byTier).toEqual({ free: 1 });
     expect(email.updatePlanProperties).toHaveBeenCalledWith(
       'one@example.com',

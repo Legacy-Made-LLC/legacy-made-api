@@ -89,16 +89,16 @@ describe('SubscriptionExpirationService', () => {
         },
       ];
 
-      // readPlanStates runs before and after the update, in the same tx.
+      // readPlanStates runs before and after the update, in the same tx;
+      // it sees the downgrade only once the update has run.
       const before = [{ userId: 'user-1', tier: 'individual' }];
       const after = [{ userId: 'user-1', tier: 'free' }];
-      const orderBy = jest
-        .fn()
-        .mockResolvedValueOnce(before)
-        .mockResolvedValueOnce(after);
       const set = jest.fn().mockReturnValue({
         where: jest.fn().mockResolvedValue(undefined),
       });
+      const orderBy = jest.fn(async () =>
+        set.mock.calls.length ? after : before,
+      );
       mockDbService.bypassRls.mockImplementation(async (callback) => {
         const mockTx = {
           select: jest.fn().mockReturnValue({
