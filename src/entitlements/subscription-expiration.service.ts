@@ -99,7 +99,8 @@ export class SubscriptionExpirationService {
   /**
    * Downgrade a list of expired subscriptions to the free tier, then push
    * the new plan to Loops (Loops errors are logged, never thrown).
-   * Returns the list of subscriptions that were downgraded.
+   * Returns the subscriptions that were downgraded: a row renewed or moved
+   * to a non-expiring tier since the find is left alone and left out.
    */
   async downgradeExpiredSubscriptions(
     expired: ExpiredSubscription[],
@@ -112,19 +113,23 @@ export class SubscriptionExpirationService {
     const userIds = expired.map((sub) => sub.userId);
     const gracePeriodAgo = new Date(Date.now() - SUBSCRIPTION_GRACE_PERIOD_MS);
 
-    await withPlanSync(this.db, this.email, userIds, async (tx) => {
-      await tx
+    const updated = await withPlanSync(this.db, this.email, userIds, (tx) =>
+      tx
         .update(subscriptions)
         .set({ tier: 'free' })
         .where(
           and(
             inArray(subscriptions.id, ids),
-            // Re-check: a renewal may have committed since the find.
+            // Re-check: a renewal or lifetime grant may have committed
+            // since the find.
             lt(subscriptions.currentPeriodEnd, gracePeriodAgo),
+            not(inArray(subscriptions.tier, NON_EXPIRING_TIERS)),
           ),
-        );
-    });
+        )
+        .returning({ id: subscriptions.id }),
+    );
 
-    return expired;
+    const updatedIds = new Set(updated.map((row) => row.id));
+    return expired.filter((sub) => updatedIds.has(sub.id));
   }
 }

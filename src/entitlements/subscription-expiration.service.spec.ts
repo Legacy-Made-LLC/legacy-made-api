@@ -2,6 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import { DbService } from '../db/db.service';
 import { EmailService } from '../email/email.service';
+import { SUBSCRIPTION_GRACE_PERIOD_MS } from './entitlements.config';
 import {
   ExpiredSubscription,
   SubscriptionExpirationService,
@@ -94,7 +95,11 @@ describe('SubscriptionExpirationService', () => {
       // it sees the downgrade only once the update has run.
       const before = [{ userId: 'user-1', tier: 'individual' }];
       const after = [{ userId: 'user-1', tier: 'free' }];
-      const where = jest.fn().mockResolvedValue(undefined);
+      jest.useFakeTimers({ now: new Date('2026-12-16T12:00:00Z') });
+      // sub-2 renewed since the find, so the re-check skips it.
+      const where = jest.fn().mockReturnValue({
+        returning: jest.fn().mockResolvedValue([{ id: 'sub-1' }]),
+      });
       const set = jest.fn().mockReturnValue({ where });
       const rows = async () => (set.mock.calls.length ? after : before);
       // The before-read locks its rows (.for); the after-read doesn't.
@@ -112,12 +117,23 @@ describe('SubscriptionExpirationService', () => {
       });
 
       const result = await service.downgradeExpiredSubscriptions(expired);
-      expect(result).toEqual(expired);
+      jest.useRealTimers();
+      expect(result).toEqual([expired[0]]);
       expect(set).toHaveBeenCalledWith({ tier: 'free' });
-      // The update re-checks expiry, so a renewal since the find wins.
-      expect(new PgDialect().sqlToQuery(where.mock.calls[0][0]).sql).toContain(
-        '"subscriptions"."current_period_end" <',
-      );
+      // The update re-checks expiry and tier, so a renewal or lifetime grant
+      // since the find wins.
+      expect(new PgDialect().sqlToQuery(where.mock.calls[0][0])).toMatchObject({
+        sql: '("subscriptions"."id" in ($1, $2) and "subscriptions"."current_period_end" < $3 and not "subscriptions"."tier" in ($4, $5))',
+        params: [
+          'sub-1',
+          'sub-2',
+          new Date(
+            Date.parse('2026-12-16T12:00:00Z') - SUBSCRIPTION_GRACE_PERIOD_MS,
+          ).toISOString(),
+          'free',
+          'lifetime',
+        ],
+      });
       expect(mockEmailService.syncPlanChanges).toHaveBeenCalledWith(
         before,
         after,
