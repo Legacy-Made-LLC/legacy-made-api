@@ -8,8 +8,10 @@
  * - Only updates contacts that already exist in Loops. Loops' update call
  *   would otherwise create the contact, which could start the welcome series
  *   for a long-time user.
- * - Skips contacts that already have planChangedAt, so it never overwrites
- *   a value the API sent and a re-run only fills the gaps.
+ * - Skips contacts whose planTier and subscriptionActive already match and
+ *   that have planChangedAt, so it never overwrites a value the API sent
+ *   correctly. A re-run fills gaps and repairs drift (e.g. a live push that
+ *   failed).
  * - planChangedAt is the subscription row's updated_at, the closest stored
  *   time to the last plan change (a renewal also moves it).
  * - Unlike the API, it doesn't run migrations at start.
@@ -66,7 +68,7 @@ export interface BackfillSummary {
 
 /**
  * Set the Loops plan properties for every user with a Loops contact that
- * doesn't have them yet.
+ * is missing them or has stale values.
  * @param apply - false for a dry run: Loops is only read, never written
  */
 export async function backfillLoopsPlan(
@@ -101,14 +103,16 @@ export async function backfillLoopsPlan(
         summary.noContact++;
         continue;
       }
-      if (contact.planChangedAt) {
+      const current = planPropertiesFor(state);
+      if (
+        contact.planTier === current.planTier &&
+        contact.subscriptionActive === current.subscriptionActive &&
+        contact.planChangedAt
+      ) {
         summary.alreadySynced++;
         continue;
       }
-      const plan = {
-        ...planPropertiesFor(state),
-        planChangedAt: state.updatedAt,
-      };
+      const plan = { ...current, planChangedAt: state.updatedAt };
       if (apply) {
         await loopsRequest(() =>
           email.updatePlanProperties(contactEmail, plan),

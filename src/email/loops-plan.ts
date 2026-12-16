@@ -33,10 +33,7 @@ export interface PlanProperties {
  * @param userIds - users to read; omit to read every user
  * @returns one state per user, ordered by user ID
  */
-export function readPlanStates(
-  tx: DrizzleTransaction,
-  userIds?: string[],
-): Promise<PlanState[]> {
+export function readPlanStates(tx: DrizzleTransaction, userIds?: string[]) {
   return tx
     .select({
       userId: subscriptions.userId,
@@ -86,7 +83,11 @@ export async function withPlanSync<T>(
   write: (tx: DrizzleTransaction) => Promise<T>,
 ): Promise<T> {
   const { result, before, after } = await db.bypassRls(async (tx) => {
-    const before = await readPlanStates(tx, userIds);
+    // Lock the rows so a concurrent write for the same user waits, then
+    // sees this one's result as its "before" and pushes only a real change.
+    const before = await readPlanStates(tx, userIds).for('update', {
+      of: subscriptions,
+    });
     const result = await write(tx);
     return { result, before, after: await readPlanStates(tx, userIds) };
   });

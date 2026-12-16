@@ -411,7 +411,6 @@ export class EmailService {
     for (const state of after) {
       const plan = planPropertiesFor(state);
       const prior = before.find((b) => b.userId === state.userId);
-      // A user with no prior state counts as changed.
       const priorPlan = prior && planPropertiesFor(prior);
       const changed =
         priorPlan?.planTier !== plan.planTier ||

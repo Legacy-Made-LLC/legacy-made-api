@@ -29,6 +29,11 @@ describe('backfillLoopsPlan', () => {
     makePlanState({ userId: 'user-3', email: null }),
     makePlanState({ userId: 'user-4', email: 'not-in-loops@example.com' }),
     makePlanState({ userId: 'user-5', email: 'synced@example.com' }),
+    makePlanState({
+      userId: 'user-6',
+      email: 'stale@example.com',
+      tier: 'lifetime',
+    }),
   ];
   let db: DbService;
   let email: { findLoopsContact: jest.Mock; updatePlanProperties: jest.Mock };
@@ -64,8 +69,14 @@ describe('backfillLoopsPlan', () => {
       findLoopsContact: jest.fn(async (address: string) => {
         requestTimes.push(Date.now());
         if (address === 'not-in-loops@example.com') return undefined;
-        return address === 'synced@example.com'
-          ? { id: 'c', planChangedAt: '2026-12-01T00:00:00.000Z' }
+        // synced: matches its free plan; stale: a missed upgrade to lifetime.
+        return ['synced@example.com', 'stale@example.com'].includes(address)
+          ? {
+              id: 'c',
+              planTier: 'free',
+              subscriptionActive: false,
+              planChangedAt: '2026-12-01T00:00:00.000Z',
+            }
           : { id: 'c' };
       }),
       updatePlanProperties: jest.fn(async () => {
@@ -85,8 +96,8 @@ describe('backfillLoopsPlan', () => {
 
     expect(email.updatePlanProperties).not.toHaveBeenCalled();
     expect(summary).toEqual({
-      users: 5,
-      byTier: { free: 1, lifetime: 1 },
+      users: 6,
+      byTier: { free: 1, lifetime: 2 },
       noEmail: 1,
       noContact: 1,
       alreadySynced: 1,
@@ -97,7 +108,15 @@ describe('backfillLoopsPlan', () => {
   it('--apply updates only contacts without the plan, with planChangedAt from updated_at', async () => {
     await run(true);
 
-    expect(email.updatePlanProperties).toHaveBeenCalledTimes(2);
+    expect(email.updatePlanProperties).toHaveBeenCalledTimes(3);
+    expect(email.updatePlanProperties).toHaveBeenCalledWith(
+      'stale@example.com',
+      {
+        planTier: 'lifetime',
+        subscriptionActive: true,
+        planChangedAt: updatedAt,
+      },
+    );
     expect(email.updatePlanProperties).toHaveBeenCalledWith('two@example.com', {
       planTier: 'lifetime',
       subscriptionActive: true,
@@ -114,8 +133,8 @@ describe('backfillLoopsPlan', () => {
   it('spaces Loops requests at least REQUEST_SPACING_MS apart', async () => {
     await run(true);
 
-    // 4 lookups + 2 updates.
-    expect(requestTimes).toHaveLength(6);
+    // 5 lookups + 3 updates.
+    expect(requestTimes).toHaveLength(8);
     requestTimes.forEach((time, index) => {
       const previous = index === 0 ? 0 : requestTimes[index - 1];
       expect(time - previous).toBeGreaterThanOrEqual(REQUEST_SPACING_MS);
@@ -139,10 +158,10 @@ describe('backfillLoopsPlan', () => {
     // The retry waits out the 1 s backoff after the 429.
     expect(requestTimes[1] - requestTimes[0]).toBeGreaterThanOrEqual(1000);
     // user-1: 429 then retried; user-2: failed; user-4: no contact;
-    // user-5: already synced.
+    // user-5: already synced; user-6: repaired.
     expect(summary.failed).toBe(1);
     expect(summary.alreadySynced).toBe(1);
-    expect(summary.byTier).toEqual({ free: 1 });
+    expect(summary.byTier).toEqual({ free: 1, lifetime: 1 });
     expect(email.updatePlanProperties).toHaveBeenCalledWith(
       'one@example.com',
       expect.objectContaining({ planTier: 'free' }),

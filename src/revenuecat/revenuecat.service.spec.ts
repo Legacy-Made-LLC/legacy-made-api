@@ -80,6 +80,7 @@ function makeTxMock(
     return chain;
   };
   chain.orderBy = () => chain;
+  chain.for = () => chain;
   // Make the chain itself thenable so `await tx.select().from().where()`
   // resolves. Default: empty result (used by isEventProcessed); reconcile
   // tests pass `selectResult` to simulate an existing subscription row.
@@ -417,6 +418,16 @@ describe('RevenuecatService', () => {
 
     it('still handles the event when Loops fails, after the tx commits', async () => {
       useTx([makePlanState()], [activeIndividual]);
+      let committed = false;
+      bypassRls.mockImplementationOnce(async (fn) => {
+        const result = await fn(tx.chain);
+        committed = true;
+        return result;
+      });
+      findContact.mockImplementationOnce(async () => {
+        expect(committed).toBe(true);
+        return [{ id: 'contact_1' }];
+      });
       updateContact.mockRejectedValueOnce(new Error('Loops is down'));
       const errorSpy = jest
         .spyOn(Logger.prototype, 'error')
@@ -424,9 +435,7 @@ describe('RevenuecatService', () => {
 
       await expect(service.processEvent(makeEvent())).resolves.toBe('handled');
       expect(errorSpy).toHaveBeenCalled();
-      expect(updateContact.mock.invocationCallOrder[0]).toBeGreaterThan(
-        bypassRls.mock.invocationCallOrder[0],
-      );
+      expect(updateContact).toHaveBeenCalledTimes(1);
     });
 
     it("does not create a contact Loops doesn't have", async () => {

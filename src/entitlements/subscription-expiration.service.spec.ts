@@ -96,9 +96,9 @@ describe('SubscriptionExpirationService', () => {
       const set = jest.fn().mockReturnValue({
         where: jest.fn().mockResolvedValue(undefined),
       });
-      const orderBy = jest.fn(async () =>
-        set.mock.calls.length ? after : before,
-      );
+      const rows = async () => (set.mock.calls.length ? after : before);
+      // The before-read locks its rows (.for); the after-read doesn't.
+      const orderBy = () => Object.assign(rows(), { for: rows });
       mockDbService.bypassRls.mockImplementation(async (callback) => {
         const mockTx = {
           select: jest.fn().mockReturnValue({
