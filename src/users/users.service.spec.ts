@@ -9,6 +9,7 @@ describe('UsersService', () => {
   let mockConfigService: { get: jest.Mock };
   let bypassRls: jest.Mock;
   let updateSubscriberProperties: jest.Mock;
+  let sendSignedUpEvent: jest.Mock;
 
   beforeEach(async () => {
     mockConfigService = {
@@ -16,6 +17,7 @@ describe('UsersService', () => {
     };
     bypassRls = jest.fn();
     updateSubscriberProperties = jest.fn();
+    sendSignedUpEvent = jest.fn();
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -30,7 +32,7 @@ describe('UsersService', () => {
         },
         {
           provide: EmailService,
-          useValue: { updateSubscriberProperties },
+          useValue: { updateSubscriberProperties, sendSignedUpEvent },
         },
       ],
     }).compile();
@@ -126,6 +128,33 @@ describe('UsersService', () => {
           plan: { planTier: 'lifetime', subscriptionActive: true },
         }),
       );
+    });
+
+    it('sends the signed-up event once the new contact is up to date', async () => {
+      mockTx([{ createdAt: user.createdAt }], [freePlan]);
+
+      await service.upsertUser(user);
+
+      expect(sendSignedUpEvent).toHaveBeenCalledTimes(1);
+      expect(sendSignedUpEvent).toHaveBeenCalledWith('member@example.com');
+      expect(
+        updateSubscriberProperties.mock.invocationCallOrder[0],
+      ).toBeLessThan(sendSignedUpEvent.mock.invocationCallOrder[0]);
+    });
+
+    it('does not send the signed-up event on a later profile update', async () => {
+      mockTx([], [freePlan]);
+
+      await service.upsertUser(user);
+
+      expect(sendSignedUpEvent).not.toHaveBeenCalled();
+    });
+
+    it('still creates the user when the signed-up event fails', async () => {
+      mockTx([{ createdAt: user.createdAt }], [freePlan]);
+      sendSignedUpEvent.mockRejectedValue(new Error('Loops is down'));
+
+      await expect(service.upsertUser(user)).resolves.toEqual(user);
     });
   });
 });

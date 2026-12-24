@@ -53,6 +53,20 @@ describe('EmailService', () => {
     expect(service).toBeDefined();
   });
 
+  it('sends the signed-up event by email', async () => {
+    const sendEvent = jest
+      .spyOn(LoopsClient.prototype, 'sendEvent')
+      .mockResolvedValue({ success: true });
+
+    await service.sendSignedUpEvent('member@example.com');
+
+    expect(sendEvent).toHaveBeenCalledWith({
+      email: 'member@example.com',
+      eventName: 'appSignedUp',
+    });
+    sendEvent.mockRestore();
+  });
+
   describe('Loops plan properties', () => {
     let updateContact: jest.SpyInstance;
     let findContact: jest.SpyInstance;
