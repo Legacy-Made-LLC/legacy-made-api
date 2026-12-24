@@ -372,6 +372,18 @@ export class EmailService {
   }
 
   /**
+   * Send the Loops event that starts the app's welcome series.
+   * - Call once per person, at sign-up. An event also reaches someone who was
+   *   already a contact (e.g. from the website), whom Loops' "Contact added"
+   *   trigger misses.
+   * - Call after updateSubscriberProperties, so the workflow sees appUserId.
+   * @param email - the new user's email
+   */
+  async sendSignedUpEvent(email: string) {
+    await this.loops.sendEvent({ email, eventName: 'appSignedUp' });
+  }
+
+  /**
    * Bring a user's Loops contact in line with their stored plan.
    * - Updates only when planTier or subscriptionActive differs, or the
    *   contact has no planChangedAt yet.

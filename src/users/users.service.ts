@@ -52,7 +52,7 @@ export class UsersService {
    * Creates the user with a default subscription if they don't exist yet.
    */
   async upsertUser(data: NewUser) {
-    const { user, plan } = await this.db.bypassRls(async (tx) => {
+    const { user, plan, isNewUser } = await this.db.bypassRls(async (tx) => {
       // eslint-disable-next-line @typescript-eslint/no-unused-vars
       const { id, createdAt, ...updateData } = data;
       const [upserted] = await tx
@@ -81,7 +81,7 @@ export class UsersService {
         ...(newSubscription && { planChangedAt: newSubscription.createdAt }),
       };
 
-      return { user: upserted, plan };
+      return { user: upserted, plan, isNewUser: !!newSubscription };
     });
 
     if (user.email) {
@@ -94,9 +94,10 @@ export class UsersService {
           signedUpAt: user.createdAt,
           plan,
         });
+        if (isNewUser) await this.email.sendSignedUpEvent(user.email);
       } catch (e) {
         this.logger.error(
-          `Failed to set email subscriber properties after upserting user with email: ${user.email}`,
+          `Failed to update Loops after upserting user with email: ${user.email}`,
           e,
         );
       }
