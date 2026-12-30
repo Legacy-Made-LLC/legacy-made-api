@@ -43,6 +43,6 @@ async function main() {
 }
 
 main().catch((error) => {
-  console.error('Pre-deploy check failed:', error);
+  console.error('Pre-deploy failed:', error);
   process.exit(1);
 });

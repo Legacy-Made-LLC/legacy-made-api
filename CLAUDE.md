@@ -7,7 +7,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ```bash
 # Development
 npm run start:dev      # Run migrations, then start in watch mode
-npm run start:debug    # Start with debugger
+npm run start:debug    # Run migrations, then start with debugger
 
 # Build
 npm run build          # Build with nest
@@ -322,7 +322,7 @@ For all decisions related to E2EE, key management, DEK architecture, and securit
 
 Environment variables are validated at startup via Zod schema in `src/config.ts`. Use `ApiConfigService.get()` for type-safe config access.
 
-Required env vars: `DATABASE_URL`
+Required env vars: `DATABASE_URL_APP` (`db:migrate` and drizzle-kit also need `DATABASE_URL_MIGRATIONS`)
 
 ### Service Configuration Pattern
 
