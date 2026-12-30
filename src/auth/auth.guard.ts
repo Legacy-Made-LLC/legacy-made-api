@@ -78,6 +78,8 @@ export class AuthGuard implements CanActivate {
     }
 
     this.cls.set('userId', userId);
+    // Which of the user's sign-ins this request came from (see LostDeviceService).
+    this.cls.set('sessionId', auth.sessionId ?? undefined);
     // Clerk ID only; no email or name leaves for Sentry.
     Sentry.setUser({ id: userId });
 

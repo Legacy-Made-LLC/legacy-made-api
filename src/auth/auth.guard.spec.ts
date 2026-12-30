@@ -130,6 +130,12 @@ describe('AuthGuard', () => {
     expect(mockClsService.set).toHaveBeenCalledWith('userId', 'user_test');
   });
 
+  it("records the token's session, so one sign-in can be told from another", async () => {
+    await guard.canActivate(contextFor(signSessionToken({ sid: 'sess_abc' })));
+
+    expect(mockClsService.set).toHaveBeenCalledWith('sessionId', 'sess_abc');
+  });
+
   it('rejects a browser token whose origin is not authorized', async () => {
     const token = signSessionToken({ azp: 'https://evil.example' });
     await expect(guard.canActivate(contextFor(token))).rejects.toBeInstanceOf(
