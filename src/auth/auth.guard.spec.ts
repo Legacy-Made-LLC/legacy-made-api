@@ -1,19 +1,38 @@
-import { createClerkClient } from '@clerk/express';
-import { ExecutionContext, UnauthorizedException } from '@nestjs/common';
+import {
+  ExecutionContext,
+  Logger,
+  ServiceUnavailableException,
+  UnauthorizedException,
+} from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { Test, TestingModule } from '@nestjs/testing';
-import { createSign, generateKeyPairSync } from 'node:crypto';
+import { createSign, generateKeyPairSync, type KeyObject } from 'node:crypto';
+import { ApiConfigService } from '../config/api-config.service';
 import { ApiClsService } from '../lib/api-cls.service';
-import { CLERK_CLIENT } from '../lib/clerk/client';
+import { CLERK_CLIENT, createClerkClientFactory } from '../lib/clerk/client';
 import { AuthGuard } from './auth.guard';
 
-// Real Clerk verification, networkless: tokens are signed with a local RSA key
-// and the client verifies them with the matching public key as `jwtKey`, the
-// same way production uses CLERK_JWT_KEY.
+// Real Clerk verification with the production client. Only the HTTP call for
+// Clerk's key list is faked: it returns the public halves of two local keys, as
+// Clerk's does during a signing key switch.
 process.env.CLERK_TELEMETRY_DISABLED = '1';
-const { privateKey, publicKey } = generateKeyPairSync('rsa', {
-  modulusLength: 2048,
-});
+const currentKey = {
+  kid: 'ins_test',
+  ...generateKeyPairSync('rsa', { modulusLength: 2048 }),
+};
+const newKey = {
+  kid: 'ins_test:jwk_new',
+  ...generateKeyPairSync('rsa', { modulusLength: 3072 }),
+};
+const keyList = (...keys: { kid: string; publicKey: KeyObject }[]) =>
+  Response.json({
+    keys: keys.map(({ kid, publicKey }) => ({
+      ...publicKey.export({ format: 'jwk' }),
+      kid,
+      alg: 'RS256',
+      use: 'sig',
+    })),
+  });
 const FRONTEND_API = 'clerk.legacy-made.test';
 
 const base64url = (input: string | Buffer) =>
@@ -26,18 +45,21 @@ const SESSION_TOKEN_CATEGORY = 'cl_B7d4PD111AAA';
 /**
  * Signs a token shaped like a real Clerk session token (header and claims).
  * @param claims - Claims to add or override (e.g. `azp`).
+ * @param headerOverrides - JWT header fields to add or override.
+ * @param key - Signing key; its `kid` goes in the header.
  * @returns The compact RS256 JWT.
  */
 const signSessionToken = (
   claims: Record<string, unknown> = {},
   headerOverrides: Record<string, unknown> = {},
+  key = currentKey,
 ) => {
   const nowSeconds = Math.floor(Date.now() / 1000);
   const header = base64url(
     JSON.stringify({
       alg: 'RS256',
       typ: 'JWT',
-      kid: 'ins_test',
+      kid: key.kid,
       cat: SESSION_TOKEN_CATEGORY,
       ...headerOverrides,
     }),
@@ -57,12 +79,14 @@ const signSessionToken = (
   );
   const signature = createSign('RSA-SHA256')
     .update(`${header}.${payload}`)
-    .sign(privateKey);
+    .sign(key.privateKey);
   return `${header}.${payload}.${base64url(signature)}`;
 };
 
 describe('AuthGuard', () => {
   let guard: AuthGuard;
+  let fetchKeyList: jest.SpiedFunction<typeof fetch>;
+  let testNumber = 0;
 
   const mockReflector = {
     getAllAndOverride: jest.fn(),
@@ -75,11 +99,17 @@ describe('AuthGuard', () => {
 
   beforeEach(async () => {
     jest.resetAllMocks();
-    const clerkClient = createClerkClient({
-      secretKey: 'sk_test_unused',
-      publishableKey: `pk_test_${base64url(`${FRONTEND_API}$`)}`,
-      jwtKey: publicKey.export({ type: 'spki', format: 'pem' }).toString(),
-    });
+    fetchKeyList = jest
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(() => Promise.resolve(keyList(currentKey, newKey)));
+    const env: Record<string, string> = {
+      // The SDK caches the key list per secret key; a new one starts empty.
+      CLERK_SECRET_KEY: `sk_test_${testNumber++}`,
+      CLERK_PUBLIC_KEY: `pk_test_${base64url(`${FRONTEND_API}$`)}`,
+    };
+    const clerkClient = createClerkClientFactory({
+      get: (name: string) => env[name],
+    } as unknown as ApiConfigService);
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -129,6 +159,65 @@ describe('AuthGuard', () => {
     ).resolves.toBe(true);
     expect(mockClsService.set).toHaveBeenCalledWith('userId', 'user_test');
   });
+
+  it('accepts tokens from the current and the new signing key, fetching the key list once', async () => {
+    for (const key of [currentKey, newKey]) {
+      await expect(
+        guard.canActivate(contextFor(signSessionToken({}, {}, key))),
+      ).resolves.toBe(true);
+    }
+    expect(fetchKeyList).toHaveBeenCalledTimes(1);
+    expect(fetchKeyList.mock.calls[0][0]).toBe('https://api.clerk.com/v1/jwks');
+  });
+
+  it('picks up a key added to the list after it was cached', async () => {
+    fetchKeyList.mockResolvedValueOnce(keyList(currentKey));
+    await guard.canActivate(contextFor(signSessionToken()));
+    await expect(
+      guard.canActivate(contextFor(signSessionToken({}, {}, newKey))),
+    ).resolves.toBe(true);
+    expect(fetchKeyList).toHaveBeenCalledTimes(2);
+  });
+
+  it('rejects a token whose key is not in the list', async () => {
+    fetchKeyList.mockImplementation(() => Promise.resolve(keyList(newKey)));
+    await expect(
+      guard.canActivate(contextFor(signSessionToken())),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+  });
+
+  it.each([
+    [
+      'Clerk is unreachable',
+      () => Promise.reject(new TypeError('fetch failed')),
+    ],
+    [
+      'Clerk is failing',
+      () => Promise.resolve(Response.json({}, { status: 500 })),
+    ],
+    [
+      'the secret key is wrong',
+      () =>
+        Promise.resolve(
+          Response.json(
+            { errors: [{ code: 'clerk_key_invalid', message: 'Invalid' }] },
+            { status: 401 },
+          ),
+        ),
+    ],
+  ])(
+    'answers 503 and logs an error when %s',
+    async (_case, response) => {
+      const logError = jest.spyOn(Logger.prototype, 'error').mockReturnValue();
+      fetchKeyList.mockImplementation(response);
+      await expect(
+        guard.canActivate(contextFor(signSessionToken())),
+      ).rejects.toBeInstanceOf(ServiceUnavailableException);
+      expect(logError).toHaveBeenCalledTimes(1);
+      // The SDK retries for up to 4 seconds before it gives up.
+    },
+    15_000,
+  );
 
   it('rejects a browser token whose origin is not authorized', async () => {
     const token = signSessionToken({ azp: 'https://evil.example' });

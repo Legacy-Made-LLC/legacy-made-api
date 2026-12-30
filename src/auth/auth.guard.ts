@@ -4,6 +4,8 @@ import {
   ExecutionContext,
   Inject,
   Injectable,
+  Logger,
+  ServiceUnavailableException,
   SetMetadata,
   UnauthorizedException,
 } from '@nestjs/common';
@@ -33,8 +35,20 @@ export const BypassJwtAuth = () => SetMetadata(BYPASS_JWT_AUTH, true);
  */
 export const AUTHORIZED_BROWSER_ORIGINS: readonly string[] = [];
 
+/**
+ * Reasons Clerk gives when it could not load its key list, so the token was
+ * never checked. `unexpected-error` is what a network failure becomes.
+ */
+const KEY_LIST_FAILURE_REASONS: readonly (string | null)[] = [
+  'jwk-remote-failed-to-load',
+  'secret-key-invalid',
+  'unexpected-error',
+];
+
 @Injectable()
 export class AuthGuard implements CanActivate {
+  private readonly logger = new Logger(AuthGuard.name);
+
   constructor(
     @Inject(CLERK_CLIENT) private readonly clerkClient: ClerkClient,
     private readonly reflector: Reflector,
@@ -61,8 +75,14 @@ export class AuthGuard implements CanActivate {
     // authenticateRequest takes a Web API Request, not an Express request.
     const webApiRequest = createWebApiRequest(request);
 
-    const { isAuthenticated, toAuth } =
+    const { isAuthenticated, reason, toAuth } =
       await this.clerkClient.authenticateRequest(webApiRequest);
+
+    if (!isAuthenticated && KEY_LIST_FAILURE_REASONS.includes(reason)) {
+      this.logger.error(`Could not load Clerk's key list: ${reason}`);
+      // 503, not 401: the user may well be signed in, and the app retries a 503.
+      if (!isPublic) throw new ServiceUnavailableException();
+    }
 
     // A pending session (one with an open session task, such as choosing an
     // organization) is authenticated, but toAuth() returns a signed-out object
