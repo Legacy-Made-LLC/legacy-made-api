@@ -73,6 +73,16 @@ export interface EntitlementInfo {
      */
     cancellationPending: boolean;
   };
+  /**
+   * Set while a community, not the person's own subscription, gives them this
+   * tier. Optional, so older apps that ignore it keep working. Never sent to
+   * someone looking at another person's plan.
+   */
+  providedBy?: {
+    name: string;
+    /** ISO date full access ends; null while nothing is ending */
+    endsAt: string | null;
+  };
 }
 
 /**

@@ -20,7 +20,8 @@
     "test:e2e": "jest --config ./test/jest-e2e.json",
     "test:integration": "jest --config ./test/jest-e2e.json --testPathPatterns='integration.e2e-spec.ts' --runInBand --forceExit",
     "email:dev": "email dev --dir src/email/templates",
-    "loops:backfill-plan": "node dist/scripts/backfill-loops-plan"
+    "loops:backfill-plan": "node dist/scripts/backfill-loops-plan",
+    "communities": "node dist/scripts/community-admin"
   },
   "dependencies": {
     "@aws-sdk/client-kms": "^3.975.0",

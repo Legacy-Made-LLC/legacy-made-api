@@ -29,6 +29,7 @@ import { MessagesModule } from './messages/messages.module';
 import { EncryptionModule } from './encryption/encryption.module';
 import { PushNotificationsModule } from './push-notifications/push-notifications.module';
 import { PreferencesModule } from './preferences/preferences.module';
+import { CommunitiesModule } from './communities/communities.module';
 import { RevenuecatModule } from './revenuecat/revenuecat.module';
 
 @Module({
@@ -67,6 +68,7 @@ import { RevenuecatModule } from './revenuecat/revenuecat.module';
     EncryptionModule,
     PreferencesModule,
     RevenuecatModule,
+    CommunitiesModule,
   ],
   providers: [
     // Reports unhandled exceptions; must stay the first exception filter.

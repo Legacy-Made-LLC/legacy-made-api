@@ -1228,6 +1228,137 @@ export const processedRevenuecatEvents = pgTable(
 ).enableRLS();
 
 // =============================================================================
+// COMMUNITIES (sponsored accounts)
+// =============================================================================
+
+/**
+ * A senior living community that pays for its apartments.
+ *
+ * Coverage is always worked out from `paid_through` (see
+ * communities/coverage.ts), so no end date is stored per family.
+ * Nothing here opens a plan or holds anything a family wrote.
+ */
+export const communities = pgTable(
+  'communities',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    /** Families see this as "Provided by ..." */
+    displayName: text('display_name').notNull(),
+    /** The limits each covered account gets */
+    tier: text('tier').notNull().default('family'),
+    accountsPerApartment: integer('accounts_per_apartment')
+      .notNull()
+      .default(3),
+    /** For a pilot, the day the free trial ends */
+    paidThrough: timestamp('paid_through', { withTimezone: true }).notNull(),
+    /** Null while they're on a free pilot. Decides how long the wind-down is. */
+    firstPaidAt: timestamp('first_paid_at', { withTimezone: true }),
+    /** Set when they leave. Coverage still runs to the date they paid for. */
+    cancelledAt: timestamp('cancelled_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+    updatedAt: timestamp('updated_at', { withTimezone: true })
+      .defaultNow()
+      .notNull()
+      .$onUpdate(() => new Date()),
+  },
+  (table) => [
+    check(
+      'communities_tier_check',
+      sql`${table.tier} IN ('individual', 'family')`,
+    ),
+    check(
+      'communities_accounts_per_apartment_check',
+      sql`${table.accountsPerApartment} > 0`,
+    ),
+    shouldBypassRlsPolicy(),
+    // Read-only, and one way: this looks at the two tables below, and they
+    // never look back, so the policies can't loop.
+    pgPolicy('communities_covered_read', {
+      for: 'select',
+      to: 'public',
+      using: sql`EXISTS (
+        SELECT 1 FROM community_apartments
+        WHERE community_apartments.community_id = ${table.id}
+      )`,
+    }),
+  ],
+).enableRLS();
+
+/**
+ * One covered apartment and the code on its card. A move closes the row and
+ * the next residents get a new one, so a code is never passed on.
+ */
+export const communityApartments = pgTable(
+  'community_apartments',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    communityId: uuid('community_id')
+      .notNull()
+      .references(() => communities.id, { onDelete: 'cascade' }),
+    code: text('code').notNull().unique(),
+    movedOutAt: timestamp('moved_out_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    index('community_apartments_community_id_idx').on(table.communityId),
+    shouldBypassRlsPolicy(),
+    pgPolicy('community_apartments_covered_read', {
+      for: 'select',
+      to: 'public',
+      using: sql`EXISTS (
+        SELECT 1 FROM community_accounts
+        WHERE community_accounts.apartment_id = ${table.id}
+      )`,
+    }),
+  ],
+).enableRLS();
+
+/**
+ * An account covered through an apartment. Claimed with an email on the
+ * website, often before the person has the app. `user_id` is filled in later
+ * and keeps the coverage if they change their email.
+ */
+export const communityAccounts = pgTable(
+  'community_accounts',
+  {
+    id: uuid('id').defaultRandom().primaryKey(),
+    apartmentId: uuid('apartment_id')
+      .notNull()
+      .references(() => communityApartments.id, { onDelete: 'cascade' }),
+    /** Always lower case */
+    email: text('email').notNull(),
+    userId: text('user_id').references(() => users.id, {
+      onDelete: 'cascade',
+    }),
+    removedAt: timestamp('removed_at', { withTimezone: true }),
+    createdAt: timestamp('created_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  (table) => [
+    uniqueIndex('community_accounts_apartment_email_uniq')
+      .on(table.apartmentId, table.email)
+      .where(sql`removed_at IS NULL`),
+    index('community_accounts_user_id_idx').on(table.userId),
+    index('community_accounts_email_idx').on(table.email),
+    shouldBypassRlsPolicy(),
+    pgPolicy('community_accounts_own_read', {
+      for: 'select',
+      to: 'public',
+      using: sql`${table.userId} = current_setting('app.user_id', true)
+        OR (${table.userId} IS NULL AND ${table.email} = (
+          SELECT lower(users.email) FROM users
+          WHERE users.id = current_setting('app.user_id', true)
+        ))`,
+    }),
+  ],
+).enableRLS();
+
+// =============================================================================
 // TYPE EXPORTS
 // =============================================================================
 

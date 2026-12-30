@@ -1,5 +1,12 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { and, count, eq, gt, inArray, ne, or, sum } from 'drizzle-orm';
+import { and, count, eq, gt, inArray, ne, or, sql, sum } from 'drizzle-orm';
+import {
+  bestTier,
+  type Coverage,
+  coverageOf,
+  type EffectiveTier,
+  isEnding,
+} from 'src/communities/coverage';
 import { DbService, DrizzleTransaction } from '../db/db.service';
 import { ApiClsService } from '../lib/api-cls.service';
 import { oldestPlanFirst, planIsLive } from '../plans/plans.constants';
@@ -36,6 +43,21 @@ import {
  * abandoned.
  */
 export const PENDING_UPLOAD_RESERVATION_MS = 24 * 60 * 60 * 1000;
+
+/** What decides a tier, read in one query: the subscription and any coverage. */
+const subscriptionColumns = (userId: string) => ({
+  tier: subscriptions.tier,
+  currentPeriodEnd: subscriptions.currentPeriodEnd,
+  status: subscriptions.status,
+  coverage: coverageOf(sql`${userId}`),
+});
+
+interface SubscriptionRow {
+  tier: string;
+  currentPeriodEnd: Date | null;
+  status: string | null;
+  coverage?: Coverage | null;
+}
 
 /** Quotas counted over every plan a user owns, not per plan. */
 const ACCOUNT_WIDE_QUOTAS: ReadonlySet<QuotaFeature> = new Set([
@@ -76,6 +98,22 @@ export class EntitlementsService {
     const userId = this.cls.get('userId');
     if (!userId) throw new Error('No user ID in context');
     return userId;
+  }
+
+  /**
+   * The tier someone has now: the better of their own subscription and what a
+   * community covers. The one place both are weighed up.
+   */
+  private effectiveTier(
+    row: SubscriptionRow | undefined,
+  ): EffectiveTier & { status: SubscriptionStatus | null } {
+    if (!row) return { tier: 'free', coverage: null, status: null };
+    const status = row.status as SubscriptionStatus | null;
+    const stored = row.tier as SubscriptionTier;
+    const own = isSubscriptionExpired(stored, row.currentPeriodEnd, status)
+      ? 'free'
+      : stored;
+    return { ...bestTier(own, row.coverage), status };
   }
 
   /**
@@ -321,7 +359,8 @@ export class EntitlementsService {
   }
 
   /**
-   * Read one user's tier. An expired or missing subscription is 'free'.
+   * Read one user's tier: the better of their own subscription and what a
+   * community covers. With neither, it's 'free'.
    *
    * @param tx - a transaction that can see `userId`'s subscription row
    * @param userId - the account to read
@@ -331,26 +370,11 @@ export class EntitlementsService {
     userId: string,
   ): Promise<SubscriptionTier> {
     const [subscription] = await tx
-      .select({
-        tier: subscriptions.tier,
-        currentPeriodEnd: subscriptions.currentPeriodEnd,
-        status: subscriptions.status,
-      })
+      .select(subscriptionColumns(userId))
       .from(subscriptions)
       .where(eq(subscriptions.userId, userId));
 
-    if (!subscription) {
-      return 'free';
-    }
-
-    const tier = subscription.tier as SubscriptionTier;
-    const status = subscription.status as SubscriptionStatus | null;
-
-    if (isSubscriptionExpired(tier, subscription.currentPeriodEnd, status)) {
-      return 'free';
-    }
-
-    return tier;
+    return this.effectiveTier(subscription).tier;
   }
 
   // ---------------------------------------------------------------------------
@@ -720,25 +744,11 @@ export class EntitlementsService {
     const runChecks = async (tx: DrizzleTransaction) => {
       // Fetch tier ONCE
       const [subscription] = await tx
-        .select({
-          tier: subscriptions.tier,
-          currentPeriodEnd: subscriptions.currentPeriodEnd,
-          status: subscriptions.status,
-        })
+        .select(subscriptionColumns(userId))
         .from(subscriptions)
         .where(eq(subscriptions.userId, userId));
 
-      let tier: SubscriptionTier = 'free';
-      if (subscription) {
-        const rawTier = subscription.tier as SubscriptionTier;
-        tier = isSubscriptionExpired(
-          rawTier,
-          subscription.currentPeriodEnd,
-          subscription.status as SubscriptionStatus | null,
-        )
-          ? 'free'
-          : rawTier;
-      }
+      const { tier } = this.effectiveTier(subscription);
 
       // Check pillar edit access
       if (pillar) {
@@ -872,27 +882,13 @@ export class EntitlementsService {
     ): Promise<EntitlementInfo> => {
       const [subscription] = await tx
         .select({
-          tier: subscriptions.tier,
-          currentPeriodEnd: subscriptions.currentPeriodEnd,
-          status: subscriptions.status,
+          ...subscriptionColumns(userId),
           unsubscribeDetectedAt: subscriptions.unsubscribeDetectedAt,
         })
         .from(subscriptions)
         .where(eq(subscriptions.userId, userId));
 
-      let tier: SubscriptionTier = 'free';
-      const status = (subscription?.status ??
-        null) as SubscriptionStatus | null;
-      if (subscription) {
-        const rawTier = subscription.tier as SubscriptionTier;
-        tier = isSubscriptionExpired(
-          rawTier,
-          subscription.currentPeriodEnd,
-          status,
-        )
-          ? 'free'
-          : rawTier;
-      }
+      const { tier, coverage, status } = this.effectiveTier(subscription);
 
       const config = TIER_CONFIG[tier];
 
@@ -929,6 +925,17 @@ export class EntitlementsService {
             subscription?.currentPeriodEnd?.toISOString() ?? null,
           cancellationPending: subscription?.unsubscribeDetectedAt != null,
         },
+        // Where someone lives is their own business: helpers looking at their
+        // plan get the limits, never the community's name.
+        ...(coverage &&
+          !this.isCheckingPlanOwner() && {
+            providedBy: {
+              name: coverage.communityName,
+              endsAt: isEnding(coverage)
+                ? new Date(coverage.endsAt).toISOString()
+                : null,
+            },
+          }),
       };
     };
 

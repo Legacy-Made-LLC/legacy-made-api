@@ -1,5 +1,6 @@
 import { Logger } from '@nestjs/common';
-import { eq, inArray } from 'drizzle-orm';
+import { eq, inArray, sql } from 'drizzle-orm';
+import { bestTier, type Coverage, coverageOf } from 'src/communities/coverage';
 import type { DbService, DrizzleTransaction } from 'src/db/db.service';
 import { isSubscriptionExpired } from 'src/entitlements/entitlements.config';
 import type {
@@ -17,6 +18,8 @@ export interface PlanState {
   status: string | null;
   currentPeriodEnd: Date | null;
   updatedAt: Date;
+  /** What a community covers for them, if anything */
+  coverage?: Coverage | null;
 }
 
 /** The plan properties the welcome series filters on in Loops. */
@@ -46,6 +49,7 @@ export function readPlanStates(
       status: subscriptions.status,
       currentPeriodEnd: subscriptions.currentPeriodEnd,
       updatedAt: subscriptions.updatedAt,
+      coverage: coverageOf(sql`subscriptions.user_id`),
     })
     .from(subscriptions)
     .innerJoin(users, eq(users.id, subscriptions.userId))
@@ -56,22 +60,25 @@ export function readPlanStates(
 /**
  * Derive the Loops plan properties from a stored subscription.
  * @param state - the subscription's tier, status and period end
- * @returns planTier as stored, and whether that tier gives paid access now
+ * @returns planTier as stored, and whether that tier gives paid access now.
+ *   While a community covers them, its tier counts instead, so nobody whose
+ *   community pays is sent an upgrade email.
  */
 export function planPropertiesFor(
-  state: Pick<PlanState, 'tier' | 'status' | 'currentPeriodEnd'>,
+  state: Pick<PlanState, 'tier' | 'status' | 'currentPeriodEnd' | 'coverage'>,
 ): PlanProperties {
   const tier = state.tier as SubscriptionTier;
-  return {
-    planTier: tier,
-    subscriptionActive:
-      tier !== 'free' &&
-      !isSubscriptionExpired(
-        tier,
-        state.currentPeriodEnd,
-        state.status as SubscriptionStatus | null,
-      ),
-  };
+  const isPaying =
+    tier !== 'free' &&
+    !isSubscriptionExpired(
+      tier,
+      state.currentPeriodEnd,
+      state.status as SubscriptionStatus | null,
+    );
+  const { coverage } = bestTier(isPaying ? tier : 'free', state.coverage);
+  return coverage
+    ? { planTier: coverage.tier, subscriptionActive: true }
+    : { planTier: tier, subscriptionActive: isPaying };
 }
 
 const logger = new Logger('LoopsPlanSync');
