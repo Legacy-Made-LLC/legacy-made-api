@@ -13,7 +13,6 @@ export const configSchema = z.object({
 
   // DATABASE
   DATABASE_URL_APP: z.string(),
-  DATABASE_URL_MIGRATIONS: z.string(),
 
   // CORS
   CORS_ALLOWED_ORIGINS: z

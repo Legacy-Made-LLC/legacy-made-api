@@ -13,7 +13,6 @@ import request from 'supertest';
 const REQUIRED_ENV: Record<string, string> = {
   NODE_ENV: 'test',
   DATABASE_URL_APP: 'postgres://unused@localhost/unused',
-  DATABASE_URL_MIGRATIONS: 'postgres://unused@localhost/unused',
   CLERK_PUBLIC_KEY: 'pk_test_unused',
   CLERK_SECRET_KEY: 'sk_test_unused',
   SIGNING_SECRET: 'unused',
@@ -68,7 +67,7 @@ describe('rate limits in the real AppModule', () => {
       .overrideProvider(CLERK_CLIENT)
       .useValue(fakeClerk)
       .overrideProvider(DbService)
-      .useValue({ onModuleInit: () => undefined })
+      .useValue({})
       .overrideProvider(PushNotificationsService)
       .useValue({ registerToken: jest.fn().mockResolvedValue({}) })
       .overrideProvider(AccessInvitationsService)
