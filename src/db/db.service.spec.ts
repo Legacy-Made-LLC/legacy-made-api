@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import type { Config } from 'src/config';
 import { ApiConfigService } from '../config/api-config.service';
@@ -38,5 +39,14 @@ describe('DbService', () => {
 
   it('should be defined', () => {
     expect(service).toBeDefined();
+  });
+
+  it('survives a dropped idle connection', () => {
+    jest.spyOn(Logger.prototype, 'warn').mockReturnValue(undefined);
+
+    // An 'error' event without a listener throws.
+    expect(() =>
+      service.drizzle.$client.emit('error', new Error('connection lost')),
+    ).not.toThrow();
   });
 });

@@ -1,9 +1,9 @@
-import { Injectable, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/node-postgres';
-import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { ApiConfigService } from 'src/config/api-config.service';
 import { ApiClsService } from 'src/lib/api-cls.service';
+import { runMigrations } from './run-migrations';
 
 export type DrizzleInstance = ReturnType<typeof drizzle>;
 export type DrizzleTransaction = Parameters<
@@ -12,6 +12,7 @@ export type DrizzleTransaction = Parameters<
 
 @Injectable()
 export class DbService implements OnModuleInit {
+  private readonly logger = new Logger(DbService.name);
   public readonly drizzle: DrizzleInstance;
 
   constructor(
@@ -20,11 +21,16 @@ export class DbService implements OnModuleInit {
   ) {
     const dbUrl = this.config.get('DATABASE_URL_APP');
     this.drizzle = drizzle(dbUrl);
+
+    // Without a listener, a dropped idle connection crashes the process. The
+    // pool has already discarded it and opens a new one when needed.
+    this.drizzle.$client.on('error', (error: Error) => {
+      this.logger.warn(`Idle database connection lost: ${error.message}`);
+    });
   }
 
   async onModuleInit() {
-    const migrationsDbUrl = this.config.get('DATABASE_URL_MIGRATIONS');
-    await migrate(drizzle(migrationsDbUrl), { migrationsFolder: 'migrations' });
+    await runMigrations(this.config.get('DATABASE_URL_MIGRATIONS'));
   }
 
   /**

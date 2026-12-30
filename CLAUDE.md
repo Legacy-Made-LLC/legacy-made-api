@@ -33,7 +33,8 @@ npx drizzle-kit migrate    # Run migrations
 
 - Railway builds with Railpack: `npm install`, then `npm run build`.
 - `railpack.json` sets the start command to `node dist/main`, the same as `npm run start:prod`. Never use `nest start` in production: it type-checks and recompiles on every boot, and it needs dev dependencies in the image.
-- Migrations run at boot (`DbService.onModuleInit`), not in a pre-deploy step.
+- Migrations run at boot (`DbService.onModuleInit`). `npm run db:migrate` runs the same migrations from the built image and needs only `DATABASE_URL_MIGRATIONS`.
+- `/health` includes a database query. `/health/live` shows only that the process responds, so it stays up during a database outage.
 - If startup fails (a migration error, or no database), `main.ts` reports it and exits with code 1 so Railway can restart it. Keep the `catch` on `bootstrap()`: with Sentry on, an unhandled startup error ends the process with code 0.
 - Every other service setting (health check `/health`, restart policy, variables) lives in the Railway dashboard. The service doesn't use `railway.json` / `railway.toml`.
 
