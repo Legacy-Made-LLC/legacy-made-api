@@ -125,12 +125,18 @@ const isAuthorizedParty = (azp: string | undefined): boolean =>
  * raise false key list errors.
  */
 const hasPlainHeader = (request: ExpressRequest): boolean => {
-  const token = request.get('authorization')?.replace(/^Bearer\s+/i, '') ?? '';
-  const header = jwt.decode(token, { complete: true })?.header;
-  return (
-    !!header &&
-    Object.values(header).every((value) => typeof value === 'string')
-  );
+  // Case-sensitive, like the SDK.
+  const token = request.get('authorization')?.replace(/^Bearer\s+/, '') ?? '';
+  try {
+    const header = jwt.decode(token, { complete: true })?.header;
+    return (
+      !!header &&
+      Object.values(header).every((value) => typeof value === 'string')
+    );
+  } catch {
+    // The decoder throws on some junk that the SDK tolerates.
+    return false;
+  }
 };
 
 const createWebApiRequest = (req: ExpressRequest): Request => {

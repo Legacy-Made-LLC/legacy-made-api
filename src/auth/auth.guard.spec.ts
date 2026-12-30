@@ -236,10 +236,33 @@ describe('AuthGuard', () => {
     expect(mockClsService.set).not.toHaveBeenCalled();
   });
 
-  it('answers 401 and logs nothing for a junk key ID that crashes the key lookup', async () => {
+  it('answers 401 and logs nothing for junk that crashes the key lookup', async () => {
     const logError = jest.spyOn(Logger.prototype, 'error').mockReturnValue();
-    const token = signSessionToken({}, { kid: { toString: 1 } });
-    await expect(guard.canActivate(contextFor(token))).rejects.toBeInstanceOf(
+    const junkKeyId = signSessionToken({}, { kid: { toString: 1 } });
+    const [header, , signature] = junkKeyId.split('.');
+    // A byte order mark makes the guard's own header check throw.
+    const alsoUndecodable = [header, base64url('\uFEFF{}'), signature].join(
+      '.',
+    );
+    for (const token of [junkKeyId, alsoUndecodable]) {
+      await expect(guard.canActivate(contextFor(token))).rejects.toBeInstanceOf(
+        UnauthorizedException,
+      );
+    }
+    expect(logError).not.toHaveBeenCalled();
+  });
+
+  it('checks the same token as the SDK when a cookie carries the junk', async () => {
+    const logError = jest.spyOn(Logger.prototype, 'error').mockReturnValue();
+    const junkKeyId = signSessionToken({}, { kid: { toString: 1 } });
+    const context = contextFor(signSessionToken());
+    const { headers } = context
+      .switchToHttp()
+      .getRequest<{ headers: Record<string, string> }>();
+    // The SDK ignores a lowercase "bearer" and reads the cookies instead.
+    headers.authorization = headers.authorization.replace('Bearer', 'bearer');
+    headers.cookie = `__session=${junkKeyId}; __client_uat=1; __clerk_db_jwt=x`;
+    await expect(guard.canActivate(context)).rejects.toBeInstanceOf(
       UnauthorizedException,
     );
     expect(logError).not.toHaveBeenCalled();
