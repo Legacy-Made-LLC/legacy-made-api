@@ -1323,51 +1323,51 @@ describeIfEnv('Plan deletion integration', () => {
       await expectAllRefused(NotFoundException, [
         [
           'GET entry',
-          () => entriesService.findOne(live.planId, deleted.entryId),
+          () => entriesService.findOne(deleted.entryId, live.planId),
         ],
         [
           'PATCH entry',
           () =>
-            entriesService.update(live.planId, deleted.entryId, {
+            entriesService.update(deleted.entryId, live.planId, {
               title: 'Changed',
             }),
         ],
         [
           'DELETE entry',
-          () => entriesService.remove(live.planId, deleted.entryId),
+          () => entriesService.remove(deleted.entryId, live.planId),
         ],
-        ['GET wish', () => wishesService.findOne(live.planId, deleted.wishId)],
+        ['GET wish', () => wishesService.findOne(deleted.wishId, live.planId)],
         [
           'PATCH wish',
           () =>
-            wishesService.update(live.planId, deleted.wishId, {
+            wishesService.update(deleted.wishId, live.planId, {
               title: 'Changed',
             }),
         ],
         [
           'DELETE wish',
-          () => wishesService.remove(live.planId, deleted.wishId),
+          () => wishesService.remove(deleted.wishId, live.planId),
         ],
         [
           'GET message',
-          () => messagesService.findOne(live.planId, deleted.messageId),
+          () => messagesService.findOne(deleted.messageId, live.planId),
         ],
         [
           'PATCH message',
           () =>
-            messagesService.update(live.planId, deleted.messageId, {
+            messagesService.update(deleted.messageId, live.planId, {
               title: 'Changed',
             }),
         ],
         [
           'DELETE message',
-          () => messagesService.remove(live.planId, deleted.messageId),
+          () => messagesService.remove(deleted.messageId, live.planId),
         ],
       ]);
 
       // The live plan's own records are still there.
       await expect(
-        entriesService.findOne(live.planId, live.entryId),
+        entriesService.findOne(live.entryId, live.planId),
       ).resolves.toMatchObject({ id: live.entryId });
     });
 
@@ -1378,31 +1378,31 @@ describeIfEnv('Plan deletion integration', () => {
       await expectAllRefused(NotFoundException, [
         [
           'GET entry',
-          () => entriesService.findOne(live.planId, deleted.entryId),
+          () => entriesService.findOne(deleted.entryId, live.planId),
         ],
         [
           'PATCH entry',
           () =>
-            entriesService.update(live.planId, deleted.entryId, {
+            entriesService.update(deleted.entryId, live.planId, {
               title: 'Changed',
             }),
         ],
         [
           'DELETE entry',
-          () => entriesService.remove(live.planId, deleted.entryId),
+          () => entriesService.remove(deleted.entryId, live.planId),
         ],
-        ['GET wish', () => wishesService.findOne(live.planId, deleted.wishId)],
+        ['GET wish', () => wishesService.findOne(deleted.wishId, live.planId)],
         [
           'DELETE wish',
-          () => wishesService.remove(live.planId, deleted.wishId),
+          () => wishesService.remove(deleted.wishId, live.planId),
         ],
         [
           'GET message',
-          () => messagesService.findOne(live.planId, deleted.messageId),
+          () => messagesService.findOne(deleted.messageId, live.planId),
         ],
         [
           'DELETE message',
-          () => messagesService.remove(live.planId, deleted.messageId),
+          () => messagesService.remove(deleted.messageId, live.planId),
         ],
       ]);
     });

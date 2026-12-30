@@ -85,6 +85,9 @@ const noFiles = {
   findAllForWish: () => Promise.resolve([]),
   findAllForEntry: () => Promise.resolve([]),
   findAllForMessage: () => Promise.resolve([]),
+  findByWishIds: () => Promise.resolve([]),
+  findByEntryIds: () => Promise.resolve([]),
+  findByMessageIds: () => Promise.resolve([]),
   toFileResponses: () => Promise.resolve([]),
 } as unknown as FilesService;
 
