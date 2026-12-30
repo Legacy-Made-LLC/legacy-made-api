@@ -105,9 +105,9 @@ describe('MessagesService', () => {
     });
 
     it.each([
-      ['findOne', () => service.findOne(ROUTE_PLAN_ID, RECORD_ID)],
-      ['update', () => service.update(ROUTE_PLAN_ID, RECORD_ID, {})],
-      ['remove', () => service.remove(ROUTE_PLAN_ID, RECORD_ID)],
+      ['findOne', () => service.findOne(RECORD_ID, ROUTE_PLAN_ID)],
+      ['update', () => service.update(RECORD_ID, ROUTE_PLAN_ID, {})],
+      ['remove', () => service.remove(RECORD_ID, ROUTE_PLAN_ID)],
     ])('%s answers not-found and changes nothing', async (_name, call) => {
       // RLS would return the row; the plan filter doesn't.
       setupLookup([]);
@@ -130,7 +130,7 @@ describe('MessagesService', () => {
       setupLookup([{ id: RECORD_ID, planId: ROUTE_PLAN_ID, metadata: {} }]);
 
       await expect(
-        service.findOne(ROUTE_PLAN_ID, RECORD_ID),
+        service.findOne(RECORD_ID, ROUTE_PLAN_ID),
       ).resolves.toMatchObject({ id: RECORD_ID });
 
       // The batch lookup, not the route method: the plan is already checked.

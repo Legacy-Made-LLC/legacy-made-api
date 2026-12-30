@@ -59,7 +59,7 @@ describe('WishesController', () => {
 
       await expect(controller.findOne(planId, id)).resolves.toEqual({ id });
 
-      expect(mockWishesService.findOne).toHaveBeenCalledWith(planId, id);
+      expect(mockWishesService.findOne).toHaveBeenCalledWith(id, planId);
     });
 
     it('passes the route’s plan to update', async () => {
@@ -68,7 +68,7 @@ describe('WishesController', () => {
 
       await controller.update(planId, id, dto);
 
-      expect(mockWishesService.update).toHaveBeenCalledWith(planId, id, dto);
+      expect(mockWishesService.update).toHaveBeenCalledWith(id, planId, dto);
     });
 
     it('passes the route’s plan to remove', async () => {
@@ -76,7 +76,7 @@ describe('WishesController', () => {
 
       await controller.remove(planId, id);
 
-      expect(mockWishesService.remove).toHaveBeenCalledWith(planId, id);
+      expect(mockWishesService.remove).toHaveBeenCalledWith(id, planId);
     });
   });
 });

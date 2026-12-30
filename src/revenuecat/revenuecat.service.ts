@@ -2,6 +2,8 @@ import { BadGatewayException, Injectable, Logger } from '@nestjs/common';
 import { and, eq, ne } from 'drizzle-orm';
 import { ApiConfigService } from 'src/config/api-config.service';
 import { DbService, type DrizzleTransaction } from 'src/db/db.service';
+import { EmailService } from 'src/email/email.service';
+import { syncStoredPlans } from 'src/email/loops-plan';
 import type { SubscriptionTier } from 'src/entitlements/entitlements.types';
 import { processedRevenuecatEvents, subscriptions } from 'src/schema';
 import type { RcWebhookEvent } from './dto/webhook.dto';
@@ -57,6 +59,7 @@ export class RevenuecatService {
   constructor(
     private readonly db: DbService,
     private readonly config: ApiConfigService,
+    private readonly email: EmailService,
   ) {
     this.entitlementIndividual = this.config.get(
       'RC_ENTITLEMENT_ID_INDIVIDUAL',
@@ -91,6 +94,9 @@ export class RevenuecatService {
    * fix it inline. For those we run reconcileFromRc after the dedupe
    * tx commits — best-effort, since RC won't redeliver the event once
    * dedupe is recorded. A reconcile failure is logged for follow-up.
+   *
+   * After commit, the user's Loops contact is synced with the stored plan;
+   * Loops errors never fail the event.
    */
   async processEvent(event: RcWebhookEvent): Promise<EventOutcome> {
     const outcome = await this.db.bypassRls(async (tx) => {
@@ -122,6 +128,9 @@ export class RevenuecatService {
           err,
         );
       }
+    } else if (outcome === 'handled') {
+      // A reconcile syncs Loops itself; a skipped event wrote nothing.
+      await syncStoredPlans(this.db, this.email, [event.app_user_id]);
     }
 
     return outcome;
@@ -384,12 +393,15 @@ export class RevenuecatService {
    * a webhook-set value (notably `rcOriginalTransactionId`, which the
    * subscriber endpoint omits) — those fields are left untouched so the
    * webhook-anchored row identity survives a reconcile.
+   *
+   * After commit, the user's Loops contact is synced with the stored plan;
+   * Loops errors never fail the reconcile.
    */
   async reconcileFromRc(userId: string): Promise<ReconcileResult> {
     const payload = await this.fetchSubscriber(userId);
     const desired = this.deriveDesiredState(payload);
 
-    return this.db.bypassRls(async (tx) => {
+    const result = await this.db.bypassRls<ReconcileResult>(async (tx) => {
       const [existing] = await tx
         .select({
           tier: subscriptions.tier,
@@ -461,6 +473,8 @@ export class RevenuecatService {
               existing?.unsubscribeDetectedAt !== undefined,
       };
     });
+    await syncStoredPlans(this.db, this.email, [userId]);
+    return result;
   }
 
   private async fetchSubscriber(userId: string): Promise<RcSubscriberPayload> {

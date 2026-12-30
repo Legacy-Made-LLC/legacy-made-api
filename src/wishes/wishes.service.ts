@@ -116,12 +116,13 @@ export class WishesService {
    * Find a single wish by ID with files included.
    * RLS policy ensures only wishes from user's plans are visible.
    *
-   * @param planId - the plan in the route, already checked by PlanAccessGuard
-   * @param id - the wish; one from any other plan answers not found
+   * @param id - The wish's id.
+   * @param planId - The plan in the URL, which the guards checked access to.
+   * @throws NotFoundException when the wish isn't in that plan.
    */
-  async findOne(planId: string, id: string): Promise<WishResponseDto> {
+  async findOne(id: string, planId: string): Promise<WishResponseDto> {
     const wish = await this.db.rls(async (tx) => {
-      return this.findOneInTx(tx, planId, id);
+      return this.findOneInTx(tx, id, planId);
     });
 
     // Fetch files for this wish. It was just read from the route's plan,
@@ -133,20 +134,17 @@ export class WishesService {
   }
 
   /**
-   * Internal: Find a wish of one plan within an existing transaction.
+   * Internal: Find wish within an existing transaction.
    *
-   * The plan filter matters: RLS alone would also return a wish from
-   * another plan the user can read, including a deleted plan, which no
-   * route may show. The route's plan is live (PlanAccessGuard checked it).
-   *
-   * @param planId - the plan in the route
-   * @param id - the wish
-   * @throws NotFoundException when the plan has no such wish
+   * The lookup is by id and plan. The guards check access (level, pillar,
+   * quota) on the plan in the URL, so a wish of another plan must not be
+   * found through it, even one the caller could reach under its own plan.
+   * RLS alone would also return a row of a deleted plan the caller can read.
    */
   private async findOneInTx(
     tx: DrizzleTransaction,
-    planId: string,
     id: string,
+    planId: string,
   ) {
     const [wish] = await tx
       .select()
@@ -164,9 +162,9 @@ export class WishesService {
    * Update a wish.
    * RLS policy ensures user can only update wishes in their own plans.
    */
-  async update(planId: string, id: string, updateWishDto: UpdateWishDto) {
+  async update(id: string, planId: string, updateWishDto: UpdateWishDto) {
     return this.db.rls(async (tx) => {
-      const existing = await this.findOneInTx(tx, planId, id);
+      const existing = await this.findOneInTx(tx, id, planId);
 
       const updatedMetadata = mergeMetadata(
         existing.metadata,
@@ -198,9 +196,9 @@ export class WishesService {
    * Delete a wish.
    * RLS policy ensures user can only delete wishes in their own plans.
    */
-  async remove(planId: string, id: string) {
+  async remove(id: string, planId: string) {
     return this.db.rls(async (tx) => {
-      const existing = await this.findOneInTx(tx, planId, id);
+      const existing = await this.findOneInTx(tx, id, planId);
       await tx.delete(wishes).where(eq(wishes.id, id));
       await this.activityLog.log(tx, {
         planId: existing.planId,

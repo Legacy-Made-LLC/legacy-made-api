@@ -73,7 +73,7 @@ export class EntriesController {
     @Param('planId', ParseUUIDPipe) planId: string,
     @Param('id', ParseUUIDPipe) id: string,
   ) {
-    return this.entriesService.findOne(planId, id);
+    return this.entriesService.findOne(id, planId);
   }
 
   /**
@@ -91,7 +91,7 @@ export class EntriesController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() updateEntryDto: UpdateEntryDto,
   ) {
-    return this.entriesService.update(planId, id, updateEntryDto);
+    return this.entriesService.update(id, planId, updateEntryDto);
   }
 
   /**
@@ -108,6 +108,6 @@ export class EntriesController {
     @Param('planId', ParseUUIDPipe) planId: string,
     @Param('id', ParseUUIDPipe) id: string,
   ) {
-    return this.entriesService.remove(planId, id);
+    return this.entriesService.remove(id, planId);
   }
 }

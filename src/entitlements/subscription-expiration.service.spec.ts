@@ -1,9 +1,16 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { DbService } from '../db/db.service';
+import { EmailService } from '../email/email.service';
+import { syncStoredPlans } from '../email/loops-plan';
 import {
   ExpiredSubscription,
   SubscriptionExpirationService,
 } from './subscription-expiration.service';
+
+jest.mock('../email/loops-plan', () => ({
+  ...jest.requireActual('../email/loops-plan'),
+  syncStoredPlans: jest.fn(),
+}));
 
 describe('SubscriptionExpirationService', () => {
   let service: SubscriptionExpirationService;
@@ -21,6 +28,7 @@ describe('SubscriptionExpirationService', () => {
           provide: DbService,
           useValue: mockDbService,
         },
+        { provide: EmailService, useValue: {} },
       ],
     }).compile();
 
@@ -89,7 +97,12 @@ describe('SubscriptionExpirationService', () => {
         const mockTx = {
           update: jest.fn().mockReturnValue({
             set: jest.fn().mockReturnValue({
-              where: jest.fn().mockResolvedValue(undefined),
+              where: jest.fn().mockReturnValue({
+                // sub-2 renewed since the find, so the update skipped it.
+                returning: jest
+                  .fn()
+                  .mockResolvedValue([{ id: 'sub-1', userId: 'user-1' }]),
+              }),
             }),
           }),
         };
@@ -97,8 +110,12 @@ describe('SubscriptionExpirationService', () => {
       });
 
       const result = await service.downgradeExpiredSubscriptions(expired);
-      expect(result).toEqual(expired);
-      expect(mockDbService.bypassRls).toHaveBeenCalled();
+      expect(result).toEqual([expired[0]]);
+      expect(syncStoredPlans).toHaveBeenCalledWith(
+        mockDbService,
+        expect.anything(),
+        ['user-1'],
+      );
     });
   });
 

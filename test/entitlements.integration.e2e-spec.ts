@@ -2,8 +2,9 @@
  * Tier limits — integration test against a real Postgres.
  *
  * Covers the Free tier's quotas (5 entries, 3 wishes, 2 legacy messages,
- * 1 trusted contact, 500 MB), which trusted-contact statuses use a slot, and
- * checking a plan owner's quota when a trusted contact uploads a file.
+ * 1 trusted contact, 500 MB), which trusted-contact statuses use a slot,
+ * checking a plan owner's quota when a trusted contact uploads a file, and
+ * the expiration cron leaving alone a plan renewed since its find.
  *
  * - Runs migrations itself, then creates a non-superuser role for the app
  *   connection so RLS is actually enforced (a superuser bypasses it).
@@ -14,13 +15,15 @@
  */
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
-import { like, sql } from 'drizzle-orm';
+import { eq, like, sql } from 'drizzle-orm';
 import { Pool } from 'pg';
 import { ApiConfigService } from '../src/config/api-config.service';
 import { DbService } from '../src/db/db.service';
+import type { EmailService } from '../src/email/email.service';
 import { EntitlementException } from '../src/entitlements/entitlements.exception';
 import { EntitlementsService } from '../src/entitlements/entitlements.service';
 import { QuotaFeature } from '../src/entitlements/entitlements.types';
+import { SubscriptionExpirationService } from '../src/entitlements/subscription-expiration.service';
 import { ApiClsService } from '../src/lib/api-cls.service';
 import { PlanAccessService } from '../src/plan-access/plan-access.service';
 import {
@@ -453,6 +456,76 @@ describeIfEnv('Tier limits integration', () => {
           id: '00000000-0000-4000-8000-000000000000',
         }),
       ).resolves.toBeNull();
+    });
+  });
+
+  describe('expiration cron', () => {
+    const DAY_MS = 24 * 60 * 60 * 1000;
+
+    it('downgrades only rows still expired when the update runs', async () => {
+      const ids = [
+        'ent_test_exp_expired',
+        'ent_test_exp_renewed',
+        'ent_test_exp_lifetime',
+      ];
+      for (const id of ids) {
+        await seedUser(id, { tier: 'individual' });
+      }
+      await asOwner((tx) =>
+        tx
+          .update(subscriptions)
+          .set({ currentPeriodEnd: new Date(Date.now() - 3 * DAY_MS) })
+          .where(like(subscriptions.userId, 'ent_test_exp_%')),
+      );
+      const syncContactPlan = jest.fn().mockResolvedValue('noContact');
+      const cron = new SubscriptionExpirationService(db, {
+        syncContactPlan,
+      } as unknown as EmailService);
+
+      const found = (await cron.findExpiredSubscriptions()).filter((sub) =>
+        ids.includes(sub.userId),
+      );
+      expect(found).toHaveLength(3);
+
+      // Between the find and the update: one renews, one gets lifetime.
+      await asOwner(async (tx) => {
+        await tx
+          .update(subscriptions)
+          .set({ currentPeriodEnd: new Date(Date.now() + 30 * DAY_MS) })
+          .where(eq(subscriptions.userId, 'ent_test_exp_renewed'));
+        await tx
+          .update(subscriptions)
+          .set({ tier: 'lifetime' })
+          .where(eq(subscriptions.userId, 'ent_test_exp_lifetime'));
+      });
+
+      const downgraded = await cron.downgradeExpiredSubscriptions(found);
+
+      expect(downgraded.map((sub) => sub.userId)).toEqual([
+        'ent_test_exp_expired',
+      ]);
+      const tiers = await asOwner((tx) =>
+        tx
+          .select({ userId: subscriptions.userId, tier: subscriptions.tier })
+          .from(subscriptions)
+          .where(like(subscriptions.userId, 'ent_test_exp_%'))
+          .orderBy(subscriptions.userId),
+      );
+      expect(tiers).toEqual([
+        { userId: 'ent_test_exp_expired', tier: 'free' },
+        { userId: 'ent_test_exp_lifetime', tier: 'lifetime' },
+        { userId: 'ent_test_exp_renewed', tier: 'individual' },
+      ]);
+      // Only the downgraded user is synced to Loops, from the stored row.
+      expect(syncContactPlan).toHaveBeenCalledTimes(1);
+      expect(syncContactPlan).toHaveBeenCalledWith(
+        expect.objectContaining({
+          userId: 'ent_test_exp_expired',
+          email: 'ent_test_exp_expired@example.com',
+          tier: 'free',
+        }),
+        expect.any(Date),
+      );
     });
   });
 });

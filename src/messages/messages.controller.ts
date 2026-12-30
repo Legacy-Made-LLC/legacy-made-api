@@ -77,7 +77,7 @@ export class MessagesController {
     @Param('planId', ParseUUIDPipe) planId: string,
     @Param('id', ParseUUIDPipe) id: string,
   ) {
-    return this.messagesService.findOne(planId, id);
+    return this.messagesService.findOne(id, planId);
   }
 
   /**
@@ -95,7 +95,7 @@ export class MessagesController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() updateMessageDto: UpdateMessageDto,
   ) {
-    return this.messagesService.update(planId, id, updateMessageDto);
+    return this.messagesService.update(id, planId, updateMessageDto);
   }
 
   /**
@@ -112,6 +112,6 @@ export class MessagesController {
     @Param('planId', ParseUUIDPipe) planId: string,
     @Param('id', ParseUUIDPipe) id: string,
   ) {
-    return this.messagesService.remove(planId, id);
+    return this.messagesService.remove(id, planId);
   }
 }

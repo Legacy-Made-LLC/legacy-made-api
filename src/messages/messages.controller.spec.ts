@@ -59,7 +59,7 @@ describe('MessagesController', () => {
 
       await expect(controller.findOne(planId, id)).resolves.toEqual({ id });
 
-      expect(mockMessagesService.findOne).toHaveBeenCalledWith(planId, id);
+      expect(mockMessagesService.findOne).toHaveBeenCalledWith(id, planId);
     });
 
     it('passes the route’s plan to update', async () => {
@@ -68,7 +68,7 @@ describe('MessagesController', () => {
 
       await controller.update(planId, id, dto);
 
-      expect(mockMessagesService.update).toHaveBeenCalledWith(planId, id, dto);
+      expect(mockMessagesService.update).toHaveBeenCalledWith(id, planId, dto);
     });
 
     it('passes the route’s plan to remove', async () => {
@@ -76,7 +76,7 @@ describe('MessagesController', () => {
 
       await controller.remove(planId, id);
 
-      expect(mockMessagesService.remove).toHaveBeenCalledWith(planId, id);
+      expect(mockMessagesService.remove).toHaveBeenCalledWith(id, planId);
     });
   });
 });

@@ -1,6 +1,9 @@
+import { Logger } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { ApiConfigService } from 'src/config/api-config.service';
 import { DbService } from 'src/db/db.service';
+import { EmailService } from 'src/email/email.service';
+import type { PlanState } from 'src/email/loops-plan';
 import { RevenuecatService } from './revenuecat.service';
 import type { RcWebhookEvent } from './dto/webhook.dto';
 
@@ -41,6 +44,8 @@ function makeTxMock(
   opts: {
     returningResult?: unknown[];
     selectResult?: unknown[];
+    /** What readPlanStates returns for the post-commit Loops sync. */
+    planStates?: PlanState[];
   } = {},
 ) {
   const setCalls: Record<string, unknown>[] = [];
@@ -64,6 +69,10 @@ function makeTxMock(
   chain.onConflictDoNothing = () => Promise.resolve(undefined);
   chain.select = () => chain;
   chain.from = () => chain;
+  // Only readPlanStates joins users.
+  chain.innerJoin = () => ({
+    where: () => ({ orderBy: async () => opts.planStates ?? [] }),
+  });
   // Make the chain itself thenable so `await tx.select().from().where()`
   // resolves. Default: empty result (used by isEventProcessed); reconcile
   // tests pass `selectResult` to simulate an existing subscription row.
@@ -72,12 +81,24 @@ function makeTxMock(
   return { chain, setCalls, insertValues, returning };
 }
 
+/** A stored plan row as readPlanStates returns it. */
+const planState: PlanState = {
+  userId: 'user_abc',
+  email: 'member@example.com',
+  tier: 'individual',
+  status: 'active',
+  currentPeriodEnd: new Date('2030-01-01T00:00:00Z'),
+  updatedAt: new Date('2026-01-01T00:00:00Z'),
+};
+
 describe('RevenuecatService', () => {
   let service: RevenuecatService;
   let bypassRls: jest.Mock;
   let tx: ReturnType<typeof makeTxMock>;
+  const email = { syncContactPlan: jest.fn() };
 
   beforeEach(async () => {
+    email.syncContactPlan.mockReset();
     tx = makeTxMock();
     bypassRls = jest.fn(async (fn: (t: unknown) => unknown) => fn(tx.chain));
 
@@ -86,6 +107,7 @@ describe('RevenuecatService', () => {
         RevenuecatService,
         { provide: DbService, useValue: { bypassRls } },
         { provide: ApiConfigService, useValue: makeConfigMock() },
+        { provide: EmailService, useValue: email },
       ],
     }).compile();
 
@@ -164,6 +186,7 @@ describe('RevenuecatService', () => {
           RevenuecatService,
           { provide: DbService, useValue: { bypassRls: lifetimeBypassRls } },
           { provide: ApiConfigService, useValue: makeConfigMock() },
+          { provide: EmailService, useValue: email },
         ],
       }).compile();
       const lifetimeService = module.get<RevenuecatService>(RevenuecatService);
@@ -299,10 +322,11 @@ describe('RevenuecatService', () => {
 
     it('records the event in the same transaction as the dispatch', async () => {
       await service.processEvent(makeEvent());
-      // Exactly one bypassRls call wraps both the subscription write and the
+      // One bypassRls call wraps both the subscription write and the
       // processed_revenuecat_events insert — if they ran in separate
-      // transactions, bypassRls would be called multiple times.
-      expect(bypassRls).toHaveBeenCalledTimes(1);
+      // transactions, there would be a third call. The second is the
+      // read-only plan lookup for the post-commit Loops sync.
+      expect(bypassRls).toHaveBeenCalledTimes(2);
       expect(tx.insertValues).toEqual([
         expect.objectContaining({
           eventId: 'evt_1',
@@ -329,6 +353,7 @@ describe('RevenuecatService', () => {
               RC_ENTITLEMENT_ID_INDIVIDUAL: 'legacy_made_individual',
             }),
           },
+          { provide: EmailService, useValue: email },
         ],
       }).compile();
       const customService = module.get<RevenuecatService>(RevenuecatService);
@@ -346,6 +371,50 @@ describe('RevenuecatService', () => {
         makeEvent({ entitlement_ids: ['individual'] }),
       );
       expect(customTx.setCalls).toEqual([]);
+    });
+  });
+
+  describe('Loops plan sync', () => {
+    it('syncs the stored plan to Loops after the event commits', async () => {
+      tx = makeTxMock({ planStates: [planState] });
+      let committed = false;
+      bypassRls.mockImplementationOnce(async (fn) => {
+        const result = await fn(tx.chain);
+        committed = true;
+        return result;
+      });
+      email.syncContactPlan.mockImplementation(async () => {
+        expect(committed).toBe(true);
+        return 'updated';
+      });
+
+      await service.processEvent(makeEvent());
+
+      expect(email.syncContactPlan).toHaveBeenCalledWith(
+        planState,
+        expect.any(Date),
+      );
+    });
+
+    it('does not sync a skipped event, which wrote nothing', async () => {
+      tx = makeTxMock({ planStates: [planState] });
+
+      await expect(
+        service.processEvent(makeEvent({ type: 'TEST' })),
+      ).resolves.toBe('skipped');
+      expect(email.syncContactPlan).not.toHaveBeenCalled();
+    });
+
+    it('still handles the event when Loops fails', async () => {
+      tx = makeTxMock({ planStates: [planState] });
+      email.syncContactPlan.mockRejectedValue(new Error('Loops is down'));
+      const errorSpy = jest
+        .spyOn(Logger.prototype, 'error')
+        .mockImplementation(() => undefined);
+
+      await expect(service.processEvent(makeEvent())).resolves.toBe('handled');
+      expect(errorSpy).toHaveBeenCalled();
+      errorSpy.mockRestore();
     });
   });
 
@@ -415,6 +484,21 @@ describe('RevenuecatService', () => {
 
     afterEach(() => {
       fetchSpy?.mockRestore();
+    });
+
+    it('syncs the reconciled plan to Loops', async () => {
+      tx = makeTxMock({
+        selectResult: [{ tier: 'free', status: null }],
+        planStates: [planState],
+      });
+      mockFetchOnce(buildSubscriberPayload({ tierEntitlement: 'individual' }));
+
+      await service.reconcileFromRc('user_abc');
+
+      expect(email.syncContactPlan).toHaveBeenCalledWith(
+        planState,
+        expect.any(Date),
+      );
     });
 
     it('writes individual tier when RC reports an active individual entitlement', async () => {
@@ -542,6 +626,7 @@ describe('RevenuecatService', () => {
           RevenuecatService,
           { provide: DbService, useValue: { bypassRls: lifetimeBypass } },
           { provide: ApiConfigService, useValue: makeConfigMock() },
+          { provide: EmailService, useValue: email },
         ],
       }).compile();
       const lifetimeService = module.get<RevenuecatService>(RevenuecatService);
@@ -584,6 +669,7 @@ describe('RevenuecatService', () => {
           RevenuecatService,
           { provide: DbService, useValue: { bypassRls: noRowBypass } },
           { provide: ApiConfigService, useValue: makeConfigMock() },
+          { provide: EmailService, useValue: email },
         ],
       }).compile();
       const noRowService = module.get<RevenuecatService>(RevenuecatService);

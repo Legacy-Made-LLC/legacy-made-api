@@ -73,7 +73,7 @@ export class WishesController {
     @Param('planId', ParseUUIDPipe) planId: string,
     @Param('id', ParseUUIDPipe) id: string,
   ) {
-    return this.wishesService.findOne(planId, id);
+    return this.wishesService.findOne(id, planId);
   }
 
   /**
@@ -91,7 +91,7 @@ export class WishesController {
     @Param('id', ParseUUIDPipe) id: string,
     @Body() updateWishDto: UpdateWishDto,
   ) {
-    return this.wishesService.update(planId, id, updateWishDto);
+    return this.wishesService.update(id, planId, updateWishDto);
   }
 
   /**
@@ -108,6 +108,6 @@ export class WishesController {
     @Param('planId', ParseUUIDPipe) planId: string,
     @Param('id', ParseUUIDPipe) id: string,
   ) {
-    return this.wishesService.remove(planId, id);
+    return this.wishesService.remove(id, planId);
   }
 }
