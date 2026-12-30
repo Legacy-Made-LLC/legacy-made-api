@@ -6,20 +6,19 @@
  * is always worked out from the date the community has paid through, so
  * renewing brings everyone back and nobody is missed.
  *
- *   paid through ─ 30 days late ─▶ full access ends ─ wind-down ─▶ Free limits
+ *   paid through ─ wind-down, still full access ─▶ Free limits
  *
  * - The wind-down is as long as the community has paid for, from 30 to 90
  *   days. One monthly payment gives 30, a year gives 90.
- * - A free pilot that ends has no late payment to wait for, and gives 30.
- * - A cancelled community skips the 30 days for a late payment.
+ * - A free pilot that ends gives 30.
+ * - Paying late and cancelling are the same to families: the wind-down starts
+ *   at the paid-through date, and paying brings full access back.
  * - An apartment that moved out has its own wind-down, from the move.
  * - Coverage only raises limits. It never opens anyone's plan.
  */
 import { type SQL, sql } from 'drizzle-orm';
 import type { SubscriptionTier } from 'src/entitlements/entitlements.types';
 
-/** A late payment changes nothing for families for this long. */
-export const LATE_PAYMENT_DAYS = 30;
 /**
  * Families keep full access for a while after a community or a move ends it:
  * as long as the community has paid for, within these limits.
@@ -40,11 +39,7 @@ export interface Coverage {
 const days = (n: number) => sql.raw(`interval '${n} days'`);
 
 /** When a community on its own (`c`) stops being current. */
-export const communityCurrentUntil = sql`(
-  c.paid_through + CASE
-    WHEN c.cancelled_at IS NULL AND c.first_paid_at IS NOT NULL
-    THEN ${days(LATE_PAYMENT_DAYS)} ELSE interval '0' END
-)`;
+export const communityCurrentUntil = sql`c.paid_through`;
 
 /** How long the wind-down of a community (`c`) is. Never paid means a pilot. */
 export const windDown = sql`(

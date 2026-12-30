@@ -238,7 +238,7 @@ describeIfEnv('Communities', () => {
     await expect(claim(LINDA, codes[0])).rejects.toThrow(refused);
   });
 
-  it('gives a pilot 30 days, and no wait for a late payment', async () => {
+  it('gives a pilot that ends 30 days', async () => {
     const { id, codes } = await service.create({
       displayName: 'Comm Test Pilot',
       apartments: 1,
@@ -296,11 +296,11 @@ describeIfEnv('Communities', () => {
       return [info.tier, info.providedBy?.endsAt ? 'ending' : 'quiet'];
     };
     expect(await at(1)).toEqual(['family', 'quiet']);
-    expect(await at(-29)).toEqual(['family', 'quiet']); // paying late
-    expect(await at(-31)).toEqual(['family', 'ending']);
-    expect(await at(-119)).toEqual(['family', 'ending']);
-    expect(await at(-121)).toEqual(['free', 'quiet']);
-    // Cancelling keeps what was paid for, then the 90 days, with no 30 extra
+    // Paying late: the 90 days start at once
+    expect(await at(-1)).toEqual(['family', 'ending']);
+    expect(await at(-89)).toEqual(['family', 'ending']);
+    expect(await at(-91)).toEqual(['free', 'quiet']);
+    // Cancelling is no different, and keeps what was paid for
     expect(await at(10, true)).toEqual(['family', 'quiet']);
     expect(await at(-1, true)).toEqual(['family', 'ending']);
     expect(await at(-91, true)).toEqual(['free', 'quiet']);
@@ -309,6 +309,44 @@ describeIfEnv('Communities', () => {
       tier: 'family',
       providedBy: { endsAt: null },
     });
+  });
+
+  it('pauses adding when coverage ends, keeps every item, and picks up again when they pay', async () => {
+    await claim(LINDA);
+    const [plan] = await asOwner((tx) =>
+      tx.insert(plans).values({ userId: LINDA }).returning({ id: plans.id }),
+    );
+    await asOwner((tx) =>
+      tx.insert(entries).values(
+        Array.from({ length: 9 }, () => ({
+          planId: plan.id,
+          taskKey: 'financial',
+          metadata: {},
+        })) as (typeof entries.$inferInsert)[],
+      ),
+    );
+    const add = { pillar: 'important_info', quota: 'entries' } as const;
+    const open = { pillar: 'important_info' } as const;
+    const items = () =>
+      asOwner((tx) =>
+        tx.select().from(entries).where(eq(entries.planId, plan.id)),
+      );
+
+    await set({ paidThrough: inDays(-91), firstPaidAt: inDays(-456) });
+    await service.refresh();
+    as(LINDA);
+    await expect(entitlements.checkGuardEntitlements(add)).rejects.toThrow();
+    await expect(
+      entitlements.checkGuardEntitlements(open),
+    ).resolves.toBeUndefined();
+    expect(await items()).toHaveLength(9);
+
+    await service.renew(community, inDays(30));
+    as(LINDA);
+    await expect(
+      entitlements.checkGuardEntitlements(add),
+    ).resolves.toBeUndefined();
+    expect(await items()).toHaveLength(9);
   });
 
   it('gives a family that moves 90 days, and the next one a new code', async () => {
@@ -402,7 +440,7 @@ describeIfEnv('Communities', () => {
       subscriptionActive: true,
     });
     expect(await loops(BOB)).toMatchObject({ planTier: 'free' });
-    await set({ paidThrough: inDays(-121), firstPaidAt: inDays(-486) });
+    await set({ paidThrough: inDays(-91), firstPaidAt: inDays(-456) });
     expect(await loops(LINDA)).toMatchObject({ planTier: 'free' });
     syncContactPlan.mockClear();
     await service.refresh();
