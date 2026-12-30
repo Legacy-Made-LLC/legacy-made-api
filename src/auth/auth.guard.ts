@@ -12,6 +12,7 @@ import {
 import { Reflector } from '@nestjs/core';
 import * as Sentry from '@sentry/nestjs';
 import type { Request as ExpressRequest } from 'express';
+import * as jwt from 'jsonwebtoken';
 import { ApiClsService } from 'src/lib/api-cls.service';
 import { CLERK_CLIENT } from 'src/lib/clerk/client';
 
@@ -37,7 +38,8 @@ export const AUTHORIZED_BROWSER_ORIGINS: readonly string[] = [];
 
 /**
  * Reasons Clerk gives when it could not load its key list, so the token was
- * never checked. `unexpected-error` is what a network failure becomes.
+ * never checked. `unexpected-error` is what a network failure becomes, but a
+ * junk token header can cause it too; see hasPlainHeader.
  */
 const KEY_LIST_FAILURE_REASONS: readonly (string | null)[] = [
   'jwk-remote-failed-to-load',
@@ -78,7 +80,11 @@ export class AuthGuard implements CanActivate {
     const { isAuthenticated, reason, toAuth } =
       await this.clerkClient.authenticateRequest(webApiRequest);
 
-    if (!isAuthenticated && KEY_LIST_FAILURE_REASONS.includes(reason)) {
+    if (
+      !isAuthenticated &&
+      KEY_LIST_FAILURE_REASONS.includes(reason) &&
+      hasPlainHeader(request)
+    ) {
       this.logger.error(`Could not load Clerk's key list: ${reason}`);
       // 503, not 401: the user may well be signed in, and the app retries a 503.
       if (!isPublic) throw new ServiceUnavailableException();
@@ -112,6 +118,20 @@ export class AuthGuard implements CanActivate {
  */
 const isAuthorizedParty = (azp: string | undefined): boolean =>
   azp === undefined || AUTHORIZED_BROWSER_ORIGINS.includes(azp);
+
+/**
+ * Whether the bearer token's header fields are all strings, as in every real
+ * Clerk token. Objects there crash the SDK's key lookup, which would let anyone
+ * raise false key list errors.
+ */
+const hasPlainHeader = (request: ExpressRequest): boolean => {
+  const token = request.get('authorization')?.replace(/^Bearer\s+/i, '') ?? '';
+  const header = jwt.decode(token, { complete: true })?.header;
+  return (
+    !!header &&
+    Object.values(header).every((value) => typeof value === 'string')
+  );
+};
 
 const createWebApiRequest = (req: ExpressRequest): Request => {
   const url = `${req.protocol}://${req.get('host')}${req.originalUrl}`;

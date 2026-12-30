@@ -105,6 +105,8 @@ describe('AuthGuard', () => {
     const env: Record<string, string> = {
       // The SDK caches the key list per secret key; a new one starts empty.
       CLERK_SECRET_KEY: `sk_test_${testNumber++}`,
+      // Must be ignored: pinning a key would break the switch to a new one.
+      CLERK_JWT_KEY: 'pinned',
       CLERK_PUBLIC_KEY: `pk_test_${base64url(`${FRONTEND_API}$`)}`,
     };
     const clerkClient = createClerkClientFactory({
@@ -122,6 +124,15 @@ describe('AuthGuard', () => {
 
     guard = module.get<AuthGuard>(AuthGuard);
   });
+
+  afterEach(() => jest.restoreAllMocks());
+
+  /** Runs the SDK's retry delays at once; they add up to about 3 seconds. */
+  const skipRetryDelays = () =>
+    jest
+      .spyOn(globalThis, 'setTimeout')
+      .mockImplementation(((callback: () => void) =>
+        setImmediate(callback)) as unknown as typeof setTimeout);
 
   /**
    * Builds an ExecutionContext for a GET request.
@@ -205,19 +216,34 @@ describe('AuthGuard', () => {
           ),
         ),
     ],
-  ])(
-    'answers 503 and logs an error when %s',
-    async (_case, response) => {
-      const logError = jest.spyOn(Logger.prototype, 'error').mockReturnValue();
-      fetchKeyList.mockImplementation(response);
-      await expect(
-        guard.canActivate(contextFor(signSessionToken())),
-      ).rejects.toBeInstanceOf(ServiceUnavailableException);
-      expect(logError).toHaveBeenCalledTimes(1);
-      // The SDK retries for up to 4 seconds before it gives up.
-    },
-    15_000,
-  );
+  ])('answers 503 and logs an error when %s', async (_case, response) => {
+    const logError = jest.spyOn(Logger.prototype, 'error').mockReturnValue();
+    skipRetryDelays();
+    fetchKeyList.mockImplementation(response);
+    await expect(
+      guard.canActivate(contextFor(signSessionToken())),
+    ).rejects.toBeInstanceOf(ServiceUnavailableException);
+    expect(logError).toHaveBeenCalledTimes(1);
+  });
+
+  it('treats the caller as anonymous on a public route when the key list fails', async () => {
+    jest.spyOn(Logger.prototype, 'error').mockReturnValue();
+    skipRetryDelays();
+    fetchKeyList.mockRejectedValue(new TypeError('fetch failed'));
+    await expect(
+      guard.canActivate(contextFor(signSessionToken(), { isPublic: true })),
+    ).resolves.toBe(true);
+    expect(mockClsService.set).not.toHaveBeenCalled();
+  });
+
+  it('answers 401 and logs nothing for a junk key ID that crashes the key lookup', async () => {
+    const logError = jest.spyOn(Logger.prototype, 'error').mockReturnValue();
+    const token = signSessionToken({}, { kid: { toString: 1 } });
+    await expect(guard.canActivate(contextFor(token))).rejects.toBeInstanceOf(
+      UnauthorizedException,
+    );
+    expect(logError).not.toHaveBeenCalled();
+  });
 
   it('rejects a browser token whose origin is not authorized', async () => {
     const token = signSessionToken({ azp: 'https://evil.example' });
