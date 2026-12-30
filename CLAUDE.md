@@ -312,7 +312,8 @@ For all decisions related to E2EE, key management, DEK architecture, and securit
 - **AppModule** (`src/app.module.ts`) - Root module with global ConfigModule using Zod validation
 - **ApiConfigModule** (`src/config/`) - Global typed configuration wrapper around NestJS ConfigService
 - **DbModule** (`src/db/`) - Global Drizzle ORM instance
-- **AuthModule** (`src/auth/`) - Clerk authentication (`@clerk/express` 2.x, Core 3). `AuthGuard` verifies session tokens locally with `CLERK_JWT_KEY` (no Clerk API call). Verified Core 3 behavior (Dec 2026):
+- **AuthModule** (`src/auth/`) - Clerk authentication (`@clerk/express` 2.x, Core 3). `AuthGuard` verifies session tokens with Clerk's key list, which the SDK fetches with `CLERK_SECRET_KEY` and caches for 5 minutes. Don't pin a key with `jwtKey`; it breaks when Clerk changes signing keys. Verified Core 3 behavior (Dec 2026):
+  - If the key list can't be loaded, the SDK reports the user as signed out. `AuthGuard` logs an error and answers 503 instead of 401, because the app retries a 503 and not a 401.
   - Header tokens must carry the session category `cat: cl_B7d4PD111AAA` in the JWT header, or they are rejected as `token-type-mismatch`. Real Clerk tokens have it; hand-made test tokens need it (see `auth.guard.spec.ts`).
   - Clerk's `authorizedParties` option rejects tokens with no `azp`, and native-app tokens have none, so don't pass it. Browser origins go in `AUTHORIZED_BROWSER_ORIGINS` in `auth.guard.ts` instead.
 

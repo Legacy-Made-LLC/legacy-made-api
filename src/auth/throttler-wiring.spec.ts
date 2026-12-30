@@ -16,7 +16,6 @@ const REQUIRED_ENV: Record<string, string> = {
   DATABASE_URL_MIGRATIONS: 'postgres://unused@localhost/unused',
   CLERK_PUBLIC_KEY: 'pk_test_unused',
   CLERK_SECRET_KEY: 'sk_test_unused',
-  CLERK_JWT_KEY: 'unused',
   SIGNING_SECRET: 'unused',
   AWS_KMS_ASYMMETRIC_KEY_ARN: 'arn:aws:kms:us-east-1:000000000000:key/unused',
   AWS_ACCESS_KEY_ID_KMS: 'unused',
