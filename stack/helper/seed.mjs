@@ -2,7 +2,7 @@
  * Replaces one user's plan with the made-up content in sample-data.json, and
  * shares a second person's plan with them. Safe to repeat.
  *
- * Usage (inside the helper container): node stack/seed.mjs <user id> <tier>
+ * Usage (inside the helper container): node stack/helper/seed.mjs <user id> <tier>
  */
 import { readFileSync } from 'node:fs';
 import pg from 'pg';

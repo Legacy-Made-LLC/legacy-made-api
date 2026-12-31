@@ -20,7 +20,7 @@ import {
   requireDevKey,
   TEST_CODE,
   UsageError,
-} from './clerk.mjs';
+} from './helper/clerk.mjs';
 
 const USAGE = `Usage: npm run stack -- <command> [options]
 
@@ -44,6 +44,9 @@ const TIERS = ['free', 'individual', 'family', 'lifetime'];
 const STACK_DIR = fileURLToPath(new URL('.', import.meta.url));
 const STATE_FILE = `${STACK_DIR}.state.json`;
 const SETTINGS_FILE = `${STACK_DIR}.env`;
+
+/** Where the API listens. It shares a network with Caddy, so Caddy can't. */
+const API_PORT = '39000';
 
 const log = (message) => console.error(message);
 
@@ -147,6 +150,7 @@ function compose(state, args, stdio = ['ignore', 2, 2]) {
         ...readSettings({ requireKeys: false }),
         ...state.secrets,
         STACK_NAME,
+        API_PORT,
         STACK_PORT: String(state.port),
         PUBLIC_URL: state.publicUrl,
       },
@@ -160,10 +164,18 @@ function composeOrThrow(state, args) {
   const { status } = compose(state, args);
   if (status !== 0) {
     throw new Error(
-      `docker compose ${args[0]} failed. See: npm run stack -- compose logs`,
+      `docker compose ${args.join(' ')} failed. See the output above, or: npm run stack -- compose logs`,
     );
   }
 }
+
+/** Deletes the containers and their data. */
+const removeContainers = (state) =>
+  composeOrThrow(state, [
+    // Named, or an interrupted migration's container would stay.
+    ...['--profile', 'migrate'],
+    ...['down', '--volumes', '--remove-orphans'],
+  ]);
 
 /**
  * Deletes this stack's images: the ones a rebuild replaced, or with `--all`
@@ -208,7 +220,7 @@ async function seed(state, email, tier) {
   const { user } = await signIn(state, email);
   composeOrThrow(state, [
     ...['exec', '-T', 'helper'],
-    ...['node', 'stack/seed.mjs', user.id, tier],
+    ...['node', 'stack/helper/seed.mjs', user.id, tier],
   ]);
   return { email, tier };
 }
@@ -225,18 +237,26 @@ async function runCheck(state) {
   };
 }
 
-async function up({ port, 'public-url': publicUrl }) {
+/** Everything that can be wrong before a command changes something. */
+function requireValid({ port, 'public-url': publicUrl }) {
   readSettings();
-  const newPort = port && Number(port);
-  if (port && !(/^\d+$/.test(port) && newPort >= 1 && newPort <= 65535)) {
-    throw new UsageError('--port must be from 1 to 65535');
+  if (
+    port &&
+    !(/^\d+$/.test(port) && port >= 1 && port <= 65535 && port !== API_PORT)
+  ) {
+    throw new UsageError(`--port must be from 1 to 65535, and not ${API_PORT}`);
   }
   if (publicUrl && !/^https?:\/\/[^/]+$/.test(publicUrl)) {
     throw new UsageError(
       '--public-url must look like https://host, with no path',
     );
   }
+}
 
+async function up(options) {
+  requireValid(options);
+  const { 'public-url': publicUrl } = options;
+  const newPort = options.port && Number(options.port);
   const state = readState() ?? newState();
   const oldPort = state.port;
   if (newPort && newPort !== oldPort && !(await isFree(newPort))) {
@@ -268,21 +288,22 @@ async function up({ port, 'public-url': publicUrl }) {
 
 async function reset(options) {
   const state = requireState();
-  composeOrThrow(state, ['down', '--volumes']);
+  requireValid(options);
+  removeContainers(state);
   writeState({ ...state, seeded: false });
   return up(options);
 }
 
 function down() {
   const state = requireState();
-  composeOrThrow(state, ['down', '--volumes', '--remove-orphans']);
+  removeContainers(state);
   removeImages('--all');
   rmSync(STATE_FILE);
 }
 
 /** Every stack on this machine, so forgotten ones can be found. */
 function listStacks() {
-  const { status, stdout, stderr } = spawnSync(
+  const { status, stdout, stderr, error } = spawnSync(
     'docker',
     [
       'compose',
@@ -295,7 +316,8 @@ function listStacks() {
     ],
     { encoding: 'utf8' },
   );
-  if (status !== 0) throw new Error(`Can't ask Docker: ${stderr}`);
+  if (status !== 0)
+    throw new Error(`Can't ask Docker: ${error?.message ?? stderr}`);
   return JSON.parse(stdout).map(({ Name, Status, ConfigFiles }) => ({
     name: Name,
     status: Status.includes('running') ? 'running' : 'stopped',
