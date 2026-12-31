@@ -400,6 +400,11 @@ Authorization: Bearer <token>
 
 Deletes a file from the database and storage (R2/Mux).
 
+Deleting an account, entry, wish or message removes only the database rows of
+its files. A daily job (`OrphanedFilesPurgeService`) deletes the stored files
+left behind, once they are 7 days old. It only logs them unless
+`ORPHANED_FILE_PURGE_ENABLED` is on.
+
 **Request:**
 ```http
 DELETE /files/:id

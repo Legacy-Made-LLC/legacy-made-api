@@ -359,7 +359,7 @@ describe('R2Service', () => {
         };
       });
 
-      const storedFiles = await service.listUploadedFiles();
+      const storedFiles = await service.listUploadedFiles({ timeoutMs: 5000 });
 
       expect(storedFiles).toEqual(
         ['entries/1', 'entries/2', 'messages/1', 'messages/2'].map((key) => ({

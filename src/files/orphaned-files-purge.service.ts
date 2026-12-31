@@ -18,6 +18,19 @@ export const MAX_ORPHAN_SHARE = 0.5;
 const LOGGED_KEYS_LIMIT = 50;
 
 /**
+ * Limits on the storage requests, in milliseconds. Without them, one hung
+ * request would keep every later run from starting (`waitForCompletion`).
+ */
+const LIST_TIMEOUT_MS = 10 * 60 * 1000;
+const DELETE_TIMEOUT_MS = 30 * 1000;
+
+/**
+ * A storage key as it may be logged: without its extension, which is whatever
+ * followed the last dot in the name the user gave the file.
+ */
+const toLoggableKey = (key: string): string => key.split('.')[0];
+
+/**
  * Deletes stored files that no `files` row points to any more.
  *
  * Deleting an account, entry, wish or message removes its `files` rows by
@@ -58,7 +71,9 @@ export class OrphanedFilesPurgeService {
   async purge(now: Date): Promise<void> {
     // Step 1: list storage before reading the database. A file's row is
     // created before its upload, so every listed object's row is already there.
-    const objects = await this.r2.listUploadedFiles();
+    const objects = await this.r2.listUploadedFiles({
+      timeoutMs: LIST_TIMEOUT_MS,
+    });
 
     // Step 2: keep the old objects that no row points to.
     const knownKeys = await this.findKnownStorageKeys();
@@ -70,6 +85,15 @@ export class OrphanedFilesPurgeService {
       )
       .map(({ key }) => key);
 
+    // Logged before the check below, so its error can be looked into.
+    this.logger.log({
+      msg: 'orphaned_files_found',
+      purgeEnabled: this.purgeEnabled,
+      stored: objects.length,
+      orphaned: orphanKeys.length,
+      keys: orphanKeys.slice(0, LOGGED_KEYS_LIMIT).map(toLoggableKey),
+    });
+
     // Step 3: stop when the result is too large to be believable.
     if (orphanKeys.length > objects.length * MAX_ORPHAN_SHARE) {
       throw new Error(
@@ -78,28 +102,20 @@ export class OrphanedFilesPurgeService {
     }
 
     // Step 4: delete, one at a time. A failed object is found again tomorrow.
+    if (!this.purgeEnabled) return;
     let deleted = 0;
-    if (this.purgeEnabled) {
-      for (const key of orphanKeys) {
-        try {
-          await this.r2.deleteObject(key);
-          deleted++;
-        } catch (err) {
-          this.logger.error({ msg: 'orphaned_file_delete_failed', key }, err);
-        }
+    for (const key of orphanKeys) {
+      try {
+        await this.r2.deleteObject(key, { timeoutMs: DELETE_TIMEOUT_MS });
+        deleted++;
+      } catch (err) {
+        this.logger.error(
+          { msg: 'orphaned_file_delete_failed', key: toLoggableKey(key) },
+          err,
+        );
       }
     }
-
-    // Keys hold item ids and a random name, nothing the user typed except the
-    // file extension.
-    this.logger.log({
-      msg: 'orphaned_files_purge_finished',
-      purgeEnabled: this.purgeEnabled,
-      stored: objects.length,
-      orphaned: orphanKeys.length,
-      deleted,
-      keys: orphanKeys.slice(0, LOGGED_KEYS_LIMIT),
-    });
+    this.logger.log({ msg: 'orphaned_files_purged', deleted });
   }
 
   /** Every storage key a `files` row points to, whatever its upload status. */

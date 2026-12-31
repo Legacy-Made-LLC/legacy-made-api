@@ -66,9 +66,10 @@ export const configSchema = z.object({
 
   // Lets the daily job delete stored files that no database row points to
   // (OrphanedFilesPurgeService). Off, it only logs what it would delete. Turn
-  // it on only where the database and the bucket belong together: a
-  // development database pointed at the production bucket would make every
-  // production file look orphaned.
+  // it on only where the database and the bucket belong together. With a copy
+  // of the production database on the production bucket, files uploaded since
+  // the copy look orphaned and get deleted. For the same reason, turn it off
+  // before restoring the database to an earlier point.
   ORPHANED_FILE_PURGE_ENABLED: z
     .stringbool({
       truthy: ['true', '1'],

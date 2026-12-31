@@ -205,27 +205,63 @@ export class R2Service {
   }
 
   /**
-   * Delete an object from R2.
+   * Delete an object from R2. Deleting a key that has no object is not an
+   * error.
+   *
+   * @param key - storage key of the object
+   * @param options.timeoutMs - give up after this many milliseconds, retries
+   *   included. Unset: no limit, as before. Background jobs set it so one
+   *   hung request can't stall them.
+   * @throws when the request fails, or once `timeoutMs` has passed
    */
-  async deleteObject(key: string): Promise<void> {
+  async deleteObject(
+    key: string,
+    options: { timeoutMs?: number } = {},
+  ): Promise<void> {
     const command = new DeleteObjectCommand({
       Bucket: this.bucket,
       Key: key,
     });
 
-    await this.client.send(command);
+    if (options.timeoutMs === undefined) {
+      await this.client.send(command);
+      return;
+    }
+
+    // An abort signal, not the handler's `requestTimeout`: that one only
+    // logs a warning unless the whole client opts in to
+    // `throwOnRequestTimeout`, and it starts again on every retry.
+    await this.client.send(command, {
+      abortSignal: AbortSignal.timeout(options.timeoutMs),
+    });
   }
 
   /**
    * List every file uploaded to an entry, wish or message. Anything else in
    * the bucket is left out.
+   *
+   * @param options.timeoutMs - give up when the whole listing takes longer
+   * @throws when a request fails, or once `timeoutMs` has passed
    */
-  async listUploadedFiles(): Promise<StoredFile[]> {
+  async listUploadedFiles(options: {
+    timeoutMs: number;
+  }): Promise<StoredFile[]> {
+    const signal = AbortSignal.timeout(options.timeoutMs);
+    // The SDK stops watching the signal once a response starts, so a response
+    // that stalls halfway needs the race.
+    const timedOut = new Promise<never>((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason as Error));
+    });
+    return Promise.race([this.listPages(signal), timedOut]);
+  }
+
+  private async listPages(abortSignal: AbortSignal): Promise<StoredFile[]> {
     const storedFiles: StoredFile[] = [];
     for (const prefix of Object.values(STORAGE_KEY_PREFIXES)) {
       const pages = paginateListObjectsV2(
         { client: this.client },
         { Bucket: this.bucket, Prefix: `${prefix}/` },
+        { abortSignal },
       );
       for await (const page of pages) {
         for (const { Key, LastModified } of page.Contents ?? []) {

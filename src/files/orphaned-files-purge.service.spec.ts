@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { ApiConfigService } from 'src/config/api-config.service';
 import { DbService } from 'src/db/db.service';
@@ -55,7 +56,13 @@ describe('OrphanedFilesPurgeService', () => {
 
     await service.purge(NOW);
 
-    expect(r2.deleteObject.mock.calls).toEqual([['entries/b/orphan']]);
+    expect(r2.deleteObject.mock.calls).toEqual([
+      ['entries/b/orphan', { timeoutMs: expect.any(Number) as number }],
+    ]);
+    // The other way around, a file uploaded in between would look orphaned.
+    expect(r2.listUploadedFiles.mock.invocationCallOrder[0]).toBeLessThan(
+      db.bypassRls.mock.invocationCallOrder[0],
+    );
   });
 
   it('deletes nothing while the purge is off', async () => {
@@ -85,6 +92,21 @@ describe('OrphanedFilesPurgeService', () => {
 
     await expect(service.purge(NOW)).rejects.toThrow('2 of 3 stored files');
     expect(r2.deleteObject).not.toHaveBeenCalled();
+  });
+
+  it('logs the found keys without the extension the user typed', async () => {
+    const log = jest.spyOn(Logger.prototype, 'log').mockReturnValue(undefined);
+    const service = await setUp({
+      stored: [{ key: 'entries/a/1-ab. Jane Doe', lastModified: OLD }],
+      known: [],
+    });
+
+    await expect(service.purge(NOW)).rejects.toThrow('1 of 1 stored files');
+
+    expect(log).toHaveBeenCalledWith(
+      expect.objectContaining({ keys: ['entries/a/1-ab'] }),
+    );
+    log.mockRestore();
   });
 
   it('carries on after one file fails to delete', async () => {
