@@ -9,6 +9,7 @@ import {
   UploadPartCommand,
   CompleteMultipartUploadCommand,
   AbortMultipartUploadCommand,
+  paginateListObjectsV2,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { ApiConfigService } from 'src/config/api-config.service';
@@ -22,6 +23,18 @@ export interface CompletedPart {
   partNumber: number;
   etag: string;
 }
+
+export interface StoredFile {
+  key: string;
+  lastModified: Date;
+}
+
+/** First path segment of every uploaded file's storage key, by parent type. */
+export const STORAGE_KEY_PREFIXES = {
+  entry: 'entries',
+  wish: 'wishes',
+  message: 'messages',
+} as const;
 
 @Injectable()
 export class R2Service {
@@ -201,5 +214,27 @@ export class R2Service {
     });
 
     await this.client.send(command);
+  }
+
+  /**
+   * List every file uploaded to an entry, wish or message. Anything else in
+   * the bucket is left out.
+   */
+  async listUploadedFiles(): Promise<StoredFile[]> {
+    const storedFiles: StoredFile[] = [];
+    for (const prefix of Object.values(STORAGE_KEY_PREFIXES)) {
+      const pages = paginateListObjectsV2(
+        { client: this.client },
+        { Bucket: this.bucket, Prefix: `${prefix}/` },
+      );
+      for await (const page of pages) {
+        for (const { Key, LastModified } of page.Contents ?? []) {
+          if (Key && LastModified) {
+            storedFiles.push({ key: Key, lastModified: LastModified });
+          }
+        }
+      }
+    }
+    return storedFiles;
   }
 }

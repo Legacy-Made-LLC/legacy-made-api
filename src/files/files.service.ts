@@ -22,7 +22,7 @@ import {
   InitiateUploadDto,
   MAX_FILE_SIZE_BYTES,
 } from './dto';
-import { R2Service } from './r2.service';
+import { R2Service, STORAGE_KEY_PREFIXES } from './r2.service';
 
 // Part size for multipart uploads (100MB)
 const PART_SIZE = 100 * 1024 * 1024;
@@ -729,12 +729,7 @@ export class FilesService {
     const timestamp = Date.now();
     const random = randomBytes(8).toString('hex');
     const ext = filename.includes('.') ? filename.split('.').pop() : '';
-    const prefixMap: Record<FileParent['type'], string> = {
-      entry: 'entries',
-      wish: 'wishes',
-      message: 'messages',
-    };
-    const prefix = prefixMap[parent.type];
+    const prefix = STORAGE_KEY_PREFIXES[parent.type];
     return `${prefix}/${parent.id}/${timestamp}-${random}${ext ? `.${ext}` : ''}`;
   }
 }
