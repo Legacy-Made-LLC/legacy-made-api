@@ -102,7 +102,6 @@ function appRoleUrl(ownerUrl: string): string {
 function fakeConfig(appUrl: string): ApiConfigService {
   const values: Record<string, unknown> = {
     DATABASE_URL_APP: appUrl,
-    DATABASE_URL_MIGRATIONS: DB_URL,
     INVITATION_BASE_URL: 'https://app.example.com',
     NODE_ENV: 'test',
   };

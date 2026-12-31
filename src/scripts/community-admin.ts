@@ -124,16 +124,7 @@ async function main(): Promise<number> {
       AuthModule, // provides the CLS service DbService needs
       EmailModule,
     ],
-    providers: [
-      CommunitiesService,
-      // DbModule's DbService runs migrations at start; a command must not.
-      {
-        provide: DbService,
-        useClass: class extends DbService {
-          override async onModuleInit() {}
-        },
-      },
-    ],
+    providers: [CommunitiesService, DbService],
   })
   class CommunityAdminModule {}
 

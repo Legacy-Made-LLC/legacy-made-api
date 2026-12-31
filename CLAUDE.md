@@ -6,8 +6,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```bash
 # Development
-npm run start:dev      # Start in watch mode
-npm run start:debug    # Start with debugger
+npm run start:dev      # Run migrations, then start in watch mode
+npm run start:debug    # Run migrations, then start with debugger
 
 # Build
 npm run build          # Build with nest
@@ -33,7 +33,10 @@ npx drizzle-kit migrate    # Run migrations
 
 - Railway builds with Railpack: `npm install`, then `npm run build`.
 - `railpack.json` sets the start command to `node dist/main`, the same as `npm run start:prod`. Never use `nest start` in production: it type-checks and recompiles on every boot, and it needs dev dependencies in the image.
-- Migrations run at boot (`DbService.onModuleInit`), not in a pre-deploy step.
+- Migrations run before each deploy, not at boot: the service's pre-deploy command is `npm run db:migrate`. It checks that `DATABASE_URL_APP` connects, then migrates with `DATABASE_URL_MIGRATIONS`. If either fails, the deploy stops and the previous version keeps running.
+- The previous version keeps serving while migrations apply, so every migration must also work with the code already deployed. Drop or rename a column only after no deployed code uses it.
+- `/health` includes a database query. `/health/live` shows only that the process responds, so it stays up during a database outage.
+- If startup fails (for example, a missing variable), `main.ts` reports it and exits with code 1 so Railway can restart it. Keep the `catch` on `bootstrap()`: with Sentry on, an unhandled startup error ends the process with code 0.
 - Every other service setting (health check `/health`, restart policy, variables) lives in the Railway dashboard. The service doesn't use `railway.json` / `railway.toml`.
 
 ## Documentation reference
@@ -310,7 +313,8 @@ For all decisions related to E2EE, key management, DEK architecture, and securit
 - **AppModule** (`src/app.module.ts`) - Root module with global ConfigModule using Zod validation
 - **ApiConfigModule** (`src/config/`) - Global typed configuration wrapper around NestJS ConfigService
 - **DbModule** (`src/db/`) - Global Drizzle ORM instance
-- **AuthModule** (`src/auth/`) - Clerk authentication (`@clerk/express` 2.x, Core 3). `AuthGuard` verifies session tokens locally with `CLERK_JWT_KEY` (no Clerk API call). Verified Core 3 behavior (Dec 2026):
+- **AuthModule** (`src/auth/`) - Clerk authentication (`@clerk/express` 2.x, Core 3). `AuthGuard` verifies session tokens with Clerk's key list, which the SDK fetches with `CLERK_SECRET_KEY` and caches for 5 minutes. Don't pin a key with `jwtKey`; it breaks when Clerk changes signing keys. Verified Core 3 behavior (Dec 2026):
+  - If the key list can't be loaded, the SDK reports the user as signed out. `AuthGuard` logs an error and answers 503 instead of 401, because the app retries a 503 and not a 401.
   - Header tokens must carry the session category `cat: cl_B7d4PD111AAA` in the JWT header, or they are rejected as `token-type-mismatch`. Real Clerk tokens have it; hand-made test tokens need it (see `auth.guard.spec.ts`).
   - Clerk's `authorizedParties` option rejects tokens with no `azp`, and native-app tokens have none, so don't pass it. Browser origins go in `AUTHORIZED_BROWSER_ORIGINS` in `auth.guard.ts` instead.
 
@@ -318,7 +322,7 @@ For all decisions related to E2EE, key management, DEK architecture, and securit
 
 Environment variables are validated at startup via Zod schema in `src/config.ts`. Use `ApiConfigService.get()` for type-safe config access.
 
-Required env vars: `DATABASE_URL`
+Required env vars: `DATABASE_URL_APP` (`db:migrate` and drizzle-kit also need `DATABASE_URL_MIGRATIONS`)
 
 ### Service Configuration Pattern
 

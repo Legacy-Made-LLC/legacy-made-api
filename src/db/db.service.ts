@@ -1,8 +1,8 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/node-postgres';
-import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { ApiConfigService } from 'src/config/api-config.service';
+import { Pool } from 'pg';
 import { ApiClsService } from 'src/lib/api-cls.service';
 
 export type DrizzleInstance = ReturnType<typeof drizzle>;
@@ -22,6 +22,7 @@ const SELF_PLAN_INDEX_DELETED_COLUMN = 'deleted_at';
 @Injectable()
 export class DbService implements OnModuleInit {
   private readonly logger = new Logger(DbService.name);
+  private readonly pool: Pool;
   public readonly drizzle: DrizzleInstance;
 
   constructor(
@@ -29,13 +30,27 @@ export class DbService implements OnModuleInit {
     private readonly cls: ApiClsService,
   ) {
     const dbUrl = this.config.get('DATABASE_URL_APP');
-    this.drizzle = drizzle(dbUrl);
+    this.pool = new Pool({
+      connectionString: dbUrl,
+      // The default waits forever when the database doesn't answer.
+      connectionTimeoutMillis: 10_000,
+    });
+    this.drizzle = drizzle(this.pool);
+
+    // A dropped connection crashes the process unless something listens for
+    // its error. The client covers one in use, the pool covers an idle one;
+    // the pool replaces both.
+    this.pool.on('connect', (client) => {
+      client.on('error', (error) => {
+        this.logger.warn(`Database connection lost: ${error.message}`);
+      });
+    });
+    this.pool.on('error', () => {}); // already logged by the client listener
   }
 
-  async onModuleInit() {
-    const migrationsDb = drizzle(this.config.get('DATABASE_URL_MIGRATIONS'));
-    await migrate(migrationsDb, { migrationsFolder: 'migrations' });
-    await this.reportMissingSelfPlanIndex(migrationsDb);
+  /** Doesn't wait for the check: the API must start while the database is down. */
+  onModuleInit(): void {
+    void this.reportMissingSelfPlanIndex();
   }
 
   /**
@@ -51,15 +66,11 @@ export class DbService implements OnModuleInit {
    *   the old one is in its recovery window, so that is reported too.
    * - Never throws: a failed check must not keep the API from starting.
    * - Remove this once the index exists in every environment.
-   *
-   * @param migrationsDb - connection that just ran the migrations
    */
-  private async reportMissingSelfPlanIndex(
-    migrationsDb: DrizzleInstance,
-  ): Promise<void> {
+  private async reportMissingSelfPlanIndex(): Promise<void> {
     try {
       // NULL when the index doesn't exist.
-      const result = await migrationsDb.execute<{
+      const result = await this.drizzle.execute<{
         indexDefinition: string | null;
       }>(
         sql`SELECT pg_get_indexdef(to_regclass(${`public.${SELF_PLAN_UNIQUE_INDEX}`})) AS "indexDefinition"`,
@@ -96,6 +107,22 @@ export class DbService implements OnModuleInit {
   }
 
   /**
+   * Drizzle's transaction on a connection that always returns to the pool.
+   * Drizzle's own pool handling keeps it when `BEGIN` fails, so a few dropped
+   * connections would use up the pool.
+   */
+  private readonly transaction: DrizzleInstance['transaction'] = async (
+    ...args
+  ) => {
+    const client = await this.pool.connect();
+    try {
+      return await drizzle(client).transaction(...args);
+    } finally {
+      client.release();
+    }
+  };
+
+  /**
    * Execute database operations with RLS context.
    *
    * This wraps the callback in a transaction and sets the `app.user_id`
@@ -123,7 +150,7 @@ export class DbService implements OnModuleInit {
       );
     }
 
-    return this.drizzle.transaction(
+    return this.transaction(
       async (tx) => {
         // Set the user ID for RLS policies
         // Using parameterized query to prevent SQL injection
@@ -150,7 +177,7 @@ export class DbService implements OnModuleInit {
     callback,
     ...rest
   ) => {
-    return this.drizzle.transaction(
+    return this.transaction(
       async (tx) => {
         await tx.execute(
           sql`SELECT set_config('app.bypass_rls_status', 'on', true)`,
