@@ -10,7 +10,6 @@
  *   re-run fills gaps and repairs drift (e.g. a live push that failed).
  * - planChangedAt is the subscription row's updated_at, the closest stored
  *   time to the last plan change (a renewal also moves it).
- * - Unlike the API, it doesn't run migrations at start.
  *
  * Usage (after `npm run build`, with the API's environment):
  *   npm run loops:backfill-plan               # dry run
@@ -119,15 +118,7 @@ async function main(): Promise<number> {
       AuthModule, // provides the CLS service DbService needs
       EmailModule,
     ],
-    providers: [
-      // DbModule's DbService runs migrations at start; a backfill must not.
-      {
-        provide: DbService,
-        useClass: class extends DbService {
-          override async onModuleInit() {}
-        },
-      },
-    ],
+    providers: [DbService],
   })
   class BackfillModule {}
 

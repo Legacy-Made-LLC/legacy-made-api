@@ -1,10 +1,9 @@
-import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { ApiConfigService } from 'src/config/api-config.service';
 import { Pool } from 'pg';
 import { ApiClsService } from 'src/lib/api-cls.service';
-import { runMigrations } from './run-migrations';
 
 export type DrizzleInstance = ReturnType<typeof drizzle>;
 export type DrizzleTransaction = Parameters<
@@ -12,7 +11,7 @@ export type DrizzleTransaction = Parameters<
 >[0];
 
 @Injectable()
-export class DbService implements OnModuleInit {
+export class DbService {
   private readonly logger = new Logger(DbService.name);
   private readonly pool: Pool;
   public readonly drizzle: DrizzleInstance;
@@ -38,10 +37,6 @@ export class DbService implements OnModuleInit {
       });
     });
     this.pool.on('error', () => {}); // already logged by the client listener
-  }
-
-  async onModuleInit() {
-    await runMigrations(this.config.get('DATABASE_URL_MIGRATIONS'));
   }
 
   /**

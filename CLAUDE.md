@@ -6,8 +6,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```bash
 # Development
-npm run start:dev      # Start in watch mode
-npm run start:debug    # Start with debugger
+npm run start:dev      # Run migrations, then start in watch mode
+npm run start:debug    # Run migrations, then start with debugger
 
 # Build
 npm run build          # Build with nest
@@ -33,9 +33,10 @@ npx drizzle-kit migrate    # Run migrations
 
 - Railway builds with Railpack: `npm install`, then `npm run build`.
 - `railpack.json` sets the start command to `node dist/main`, the same as `npm run start:prod`. Never use `nest start` in production: it type-checks and recompiles on every boot, and it needs dev dependencies in the image.
-- Migrations run at boot (`DbService.onModuleInit`). `npm run db:migrate` runs the same migrations from the built image and needs only `DATABASE_URL_MIGRATIONS`.
+- Migrations run before each deploy, not at boot: the service's pre-deploy command is `npm run db:migrate`. It checks that `DATABASE_URL_APP` connects, then migrates with `DATABASE_URL_MIGRATIONS`. If either fails, the deploy stops and the previous version keeps running.
+- The previous version keeps serving while migrations apply, so every migration must also work with the code already deployed. Drop or rename a column only after no deployed code uses it.
 - `/health` includes a database query. `/health/live` shows only that the process responds, so it stays up during a database outage.
-- If startup fails (a migration error, or no database), `main.ts` reports it and exits with code 1 so Railway can restart it. Keep the `catch` on `bootstrap()`: with Sentry on, an unhandled startup error ends the process with code 0.
+- If startup fails (for example, a missing variable), `main.ts` reports it and exits with code 1 so Railway can restart it. Keep the `catch` on `bootstrap()`: with Sentry on, an unhandled startup error ends the process with code 0.
 - Every other service setting (health check `/health`, restart policy, variables) lives in the Railway dashboard. The service doesn't use `railway.json` / `railway.toml`.
 
 ## Documentation reference
@@ -321,7 +322,7 @@ For all decisions related to E2EE, key management, DEK architecture, and securit
 
 Environment variables are validated at startup via Zod schema in `src/config.ts`. Use `ApiConfigService.get()` for type-safe config access.
 
-Required env vars: `DATABASE_URL`
+Required env vars: `DATABASE_URL_APP` (`db:migrate` and drizzle-kit also need `DATABASE_URL_MIGRATIONS`)
 
 ### Service Configuration Pattern
 

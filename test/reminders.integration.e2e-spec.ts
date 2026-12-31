@@ -111,7 +111,6 @@ function appRoleUrl(ownerUrl: string): string {
 function fakeConfig(appUrl: string, allowlist: string[]): ApiConfigService {
   const values: Record<string, unknown> = {
     DATABASE_URL_APP: appUrl,
-    DATABASE_URL_MIGRATIONS: DB_URL,
     NODE_ENV: 'test',
     PUSH_NOTIFICATION_ALLOWLIST: allowlist,
     EXPO_ACCESS_TOKEN: undefined,
