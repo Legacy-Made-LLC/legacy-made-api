@@ -233,7 +233,7 @@ Migration `0023_plan_delete.sql`:
 - `users.plans_me_retired_at` (nullable timestamp). See section 5.
 - The one-self-plan-per-account unique index now covers live plans only (`WHERE plan_type = 'self' AND deleted_at IS NULL`), so a user can delete their own plan and start a new one. Restore checks for the conflict before the index would.
 
-`DbService` checks the index definition at boot and logs an error if it is missing or is the old one.
+`DbService` checks the index definition after each boot, without holding up the start, and logs an error if it is missing or is the old one.
 
 ---
 

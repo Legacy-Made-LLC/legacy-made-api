@@ -1,9 +1,9 @@
--- Hand-added. Migrations run at API boot, inside one transaction. The ALTERs
--- below need a brief exclusive lock on "plans" and "users". If another session
--- holds a lock on either table, fail this boot after 5 seconds instead of
+-- Hand-added. Migrations run before a deploy, inside one transaction. The
+-- ALTERs below need a brief exclusive lock on "plans" and "users". If another
+-- session holds a lock on either table, fail after 5 seconds instead of
 -- waiting: a waiting ALTER makes every other "plans" query queue behind it.
--- The previous deploy keeps serving and the platform retries the boot.
--- SET LOCAL lasts until the end of the migration transaction.
+-- The deploy stops, the previous one keeps serving, and the deploy can be
+-- retried. SET LOCAL lasts until the end of the migration transaction.
 SET LOCAL lock_timeout = '5s';--> statement-breakpoint
 ALTER TABLE "plans" ADD COLUMN "nickname" text;--> statement-breakpoint
 ALTER TABLE "plans" ADD COLUMN "for_last_name" text;--> statement-breakpoint
@@ -12,8 +12,8 @@ ALTER TABLE "plans" ADD COLUMN "for_relationship" text;--> statement-breakpoint
 ALTER TABLE "plans" ADD COLUMN "for_email" text;--> statement-breakpoint
 ALTER TABLE "users" ADD COLUMN "signup_intent" text;--> statement-breakpoint
 
--- Hand-edited from the generated statement. Migrations run at API boot, so a
--- failed CREATE UNIQUE INDEX would keep the API from starting. Two concurrent
+-- Hand-edited from the generated statement. Migrations run before a deploy, so
+-- a failed CREATE UNIQUE INDEX would block every deploy. Two concurrent
 -- first calls to GET /plans/me could have created two self plans for one user
 -- before this release, so only create the index when no duplicates exist.
 -- PlansService enforces the rule either way. If the warning fires, resolve the
@@ -31,7 +31,7 @@ BEGIN
 END $$;--> statement-breakpoint
 
 -- NOT VALID (hand-added): new and updated rows are checked, existing rows are
--- not, so an unexpected old value can't fail the migration at boot.
+-- not, so an unexpected old value can't fail the migration.
 ALTER TABLE "plans" ADD CONSTRAINT "plans_plan_type_check" CHECK ("plans"."plan_type" IN ('self', 'dependent')) NOT VALID;--> statement-breakpoint
 
 -- Backfill why each existing user signed up, from the plans they already have:

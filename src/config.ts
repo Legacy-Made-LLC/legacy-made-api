@@ -13,7 +13,6 @@ export const configSchema = z.object({
 
   // DATABASE
   DATABASE_URL_APP: z.string(),
-  DATABASE_URL_MIGRATIONS: z.string(),
 
   // CORS
   CORS_ALLOWED_ORIGINS: z
@@ -23,9 +22,8 @@ export const configSchema = z.object({
 
   // CLERK
   CLERK_PUBLIC_KEY: z.string(),
-  CLERK_SECRET_KEY: z.string(),
-  // Non-empty: an empty key makes Clerk fall back to fetching JWKS over the network.
-  CLERK_JWT_KEY: z.string().min(1),
+  // Fetches the key list that verifies sign-ins; a wrong key fails every sign-in with a 503.
+  CLERK_SECRET_KEY: z.string().min(1),
   // -- clerk: webhooks --
   SIGNING_SECRET: z.string(),
 

@@ -1,18 +1,13 @@
+import { EventEmitter } from 'node:events';
 import { Logger } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
-import { drizzle } from 'drizzle-orm/node-postgres';
-import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import type { Config } from 'src/config';
 import { ApiConfigService } from '../config/api-config.service';
 import { ApiClsService } from '../lib/api-cls.service';
 import { DbService } from './db.service';
 
-jest.mock('drizzle-orm/node-postgres', () => ({ drizzle: jest.fn() }));
-jest.mock('drizzle-orm/node-postgres/migrator', () => ({ migrate: jest.fn() }));
-
 const mockConfig: Partial<Config> = {
   DATABASE_URL_APP: 'postgresql://test:test@localhost:5432/test',
-  DATABASE_URL_MIGRATIONS: 'postgresql://owner:test@localhost:5432/test',
 };
 
 /** What `pg_get_indexdef` answers once migration 0023 replaced the index. */
@@ -27,20 +22,8 @@ const OLD_SELF_PLAN_INDEX_DEFINITION =
 
 describe('DbService', () => {
   let service: DbService;
-  /** `execute` on the connection that runs the migrations. */
-  let executeOnMigrationsDb: jest.Mock;
-  let logError: jest.SpyInstance;
-  let logWarning: jest.SpyInstance;
 
   beforeEach(async () => {
-    executeOnMigrationsDb = jest.fn();
-    jest.mocked(drizzle).mockReturnValue({
-      execute: executeOnMigrationsDb,
-    } as unknown as ReturnType<typeof drizzle>);
-    jest.mocked(migrate).mockResolvedValue(undefined);
-    logError = jest.spyOn(Logger.prototype, 'error').mockImplementation();
-    logWarning = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
-
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         DbService,
@@ -67,47 +50,77 @@ describe('DbService', () => {
 
   afterEach(() => {
     jest.restoreAllMocks();
-    jest.clearAllMocks();
   });
 
   it('should be defined', () => {
     expect(service).toBeDefined();
   });
 
-  describe('onModuleInit', () => {
-    it('runs the migrations on the migrations connection', async () => {
-      executeOnMigrationsDb.mockResolvedValue({
-        rows: [{ indexDefinition: LIVE_SELF_PLAN_INDEX_DEFINITION }],
+  describe('when a connection drops', () => {
+    /** A connection that fails every query, as a dropped one does. */
+    function droppedClient() {
+      const client = new EventEmitter();
+      return Object.assign(client, {
+        query: jest.fn().mockRejectedValue(new Error('connection lost')),
+        release: jest.fn(),
       });
+    }
 
-      await service.onModuleInit();
-
-      expect(drizzle).toHaveBeenLastCalledWith(
-        mockConfig.DATABASE_URL_MIGRATIONS,
-      );
-      expect(migrate).toHaveBeenCalledWith(expect.anything(), {
-        migrationsFolder: 'migrations',
-      });
+    beforeEach(() => {
+      jest.spyOn(Logger.prototype, 'warn').mockReturnValue(undefined);
     });
 
-    it('logs nothing when the one-self-plan index exists', async () => {
-      executeOnMigrationsDb.mockResolvedValue({
-        rows: [{ indexDefinition: LIVE_SELF_PLAN_INDEX_DEFINITION }],
-      });
+    // An 'error' event without a listener throws.
+    it('survives on an idle connection', () => {
+      const pool = service.drizzle.$client;
+      expect(() => pool.emit('error', new Error('lost'))).not.toThrow();
+    });
 
-      await service.onModuleInit();
+    it('survives on a connection in use', () => {
+      const client = droppedClient();
+      service.drizzle.$client.emit('connect', client);
+      expect(() => client.emit('error', new Error('lost'))).not.toThrow();
+    });
 
-      expect(executeOnMigrationsDb).toHaveBeenCalledTimes(1);
+    it('returns the connection when the transaction cannot start', async () => {
+      const client = droppedClient();
+      jest
+        .spyOn(service.drizzle.$client, 'connect')
+        .mockImplementation(() => Promise.resolve(client));
+
+      await expect(service.bypassRls(jest.fn())).rejects.toThrow();
+      expect(client.release).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('the one-self-plan index check at startup', () => {
+    let execute: jest.SpyInstance;
+    let logError: jest.SpyInstance;
+    let logWarning: jest.SpyInstance;
+
+    beforeEach(() => {
+      execute = jest.spyOn(service.drizzle, 'execute');
+      logError = jest.spyOn(Logger.prototype, 'error').mockReturnValue();
+      logWarning = jest.spyOn(Logger.prototype, 'warn').mockReturnValue();
+    });
+
+    /** Starts the service, then lets the check that it didn't wait for finish. */
+    async function start(indexDefinition: string | null) {
+      execute.mockResolvedValue({ rows: [{ indexDefinition }] });
+      service.onModuleInit();
+      await new Promise(setImmediate);
+    }
+
+    it('logs nothing when the index exists', async () => {
+      await start(LIVE_SELF_PLAN_INDEX_DEFINITION);
+
+      expect(execute).toHaveBeenCalledTimes(1);
       expect(logError).not.toHaveBeenCalled();
       expect(logWarning).not.toHaveBeenCalled();
     });
 
-    it('logs an error, and still starts, when the index is missing', async () => {
-      executeOnMigrationsDb.mockResolvedValue({
-        rows: [{ indexDefinition: null }],
-      });
-
-      await expect(service.onModuleInit()).resolves.toBeUndefined();
+    it('logs an error when the index is missing', async () => {
+      await start(null);
 
       expect(logError).toHaveBeenCalledTimes(1);
       const [message] = logError.mock.calls[0] as [string];
@@ -115,12 +128,8 @@ describe('DbService', () => {
       expect(message).toContain('create the index by hand');
     });
 
-    it('logs an error, and still starts, when the index still counts deleted plans', async () => {
-      executeOnMigrationsDb.mockResolvedValue({
-        rows: [{ indexDefinition: OLD_SELF_PLAN_INDEX_DEFINITION }],
-      });
-
-      await expect(service.onModuleInit()).resolves.toBeUndefined();
+    it('logs an error when the index still counts deleted plans', async () => {
+      await start(OLD_SELF_PLAN_INDEX_DEFINITION);
 
       expect(logError).toHaveBeenCalledTimes(1);
       const [message] = logError.mock.calls[0] as [string];
@@ -128,10 +137,11 @@ describe('DbService', () => {
       expect(message).toContain('migrations/0023_plan_delete.sql');
     });
 
-    it('still starts when the index check itself fails', async () => {
-      executeOnMigrationsDb.mockRejectedValue(new Error('connection lost'));
+    it('only warns when the check itself fails', async () => {
+      execute.mockRejectedValue(new Error('connection lost'));
 
-      await expect(service.onModuleInit()).resolves.toBeUndefined();
+      service.onModuleInit();
+      await new Promise(setImmediate);
 
       expect(logError).not.toHaveBeenCalled();
       expect(logWarning).toHaveBeenCalledWith(
@@ -139,12 +149,11 @@ describe('DbService', () => {
       );
     });
 
-    it('does not check the index when the migrations fail', async () => {
-      jest.mocked(migrate).mockRejectedValue(new Error('lock timeout'));
+    it('does not hold up startup when the database never answers', () => {
+      execute.mockReturnValue(new Promise(() => {}));
 
-      await expect(service.onModuleInit()).rejects.toThrow('lock timeout');
-
-      expect(executeOnMigrationsDb).not.toHaveBeenCalled();
+      // Nest waits for a promise returned here, so there must not be one.
+      expect(service.onModuleInit()).toBeUndefined();
     });
   });
 });

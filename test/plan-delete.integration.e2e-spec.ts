@@ -126,7 +126,6 @@ function fakeConfig(
 ): ApiConfigService {
   const values: Record<string, unknown> = {
     DATABASE_URL_APP: appUrl,
-    DATABASE_URL_MIGRATIONS: DB_URL,
     INVITATION_BASE_URL: 'https://app.example.com',
     INVITATION_TOKEN_SECRET: 'plan-delete-test-secret',
     MULTIPART_THRESHOLD_BYTES: 100 * 1024 * 1024,

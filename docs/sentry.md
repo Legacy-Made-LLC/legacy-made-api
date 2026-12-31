@@ -28,6 +28,6 @@ To report a caught error, log it with the `Error` object as an argument: `this.l
 - `sendDefaultPii` was removed. `dataCollection` replaces it and collects everything by default (cookies, bodies, IP, database query data), so `src/instrument.ts` turns each category off explicitly.
 - `NodeRuntimeMetrics` is not a default integration, so nothing polls Sentry while the service is idle.
 - Leaving `tracesSampleRate` unset skips loading the tracing instrumentation. Setting it to `0` still loads it.
-- `onUnhandledRejectionIntegration` still defaults to `mode: 'warn'`: an unhandled rejection is reported and the process keeps running.
+- `onUnhandledRejectionIntegration` still defaults to `mode: 'warn'`: an unhandled rejection is reported and the process keeps running. If nothing else keeps it alive it ends with code 0, so `main.ts` catches startup errors itself and exits with code 1.
 - `@SentryCron` reads the schedule and time zone from `@Cron`, including Nest's six-field expressions.
 - Initializing through Node's `--require` flag is no longer supported (`--import` is). Importing `./instrument` first in `main.ts` is unaffected.

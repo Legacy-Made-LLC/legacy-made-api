@@ -1,9 +1,9 @@
--- Hand-added, as in 0021. Migrations run at API boot, inside one transaction.
+-- Hand-added, as in 0021. Migrations run before a deploy, inside one transaction.
 -- The ALTERs below need a brief exclusive lock on "plans" and "users". If
--- another session holds a lock on either table, fail this boot after 5 seconds
+-- another session holds a lock on either table, fail after 5 seconds
 -- instead of waiting: a waiting ALTER makes every other "plans" query queue
--- behind it. The previous deploy keeps serving and the platform retries the
--- boot. SET LOCAL lasts until the end of the migration transaction.
+-- behind it. The deploy stops, the previous one keeps serving, and the deploy
+-- can be retried. SET LOCAL lasts until the end of the migration transaction.
 SET LOCAL lock_timeout = '5s';--> statement-breakpoint
 
 -- Both columns are nullable with no default, so adding them rewrites no rows
@@ -15,7 +15,7 @@ ALTER TABLE "users" ADD COLUMN "plans_me_retired_at" timestamp with time zone;--
 -- one-self-plan index now ignores deleted plans, so a user can start a new own
 -- plan while the old one is in its recovery window.
 --
--- A failed CREATE UNIQUE INDEX would keep the API from starting, so the index
+-- A failed CREATE UNIQUE INDEX would block every deploy, so the index
 -- is replaced only when no user has two live self plans:
 --   * 0021 created the index: there are no duplicates, so it is replaced.
 --   * 0021 skipped the index and the duplicates are still there: nothing is

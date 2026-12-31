@@ -35,4 +35,10 @@ describe('HealthController', () => {
   it('should be defined', () => {
     expect(controller).toBeDefined();
   });
+
+  it('reports live without checking the database', () => {
+    expect(controller.live()).toEqual({ status: 'ok' });
+    expect(mockHealthCheckService.check).not.toHaveBeenCalled();
+    expect(mockDbHealthIndicator.isHealthy).not.toHaveBeenCalled();
+  });
 });

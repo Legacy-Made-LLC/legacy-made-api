@@ -98,7 +98,6 @@ function appRoleUrl(ownerUrl: string): string {
 function fakeConfig(appUrl: string): ApiConfigService {
   const values: Record<string, unknown> = {
     DATABASE_URL_APP: appUrl,
-    DATABASE_URL_MIGRATIONS: DB_URL,
     NODE_ENV: 'test',
   };
   return { get: (key: string) => values[key] } as unknown as ApiConfigService;
