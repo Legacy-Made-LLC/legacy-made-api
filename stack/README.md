@@ -15,7 +15,7 @@ Needs Docker with Compose, Node 22 or newer, and about 2 GB of memory. It doesn'
 
    This prints the address once a test user can sign in, save an entry, and upload a file. The first start takes a few minutes.
 
-3. Edit `src/`. The running API reloads within seconds.
+3. Edit `src/`. The running API reloads within seconds. If the code doesn't compile, the last working version keeps answering, so check `npm run stack -- compose logs api`.
 4. Remove it when you finish. This also deletes its data:
 
    ```bash

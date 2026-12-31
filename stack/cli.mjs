@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { check } from './check.mjs';
 import {
+  CHECK_EMAIL,
   createToken,
   DEFAULT_TEST_EMAIL,
   getOrCreateTestUser,
@@ -214,7 +215,9 @@ async function seed(state, email, tier) {
 }
 
 async function runCheck(state) {
-  const { token } = await signIn(state, DEFAULT_TEST_EMAIL);
+  // On the free tier, saving and uploading would hit its limits.
+  await seed(state, CHECK_EMAIL, 'individual');
+  const { token } = await signIn(state, CHECK_EMAIL);
   await check(state.publicUrl, token);
   return {
     url: state.publicUrl,
@@ -289,7 +292,8 @@ function listStacks() {
   );
   return JSON.parse(stdout || '[]').map(({ Name, Status, ConfigFiles }) => ({
     name: Name,
-    status: Status,
+    // Docker also counts the migration step, which always exits.
+    status: Status.includes('running') ? 'running' : 'stopped',
     directory: ConfigFiles.replace(/\/stack\/compose\.yml$/, ''),
   }));
 }

@@ -6,6 +6,8 @@
 
 export const TEST_CODE = '424242';
 export const DEFAULT_TEST_EMAIL = 'stack-agent+clerk_test@example.com';
+/** Kept for `check`, so that what people do as the default user can't fail it. */
+export const CHECK_EMAIL = 'stack-check+clerk_test@example.com';
 
 /** Refuses anything but a development key, which can't reach real customers. */
 export function requireDevKey(secretKey) {
