@@ -118,7 +118,7 @@ describeIfEnv('Orphaned file purge integration', () => {
     db = new DbService(config, {
       get: () => undefined,
     } as unknown as ApiClsService);
-  });
+  }, 60_000); // Migrating an empty database can take longer than 5 s.
 
   afterAll(async () => {
     await deleteTestUsers();
