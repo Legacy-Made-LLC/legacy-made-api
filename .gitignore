@@ -58,3 +58,7 @@ report.[0-9]*.[0-9]*.[0-9]*.[0-9]*.json
 # Agents
 .agents
 skills-lock.json
+
+# Development stack: keys and generated state (see stack/README.md)
+/stack/.env
+/stack/.state.json

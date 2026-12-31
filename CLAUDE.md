@@ -29,6 +29,22 @@ npx drizzle-kit push       # Push schema directly (dev only)
 npx drizzle-kit migrate    # Run migrations
 ```
 
+## Development stack
+
+To run or test the API with a real database, storage and sign-in, start this checkout's own stack instead of borrowing a shared or production service. Details: `stack/README.md`.
+
+```bash
+npm run stack -- up      # Start it; prints the address once sign-in and uploads work
+npm run stack -- token   # Session token for API calls
+npm run stack -- seed    # Put the sample data back
+npm run stack -- down    # Remove it and its data
+```
+
+- Run `down` before you finish, unless someone is still using the stack. `status` lists every stack on the machine; leave other checkouts' stacks alone.
+- Use made-up data and `+clerk_test` addresses only (code `424242`). The Clerk development instance also holds real people's accounts.
+- Emails, including invitation links, are at `<url>/_dev/emails`. Nothing is sent.
+- Never put a production key in `stack/.env`.
+
 ## Deploy (Railway)
 
 - Railway builds with Railpack: `npm install`, then `npm run build`.

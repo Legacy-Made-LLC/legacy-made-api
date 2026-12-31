@@ -1,0 +1,528 @@
+{
+  "entries": [
+    {
+      "taskKey": "contacts.primary",
+      "title": "Elena Ramirez",
+      "notes": "She has a copy of my house keys and knows where important documents are kept.",
+      "sortOrder": 0,
+      "completionStatus": "complete",
+      "metadata": {
+        "firstName": "Elena",
+        "lastName": "Ramirez",
+        "relationship": "Sister",
+        "phone": "(512) 555-0142",
+        "email": "elena.ramirez@example.com",
+        "reason": "She knows my wishes best and is the most organized person in the family.",
+        "isPrimary": true
+      },
+      "createdDaysAgo": 78,
+      "updatedDaysAgo": 60
+    },
+    {
+      "taskKey": "contacts.primary",
+      "title": "James Whitfield, Esq.",
+      "notes": "Handles my estate planning. Office at 200 Main St, Suite 400.",
+      "sortOrder": 1,
+      "completionStatus": "complete",
+      "metadata": {
+        "firstName": "James",
+        "lastName": "Whitfield",
+        "relationship": "Attorney",
+        "phone": "(512) 555-0198",
+        "email": "jwhitfield@example.com",
+        "reason": "Estate attorney — contact him for anything related to the will or trust."
+      },
+      "createdDaysAgo": 78,
+      "updatedDaysAgo": 70
+    },
+    {
+      "taskKey": "contacts.backup",
+      "title": "Marcus Ramirez",
+      "sortOrder": 0,
+      "completionStatus": "complete",
+      "metadata": {
+        "firstName": "Marcus",
+        "lastName": "Ramirez",
+        "relationship": "Brother",
+        "phone": "(512) 555-0267",
+        "email": "marcus.r@example.com",
+        "reason": "If Elena is unreachable, Marcus can step in."
+      },
+      "createdDaysAgo": 75,
+      "updatedDaysAgo": 75
+    },
+    {
+      "taskKey": "people",
+      "title": "Anika Patel",
+      "notes": "Has been managing my investments since 2019. Knows my full financial picture.",
+      "sortOrder": 0,
+      "completionStatus": "complete",
+      "metadata": {
+        "firstName": "Anika",
+        "lastName": "Patel",
+        "relationship": "Financial Advisor",
+        "phone": "(512) 555-7890",
+        "email": "apatel@example.com"
+      },
+      "createdDaysAgo": 72,
+      "updatedDaysAgo": 72
+    },
+    {
+      "taskKey": "people",
+      "title": "Dr. Robert Kim",
+      "notes": "Primary care physician. Has all my medical history.",
+      "sortOrder": 1,
+      "completionStatus": "complete",
+      "metadata": {
+        "firstName": "Robert",
+        "lastName": "Kim",
+        "relationship": "Doctor",
+        "phone": "(512) 555-3344",
+        "email": "rkim@example.com"
+      },
+      "createdDaysAgo": 72,
+      "updatedDaysAgo": 70
+    },
+    {
+      "taskKey": "financial",
+      "title": "Primary Checking",
+      "notes": "Main account for bills and daily expenses. Auto-pay is set up for utilities.",
+      "sortOrder": 0,
+      "completionStatus": "complete",
+      "metadata": {
+        "institution": "First National Bank",
+        "accountType": "Checking",
+        "accountNumber": "****7294",
+        "contactInfo": "(512) 555-1000 — downtown branch",
+        "notes": "Auto-pay for utilities, mortgage."
+      },
+      "createdDaysAgo": 58,
+      "updatedDaysAgo": 50
+    },
+    {
+      "taskKey": "financial",
+      "title": "Retirement 401(k)",
+      "notes": "Through employer. Elena is listed as beneficiary.",
+      "sortOrder": 1,
+      "completionStatus": "complete",
+      "metadata": {
+        "institution": "Fidelity",
+        "accountType": "Retirement",
+        "accountNumber": "****5508",
+        "notes": "Employer match up to 6%. Elena is beneficiary."
+      },
+      "createdDaysAgo": 58,
+      "updatedDaysAgo": 58
+    },
+    {
+      "taskKey": "financial",
+      "title": "Emergency Savings",
+      "notes": "Six months of expenses. Only touch for true emergencies.",
+      "sortOrder": 2,
+      "completionStatus": "complete",
+      "metadata": {
+        "institution": "Horizon Bank",
+        "accountType": "Savings",
+        "accountNumber": "****3381",
+        "notes": "High-yield savings. Approx. 6 months of expenses."
+      },
+      "createdDaysAgo": 55,
+      "updatedDaysAgo": 55
+    },
+    {
+      "taskKey": "insurance",
+      "title": "Life Insurance",
+      "notes": "Term policy, expires 2036. Premium is auto-drafted monthly.",
+      "sortOrder": 0,
+      "completionStatus": "complete",
+      "metadata": {
+        "provider": "Guardian Life",
+        "policyType": "Term Life",
+        "policyNumber": "GL-4829103",
+        "coverageDetails": "$500,000 — Elena Ramirez is beneficiary."
+      },
+      "createdDaysAgo": 55,
+      "updatedDaysAgo": 50
+    },
+    {
+      "taskKey": "insurance",
+      "title": "Homeowners Insurance",
+      "notes": "Agent: Tom Bradley, (512) 555-6540. Renews each March.",
+      "sortOrder": 1,
+      "completionStatus": "complete",
+      "metadata": {
+        "provider": "Allstate",
+        "policyType": "Homeowners",
+        "policyNumber": "HO-3356720",
+        "contactInfo": "Tom Bradley — (512) 555-6540"
+      },
+      "createdDaysAgo": 55,
+      "updatedDaysAgo": 55
+    },
+    {
+      "taskKey": "documents.legal",
+      "title": "Last Will and Testament",
+      "notes": "James Whitfield has a copy. Elena knows the safe deposit box location.",
+      "sortOrder": 0,
+      "completionStatus": "complete",
+      "metadata": {
+        "documentType": "Will",
+        "location": "Safe deposit box at First National Bank, downtown branch",
+        "holder": "James Whitfield, Esq.",
+        "notes": "Signed May 2023. Reviewed annually."
+      },
+      "createdDaysAgo": 52,
+      "updatedDaysAgo": 40
+    },
+    {
+      "taskKey": "documents.legal",
+      "title": "Healthcare Power of Attorney",
+      "notes": "Elena Ramirez is designated.",
+      "sortOrder": 1,
+      "completionStatus": "complete",
+      "metadata": {
+        "documentType": "Power of Attorney",
+        "location": "Filing cabinet, home office, top drawer",
+        "holder": "Elena Ramirez",
+        "notes": "Copy also with Dr. Kim."
+      },
+      "createdDaysAgo": 52,
+      "updatedDaysAgo": 52
+    },
+    {
+      "taskKey": "documents.legal",
+      "title": "Revocable Living Trust",
+      "notes": "Created at same time as will. James Whitfield is the trustee.",
+      "sortOrder": 2,
+      "completionStatus": "complete",
+      "metadata": {
+        "documentType": "Trust",
+        "location": "Safe deposit box at First National Bank",
+        "holder": "James Whitfield, Esq."
+      },
+      "createdDaysAgo": 52,
+      "updatedDaysAgo": 52
+    },
+    {
+      "taskKey": "property",
+      "title": "Primary Residence",
+      "notes": "Mortgage with National Lending Co, auto-drafted on the 1st. Spare key with neighbor at 60 (Diane Foster).",
+      "sortOrder": 0,
+      "completionStatus": "complete",
+      "metadata": {
+        "responsibilityType": "Property",
+        "provider": "National Lending Co",
+        "accountInfo": "58 Oakwood Lane, Austin, TX",
+        "frequency": "Monthly (1st)",
+        "notes": "Spare key with Diane Foster at #60."
+      },
+      "createdDaysAgo": 43,
+      "updatedDaysAgo": 43
+    },
+    {
+      "taskKey": "property",
+      "title": "Toyota RAV4 (2022)",
+      "notes": "Loan paid off. Title in filing cabinet.",
+      "sortOrder": 1,
+      "completionStatus": "complete",
+      "metadata": {
+        "responsibilityType": "Vehicle",
+        "accountInfo": "License plate: LM-2048",
+        "notes": "Regular maintenance at Westside Auto."
+      },
+      "createdDaysAgo": 43,
+      "updatedDaysAgo": 43
+    },
+    {
+      "taskKey": "digital.email",
+      "title": "Primary Email (Gmail)",
+      "notes": "Recovery email is work address. Password in 1Password.",
+      "sortOrder": 0,
+      "completionStatus": "complete",
+      "metadata": {
+        "service": "Gmail",
+        "username": "sarah.t@example.com",
+        "recoveryEmail": "sarah@example.com",
+        "notes": "All important accounts connected to this email."
+      },
+      "createdDaysAgo": 31,
+      "updatedDaysAgo": 31
+    },
+    {
+      "taskKey": "digital.passwords",
+      "title": "1Password",
+      "notes": "Master password written down in home safe.",
+      "sortOrder": 0,
+      "completionStatus": "draft",
+      "metadata": {
+        "service": "1Password",
+        "username": "sarah.t@example.com",
+        "notes": "Emergency kit shared with Elena."
+      },
+      "createdDaysAgo": 28,
+      "updatedDaysAgo": 10
+    }
+  ],
+  "wishes": [
+    {
+      "taskKey": "wishes.carePrefs.whatMatters",
+      "title": null,
+      "notes": "Being at peace and present with family means more to me than extra time.",
+      "sortOrder": 0,
+      "metadata": {
+        "values": ["being-present", "comfort", "dignity", "family-near"]
+      },
+      "createdDaysAgo": 22,
+      "updatedDaysAgo": 22
+    },
+    {
+      "taskKey": "wishes.carePrefs.qualityOfLife",
+      "title": null,
+      "sortOrder": 0,
+      "metadata": {
+        "conditions": [
+          "permanent-unconsciousness",
+          "severe-dementia",
+          "total-dependence"
+        ]
+      },
+      "createdDaysAgo": 22,
+      "updatedDaysAgo": 22
+    },
+    {
+      "taskKey": "wishes.carePrefs.comfortVsTreatment",
+      "title": null,
+      "notes": "I want to be comfortable above all else. Pain management is important to me.",
+      "sortOrder": 0,
+      "metadata": {
+        "preference": "comfort-first",
+        "painManagement": "full-relief",
+        "alertness": "somewhat"
+      },
+      "createdDaysAgo": 20,
+      "updatedDaysAgo": 20
+    },
+    {
+      "taskKey": "wishes.carePrefs.advanceDirective",
+      "title": null,
+      "notes": "Need to get the form notarized. Elena knows where it is.",
+      "sortOrder": 0,
+      "metadata": {
+        "hasDirective": "in-progress",
+        "documentTypes": ["living-will", "healthcare-poa"],
+        "location": "Filing cabinet, home office",
+        "proxyName": "Elena Ramirez",
+        "proxyPhone": "(512) 555-0142",
+        "proxyRelationship": "Sister"
+      },
+      "createdDaysAgo": 20,
+      "updatedDaysAgo": 8
+    },
+    {
+      "taskKey": "wishes.endOfLife.setting",
+      "title": null,
+      "sortOrder": 0,
+      "metadata": {
+        "preferredSetting": "home",
+        "settingNotes": "If possible, I'd like to be at home with family around me.",
+        "visitors": "Close family and my best friend Priya. Keep it small and peaceful.",
+        "music": "Soft acoustic guitar, maybe some Norah Jones or Iron & Wine."
+      },
+      "createdDaysAgo": 14,
+      "updatedDaysAgo": 14
+    },
+    {
+      "taskKey": "wishes.endOfLife.afterDeath",
+      "title": null,
+      "sortOrder": 0,
+      "metadata": {
+        "disposition": "cremation",
+        "specificWishes": "Scatter some at Barton Creek. Keep a small portion for the family.",
+        "prearranged": "no"
+      },
+      "createdDaysAgo": 14,
+      "updatedDaysAgo": 14
+    }
+  ],
+  "messages": [
+    {
+      "taskKey": "messages.people",
+      "title": "To Elena",
+      "sortOrder": 0,
+      "completionStatus": "complete",
+      "metadata": {
+        "recipientName": "Elena",
+        "recipientRelationship": "Sister",
+        "messageType": "both",
+        "writtenMessage": "You have been my rock through everything. I know I can count on you to take care of things the way I would. Thank you for being the person I trust most in this world.",
+        "deliveryTiming": "after"
+      },
+      "createdDaysAgo": 8,
+      "updatedDaysAgo": 5
+    },
+    {
+      "taskKey": "messages.people",
+      "title": "To Marcus",
+      "sortOrder": 1,
+      "completionStatus": "draft",
+      "metadata": {
+        "recipientName": "Marcus",
+        "recipientRelationship": "Brother",
+        "messageType": "written",
+        "writtenMessage": "I want you to know how proud I am of the man you've become.",
+        "deliveryTiming": "after"
+      },
+      "createdDaysAgo": 6,
+      "updatedDaysAgo": 3
+    },
+    {
+      "taskKey": "messages.story",
+      "title": "My Story",
+      "sortOrder": 0,
+      "completionStatus": "complete",
+      "metadata": {
+        "messageType": "both",
+        "writtenStory": "I grew up in a small house with a big family. We didn't have much, but we had each other. Mom taught me that love isn't about grand gestures — it's about showing up. That's what I've tried to do my whole life: show up for the people I care about."
+      },
+      "createdDaysAgo": 7,
+      "updatedDaysAgo": 7
+    },
+    {
+      "taskKey": "messages.future",
+      "title": "Elena's 50th Birthday",
+      "sortOrder": 0,
+      "completionStatus": "draft",
+      "metadata": {
+        "occasion": "Birthday",
+        "recipientName": "Elena",
+        "messageType": "written",
+        "writtenMessage": "Happy 50th, sis! I'm so sorry I can't be there to celebrate with you.",
+        "deliveryNote": "Her birthday is October 15th."
+      },
+      "createdDaysAgo": 4,
+      "updatedDaysAgo": 2
+    }
+  ],
+  "progress": [
+    {
+      "key": "contacts.primary",
+      "status": "complete",
+      "daysAgo": 79
+    },
+    {
+      "key": "contacts.backup",
+      "status": "complete",
+      "daysAgo": 79
+    },
+    {
+      "key": "people",
+      "status": "complete",
+      "daysAgo": 75
+    },
+    {
+      "key": "financial",
+      "status": "complete",
+      "daysAgo": 59
+    },
+    {
+      "key": "insurance",
+      "status": "complete",
+      "daysAgo": 56
+    },
+    {
+      "key": "documents.legal",
+      "status": "complete",
+      "daysAgo": 52
+    },
+    {
+      "key": "documents.other",
+      "status": "in_progress",
+      "daysAgo": 4
+    },
+    {
+      "key": "property",
+      "status": "complete",
+      "daysAgo": 44
+    },
+    {
+      "key": "pets",
+      "status": "not_applicable",
+      "daysAgo": 44
+    },
+    {
+      "key": "digital.email",
+      "status": "complete",
+      "daysAgo": 32
+    },
+    {
+      "key": "digital.passwords",
+      "status": "in_progress",
+      "daysAgo": 4
+    },
+    {
+      "key": "wishes.carePrefs.whatMatters",
+      "status": "complete",
+      "daysAgo": 23
+    },
+    {
+      "key": "wishes.carePrefs.qualityOfLife",
+      "status": "complete",
+      "daysAgo": 23
+    },
+    {
+      "key": "wishes.carePrefs.comfortVsTreatment",
+      "status": "complete",
+      "daysAgo": 21
+    },
+    {
+      "key": "wishes.carePrefs.advanceDirective",
+      "status": "in_progress",
+      "daysAgo": 4
+    },
+    {
+      "key": "wishes.endOfLife.setting",
+      "status": "complete",
+      "daysAgo": 15
+    },
+    {
+      "key": "wishes.endOfLife.afterDeath",
+      "status": "complete",
+      "daysAgo": 15
+    },
+    {
+      "key": "messages.people",
+      "status": "in_progress",
+      "daysAgo": 4
+    },
+    {
+      "key": "messages.story",
+      "status": "complete",
+      "daysAgo": 8
+    }
+  ],
+  "trustedContacts": [
+    {
+      "email": "elena.ramirez@example.com",
+      "firstName": "Elena",
+      "lastName": "Ramirez",
+      "relationship": "Sister",
+      "accessLevel": "full_edit",
+      "accessTiming": "immediate",
+      "accessStatus": "accepted",
+      "notes": "Primary person for everything. She has full access.",
+      "invitedDaysAgo": 54,
+      "acceptedDaysAgo": 54
+    },
+    {
+      "email": "marcus.r@example.com",
+      "firstName": "Marcus",
+      "lastName": "Ramirez",
+      "relationship": "Brother",
+      "accessLevel": "full_view",
+      "accessTiming": "immediate",
+      "accessStatus": "pending",
+      "notes": "View access so he knows what's here.",
+      "invitedDaysAgo": 13
+    }
+  ]
+}

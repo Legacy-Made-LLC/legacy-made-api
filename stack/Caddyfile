@@ -1,0 +1,36 @@
+# The stack's one public address. Phones upload files straight to storage, so
+# the S3 mock has to be reachable from outside, next to the API.
+{
+	admin off
+	auto_https off
+	servers {
+		trusted_proxies static private_ranges
+	}
+}
+
+:{$STACK_PORT} {
+	handle /stack-files/* {
+		# R2's bucket answers browsers' cross-origin requests; the mock doesn't.
+		header {
+			Access-Control-Allow-Origin *
+			Access-Control-Allow-Methods "GET, HEAD, PUT"
+			Access-Control-Allow-Headers *
+			Access-Control-Expose-Headers ETag
+			defer
+		}
+		@preflight method OPTIONS
+		respond @preflight 204
+		reverse_proxy s3mock:9090
+	}
+
+	handle /_dev/* {
+		reverse_proxy helper:4000
+	}
+
+	handle {
+		# The API shares this container's network. Wait out its reloads.
+		reverse_proxy 127.0.0.1:{$API_PORT} {
+			lb_try_duration 20s
+		}
+	}
+}
