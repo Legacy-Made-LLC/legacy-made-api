@@ -9,10 +9,15 @@ export const DEFAULT_TEST_EMAIL = 'stack-agent+clerk_test@example.com';
 /** Kept for `check`, so that what people do as the default user can't fail it. */
 export const CHECK_EMAIL = 'stack-check+clerk_test@example.com';
 
+/** A problem the caller can fix by changing the command or the settings. */
+export class UsageError extends Error {}
+
 /** Refuses anything but a development key, which can't reach real customers. */
 export function requireDevKey(secretKey) {
   if (!secretKey?.startsWith('sk_test_')) {
-    throw new Error('CLERK_SECRET_KEY must be a development key (sk_test_…)');
+    throw new UsageError(
+      'CLERK_SECRET_KEY must be a development key (sk_test_…)',
+    );
   }
 }
 
@@ -36,10 +41,10 @@ async function clerk(path, body) {
   return response.json();
 }
 
-export const isTestEmail = (email) =>
+const isTestEmail = (email) =>
   Boolean(email?.toLowerCase().includes('+clerk_test@'));
 
-export const primaryEmail = (user) =>
+const primaryEmail = (user) =>
   user.email_addresses.find(({ id }) => id === user.primary_email_address_id)
     ?.email_address;
 
@@ -58,7 +63,7 @@ const findTestUser = async (email) =>
 /** @param email - must be a `+clerk_test` address */
 export async function getOrCreateTestUser(email) {
   if (!isTestEmail(email)) {
-    throw new Error(`${email} is not a +clerk_test address`);
+    throw new UsageError(`${email} is not a +clerk_test address`);
   }
   const existing = await findTestUser(email);
   if (existing) return existing;

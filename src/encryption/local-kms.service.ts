@@ -48,8 +48,10 @@ export class LocalKmsService implements Pick<
     return Promise.resolve(der.toString('base64'));
   }
 
-  /** @param dekCiphertext - a DEK encrypted with RSA-OAEP-SHA256 */
-  // async, so a bad ciphertext rejects as it does with KMS instead of throwing.
+  /**
+   * Async, so a bad ciphertext rejects as it does with KMS instead of throwing.
+   * @param dekCiphertext - a DEK encrypted with RSA-OAEP-SHA256
+   */
   async decryptDek(dekCiphertext: Buffer): Promise<Buffer> {
     return privateDecrypt(
       {

@@ -270,7 +270,7 @@
       "notes": "Being at peace and present with family means more to me than extra time.",
       "sortOrder": 0,
       "metadata": {
-        "values": ["being-present", "comfort", "dignity", "family-near"]
+        "values": ["connected", "comfort", "dignity", "peaceful"]
       },
       "createdDaysAgo": 22,
       "updatedDaysAgo": 22
@@ -280,11 +280,7 @@
       "title": null,
       "sortOrder": 0,
       "metadata": {
-        "conditions": [
-          "permanent-unconsciousness",
-          "severe-dementia",
-          "total-dependence"
-        ]
+        "conditions": ["coma", "noRecognize", "fullCare"]
       },
       "createdDaysAgo": 22,
       "updatedDaysAgo": 22

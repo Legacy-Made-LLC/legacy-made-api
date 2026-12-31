@@ -37,11 +37,11 @@ Add `--json` to `up`, `status`, `check`, `seed` or `reset` for output a script c
 
 ## Connect the app
 
-Set these where the app runs, then sign in as `stack-agent+clerk_test@example.com` with the code `424242`:
+Set these for a development build of the app, then sign in as `stack-agent+clerk_test@example.com` with the code `424242`:
 
 ```
-EXPO_PUBLIC_API_URL=<url>
-EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY=<CLERK_PUBLIC_KEY from stack/.env>
+EXPO_PUBLIC_API_URL_DEV=<url>
+EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY_DEV=<CLERK_PUBLIC_KEY from stack/.env>
 ```
 
 A phone or a simulator on another machine can't open `localhost`. Point an HTTPS proxy or tunnel at the port, and tell the stack its address, because upload links contain it:
@@ -50,21 +50,23 @@ A phone or a simulator on another machine can't open `localhost`. Point an HTTPS
 npm run stack -- up --port 4300 --public-url https://my-stack.example.com
 ```
 
-Anyone who can open that address can also read the stack's email at `/_dev/emails`, so keep it to made-up data.
+Anyone who can open that address can also read the stack's email at `/_dev/emails` and, with a little effort, its files. Keep it to made-up data.
 
 ## What stands in for what
 
-| Service            | In the stack                                                                                                      |
-| ------------------ | ----------------------------------------------------------------------------------------------------------------- |
-| Neon               | Postgres, with separate owner and app roles so row-level security applies                                         |
-| Cloudflare R2      | [S3Mock](https://github.com/adobe/S3Mock). It ignores signatures, so test expired links and size limits elsewhere |
-| AWS KMS            | An RSA key made for this stack (`KMS_LOCAL_PRIVATE_KEY`)                                                          |
-| Clerk              | The real development instance, test users only: any `+clerk_test` address, code `424242`                          |
-| Clerk webhooks     | The helper polls for test users and sends the API the same signed webhooks                                        |
-| Resend             | The helper keeps every email. List them at `<url>/_dev/emails?to=<address>`, with their links                     |
-| RevenueCat         | Unavailable: a purchase sync returns 502 and the seeded tier stays. Change it with `seed --tier`                  |
-| Loops              | Blocked. "Failed to update Loops" in the logs is expected                                                         |
-| Push notifications | Blocked by the API outside production                                                                             |
+| Service            | In the stack                                                                                                             |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------ |
+| Neon               | Postgres, with separate owner and app roles so row-level security applies                                                |
+| Cloudflare R2      | [S3Mock](https://github.com/adobe/S3Mock). It doesn't verify signatures, so test expired links and size limits elsewhere |
+| AWS KMS            | An RSA key made for this stack (`KMS_LOCAL_PRIVATE_KEY`)                                                                 |
+| Clerk              | The real development instance, test users only: any `+clerk_test` address, code `424242`                                 |
+| Clerk webhooks     | The helper polls for test users and sends the API the same signed webhooks                                               |
+| Resend             | The helper keeps every email. List them at `<url>/_dev/emails?to=<address>`, with their links                            |
+| RevenueCat         | Unavailable: a purchase sync returns 502 and the seeded tier stays. Change it with `seed --tier`                         |
+| Loops              | Blocked. "Failed to update Loops" in the logs is expected                                                                |
+| Push notifications | Blocked by the API outside production                                                                                    |
+
+The sample user also has a plan shared with them. The app lists it but shows "Waiting for access" inside, because sample data has no encryption keys.
 
 Clerk test users are shared by every stack, and the development instance holds at most 100. Reuse one instead of signing up a new user for each test.
 

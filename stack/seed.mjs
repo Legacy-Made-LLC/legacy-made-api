@@ -126,8 +126,9 @@ async function shareAnotherPlan(user) {
   await setTier(owner.id, 'individual');
   const planId = await getOrCreatePlan(owner.id);
   await db.query(
-    'DELETE FROM trusted_contacts WHERE plan_id = $1 AND clerk_user_id = $2',
-    [planId, user.id],
+    // By email too: deleting a user leaves their contact row without an id.
+    'DELETE FROM trusted_contacts WHERE plan_id = $1 AND (clerk_user_id = $2 OR email = $3)',
+    [planId, user.id, user.email],
   );
   await insert('trusted_contacts', {
     plan_id: planId,

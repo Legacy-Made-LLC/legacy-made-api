@@ -43,13 +43,19 @@ async function deliver(type, data) {
 
 async function syncUsers() {
   const users = await listTestUsers();
+  let failure;
   for (const user of users) {
     if (delivered.get(user.id) === user.updated_at) continue;
-    await deliver(
-      delivered.has(user.id) ? 'user.updated' : 'user.created',
-      user,
-    );
-    delivered.set(user.id, user.updated_at);
+    try {
+      await deliver(
+        delivered.has(user.id) ? 'user.updated' : 'user.created',
+        user,
+      );
+      delivered.set(user.id, user.updated_at);
+    } catch (error) {
+      // Retried next time. Meanwhile, the users after this one still arrive.
+      failure = error;
+    }
   }
   const current = new Set(users.map((user) => user.id));
   for (const id of delivered.keys()) {
@@ -57,6 +63,7 @@ async function syncUsers() {
     await deliver('user.deleted', { id, object: 'user', deleted: true });
     delivered.delete(id);
   }
+  if (failure) throw failure;
 }
 
 /** Polls forever; Clerk allows a development instance 100 requests per 10 s. */
@@ -84,6 +91,7 @@ const emails = [];
 const allowedRecipients = (process.env.RESEND_ALLOWED_RECIPIENTS ?? '')
   .toLowerCase()
   .split(',')
+  .map((address) => address.trim())
   .filter(Boolean);
 
 /** Resend's own test inboxes, plus addresses the stack's owner listed. */
@@ -124,7 +132,14 @@ async function acceptEmail(message) {
       Authorization: `Bearer ${RESEND_API_KEY}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify(message),
+    // Only these fields: a cc or bcc would get past the check above.
+    body: JSON.stringify({
+      from: message.from,
+      to,
+      reply_to: message.reply_to,
+      subject: message.subject,
+      html: message.html,
+    }),
   });
   return { status: response.status, body: await response.json() };
 }
@@ -133,14 +148,16 @@ async function acceptEmail(message) {
 // Server
 // ---------------------------------------------------------------------------
 
+const NOT_FOUND = { status: 404, body: { error: 'not found' } };
+
 async function readJson(request) {
   const chunks = [];
   for await (const chunk of request) chunks.push(chunk);
   return JSON.parse(Buffer.concat(chunks).toString());
 }
 
-/** @returns the status and JSON body (or HTML string) to answer with */
-async function route(request) {
+/** What Caddy exposes under /_dev. Each route returns a status and a body. */
+async function publicRoute(request) {
   const { pathname, searchParams } = new URL(request.url, 'http://helper');
 
   if (pathname === '/_dev/health') {
@@ -149,7 +166,8 @@ async function route(request) {
       : { status: 200, body: { status: 'ok' } };
   }
   if (pathname === '/_dev/emails') {
-    const to = searchParams.get('to');
+    // A `+` typed into a URL, as in every test address, arrives as a space.
+    const to = searchParams.get('to')?.replaceAll(' ', '+');
     return {
       status: 200,
       body: emails
@@ -161,29 +179,39 @@ async function route(request) {
     const email = emails.find(({ id }) => pathname.endsWith(id));
     if (email) return { status: 200, body: email.html };
   }
-  if (pathname === '/resend/emails' && request.method === 'POST') {
+  return NOT_FOUND;
+}
+
+/** What only the API may call, on a port that Caddy doesn't know. */
+async function privateRoute(request) {
+  if (request.url === '/resend/emails' && request.method === 'POST') {
     return acceptEmail(await readJson(request));
   }
-  if (pathname.startsWith('/revenuecat/')) {
+  if (request.url.startsWith('/revenuecat/')) {
     // An empty customer would downgrade the user, so fail like an outage.
     return {
       status: 503,
       body: { message: 'No RevenueCat key in this stack' },
     };
   }
-  return { status: 404, body: { error: 'not found' } };
+  return NOT_FOUND;
 }
 
-createServer(async (request, response) => {
-  const { status, body } = await route(request).catch((error) => ({
-    status: 500,
-    body: { error: error.message },
-  }));
-  const isHtml = typeof body === 'string';
-  response.writeHead(status, {
-    'Content-Type': isHtml ? 'text/html; charset=utf-8' : 'application/json',
-  });
-  response.end(isHtml ? body : JSON.stringify(body, null, 2));
-}).listen(4000);
+/** Answers with JSON, or with HTML when the body is a string. */
+const serve = (route, port) =>
+  createServer(async (request, response) => {
+    const { status, body } = await route(request).catch((error) => ({
+      status: 500,
+      body: { error: error.message },
+    }));
+    const isHtml = typeof body === 'string';
+    response.writeHead(status, {
+      'Content-Type': isHtml ? 'text/html; charset=utf-8' : 'application/json',
+    });
+    response.end(isHtml ? body : JSON.stringify(body, null, 2));
+  }).listen(port);
+
+serve(publicRoute, 4000);
+serve(privateRoute, 4001);
 
 await watchUsers();

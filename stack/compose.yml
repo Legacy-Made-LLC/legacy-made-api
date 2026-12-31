@@ -1,17 +1,6 @@
 # A self-contained API: database, storage, email and all. Start it with
 # `npm run stack -- up`, which supplies the variables below. See README.md.
 
-x-api-image: &api-image
-  image: ${STACK_NAME}-api
-  volumes:
-    - ../src:/app/src:ro
-    - ../migrations:/app/migrations:ro
-    - ../drizzle.config.ts:/app/drizzle.config.ts:ro
-    - ../nest-cli.json:/app/nest-cli.json:ro
-    - ../tsconfig.json:/app/tsconfig.json:ro
-    - .:/app/stack:ro
-  init: true
-
 services:
   # The only service reachable from outside.
   caddy:
@@ -56,11 +45,18 @@ services:
       retries: 30
 
   migrate:
-    <<: *api-image
+    # The CLI runs this before starting the rest.
+    profiles: [migrate]
+    image: ${STACK_NAME}-api
     build:
       context: ..
       dockerfile: stack/Dockerfile
     command: npx drizzle-kit migrate
+    init: true
+    volumes:
+      - ../src/schema.ts:/app/src/schema.ts:ro
+      - ../migrations:/app/migrations:ro
+      - ../drizzle.config.ts:/app/drizzle.config.ts:ro
     environment:
       DATABASE_URL_MIGRATIONS: postgres://stack_owner:stack@postgres:5432/legacy_made
     depends_on:
@@ -68,8 +64,13 @@ services:
         condition: service_healthy
 
   api:
-    <<: *api-image
+    image: ${STACK_NAME}-api
     command: npx nest start --watch
+    init: true
+    volumes:
+      - ../src:/app/src:ro
+      - ../nest-cli.json:/app/nest-cli.json:ro
+      - ../tsconfig.json:/app/tsconfig.json:ro
     network_mode: service:caddy
     environment:
       PORT: 39000
@@ -88,7 +89,7 @@ services:
       AWS_ACCESS_KEY_ID_KMS: unused
       AWS_SECRET_ACCESS_KEY_KMS: unused
       # Email goes to the helper, which holds the real key if there is one.
-      RESEND_BASE_URL: http://helper:4000/resend
+      RESEND_BASE_URL: http://helper:4001/resend
       RESEND_API_KEY: unused
       RESEND_FROM_EMAIL_INVITE: ${RESEND_FROM_EMAIL}
       RESEND_FROM_EMAIL_UPDATES: ${RESEND_FROM_EMAIL}
@@ -102,8 +103,8 @@ services:
         condition: service_started
       s3mock:
         condition: service_healthy
-      migrate:
-        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
     healthcheck:
       test: >-
         node -e "fetch('http://127.0.0.1:39000/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"
@@ -112,8 +113,15 @@ services:
       retries: 60
 
   helper:
-    <<: *api-image
+    image: ${STACK_NAME}-api
     command: node stack/helper.mjs
+    init: true
+    # File by file, to leave out this folder's keys.
+    volumes:
+      - ./helper.mjs:/app/stack/helper.mjs:ro
+      - ./clerk.mjs:/app/stack/clerk.mjs:ro
+      - ./seed.mjs:/app/stack/seed.mjs:ro
+      - ./sample-data.json:/app/stack/sample-data.json:ro
     environment:
       API_URL: http://caddy:${STACK_PORT}
       CLERK_SECRET_KEY: ${CLERK_SECRET_KEY}

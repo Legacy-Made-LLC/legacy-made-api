@@ -19,6 +19,7 @@ import {
   getOrCreateTestUser,
   requireDevKey,
   TEST_CODE,
+  UsageError,
 } from './clerk.mjs';
 
 const USAGE = `Usage: npm run stack -- <command> [options]
@@ -44,9 +45,6 @@ const STACK_DIR = fileURLToPath(new URL('.', import.meta.url));
 const STATE_FILE = `${STACK_DIR}.state.json`;
 const SETTINGS_FILE = `${STACK_DIR}.env`;
 
-/** A problem the caller can fix by changing the command or the settings. */
-class UsageError extends Error {}
-
 const log = (message) => console.error(message);
 
 // ---------------------------------------------------------------------------
@@ -61,25 +59,25 @@ const STACK_NAME = `lm-stack-${createHash('sha256').update(STACK_DIR).digest('he
  * environment. Nothing is read from the repo's own .env: a real key there must
  * not end up in a stack.
  */
-function readSettings() {
+function readSettings({ requireKeys = true } = {}) {
   if (existsSync(SETTINGS_FILE)) process.loadEnvFile(SETTINGS_FILE);
   const { env } = process;
-  if (!env.CLERK_SECRET_KEY || !env.CLERK_PUBLIC_KEY) {
+  if (requireKeys && !(env.CLERK_SECRET_KEY && env.CLERK_PUBLIC_KEY)) {
     throw new UsageError(
       'Set CLERK_PUBLIC_KEY and CLERK_SECRET_KEY in stack/.env (copy stack/.env.example)',
     );
   }
-  requireDevKey(env.CLERK_SECRET_KEY);
+  if (env.CLERK_SECRET_KEY) requireDevKey(env.CLERK_SECRET_KEY);
   return {
-    CLERK_PUBLIC_KEY: env.CLERK_PUBLIC_KEY,
-    CLERK_SECRET_KEY: env.CLERK_SECRET_KEY,
+    CLERK_PUBLIC_KEY: env.CLERK_PUBLIC_KEY ?? '',
+    CLERK_SECRET_KEY: env.CLERK_SECRET_KEY ?? '',
     RESEND_API_KEY: env.STACK_RESEND_API_KEY ?? '',
     RESEND_FROM_EMAIL: env.STACK_RESEND_FROM_EMAIL || 'stack@example.com',
     RESEND_ALLOWED_RECIPIENTS: env.STACK_RESEND_ALLOWED_RECIPIENTS ?? '',
     REVENUECAT_REST_API_KEY: env.STACK_REVENUECAT_REST_API_KEY || 'unused',
     REVENUECAT_API_BASE_URL: env.STACK_REVENUECAT_REST_API_KEY
       ? 'https://api.revenuecat.com/v1'
-      : 'http://helper:4000/revenuecat',
+      : 'http://helper:4001/revenuecat',
   };
 }
 
@@ -145,7 +143,8 @@ function compose(state, args, stdio = ['ignore', 2, 2]) {
       encoding: 'utf8',
       env: {
         ...process.env,
-        ...readSettings(),
+        // Removing a stack or reading its logs must work without the keys.
+        ...readSettings({ requireKeys: false }),
         ...state.secrets,
         STACK_NAME,
         STACK_PORT: String(state.port),
@@ -228,8 +227,10 @@ async function runCheck(state) {
 
 async function up({ port, 'public-url': publicUrl }) {
   readSettings();
-  if (port && !/^\d+$/.test(port))
-    throw new UsageError('--port is not a number');
+  const newPort = port && Number(port);
+  if (port && !(/^\d+$/.test(port) && newPort >= 1 && newPort <= 65535)) {
+    throw new UsageError('--port must be from 1 to 65535');
+  }
   if (publicUrl && !/^https?:\/\/[^/]+$/.test(publicUrl)) {
     throw new UsageError(
       '--public-url must look like https://host, with no path',
@@ -238,7 +239,10 @@ async function up({ port, 'public-url': publicUrl }) {
 
   const state = readState() ?? newState();
   const oldPort = state.port;
-  state.port = Number(port ?? state.port ?? (await findPort()));
+  if (newPort && newPort !== oldPort && !(await isFree(newPort))) {
+    throw new Error(`Port ${newPort} is in use`);
+  }
+  state.port = newPort ?? oldPort ?? (await findPort());
   if (publicUrl) state.publicUrl = publicUrl;
   // Follow a port change, unless the address was given.
   else if (
@@ -250,7 +254,8 @@ async function up({ port, 'public-url': publicUrl }) {
   writeState(state);
 
   log('Starting the containers (a few minutes the first time)…');
-  composeOrThrow(state, ['up', '--detach', '--build', '--wait']);
+  composeOrThrow(state, ['run', '--rm', '--build', 'migrate']);
+  composeOrThrow(state, ['up', '--detach', '--wait']);
   removeImages();
   if (!state.seeded) {
     log('Adding sample data…');
@@ -277,7 +282,7 @@ function down() {
 
 /** Every stack on this machine, so forgotten ones can be found. */
 function listStacks() {
-  const { stdout } = spawnSync(
+  const { status, stdout, stderr } = spawnSync(
     'docker',
     [
       'compose',
@@ -290,9 +295,9 @@ function listStacks() {
     ],
     { encoding: 'utf8' },
   );
-  return JSON.parse(stdout || '[]').map(({ Name, Status, ConfigFiles }) => ({
+  if (status !== 0) throw new Error(`Can't ask Docker: ${stderr}`);
+  return JSON.parse(stdout).map(({ Name, Status, ConfigFiles }) => ({
     name: Name,
-    // Docker also counts the migration step, which always exits.
     status: Status.includes('running') ? 'running' : 'stopped',
     directory: ConfigFiles.replace(/\/stack\/compose\.yml$/, ''),
   }));

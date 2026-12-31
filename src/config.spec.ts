@@ -1,11 +1,5 @@
 import { configSchema } from './config';
 
-/** Paths of the problems found in an environment, or undefined when valid. */
-const issuesIn = (env: Record<string, string>) =>
-  configSchema
-    .safeParse({ ...requiredEnv, ...env })
-    .error?.issues.map((issue) => issue.path.join('.'));
-
 const requiredEnv = Object.fromEntries(
   [
     'DATABASE_URL_APP',
@@ -26,6 +20,12 @@ const requiredEnv = Object.fromEntries(
     'REVENUECAT_REST_API_KEY',
   ].map((name) => [name, 'value']),
 );
+
+/** Paths of the problems found in an environment, or undefined when valid. */
+const issuesIn = (env: Record<string, string>) =>
+  configSchema
+    .safeParse({ ...requiredEnv, ...env })
+    .error?.issues.map((issue) => issue.path.join('.'));
 
 describe('configSchema', () => {
   it('refuses a local recovery key in production', () => {

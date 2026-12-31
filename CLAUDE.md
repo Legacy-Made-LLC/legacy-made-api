@@ -42,7 +42,7 @@ npm run stack -- down    # Remove it and its data
 
 - Run `down` before you finish, unless someone is still using the stack. `status` lists every stack on the machine; leave other checkouts' stacks alone.
 - Use made-up data and `+clerk_test` addresses only (code `424242`). The Clerk development instance also holds real people's accounts.
-- Emails, including invitation links, are at `<url>/_dev/emails`. Nothing is sent.
+- Emails, including invitation links, are at `<url>/_dev/emails`. Nothing is sent, unless `stack/.env` has a Resend key.
 - Never put a production key in `stack/.env`.
 
 ## Deploy (Railway)
