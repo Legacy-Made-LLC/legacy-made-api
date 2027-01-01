@@ -10,7 +10,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { requireDevKey, UsageError } from './helper/clerk.mjs';
+import { requireClerkKeys, UsageError } from './helper/clerk.mjs';
 
 const USAGE = `Usage: npm run stack:hosted -- <command>
 
@@ -47,12 +47,12 @@ const log = (message) => console.error(message);
 
 /**
  * Runs the Railway CLI with the development project's token.
- * @param options.input - what to send to stdin; nothing by default, because
- *   the CLI waits for a stdin that stays open
+ * @param options.input - what to send to stdin
+ * @param options.stdin - 'inherit' to pass this process's stdin on instead
  * @param options.stdout - overrides where its output goes
  * @returns its output
  */
-function railway(args, { input = '', stdout = 'pipe' } = {}) {
+function railway(args, { input = '', stdin = 'pipe', stdout = 'pipe' } = {}) {
   const env = {
     ...process.env,
     RAILWAY_TOKEN: process.env.STACK_RAILWAY_TOKEN,
@@ -61,7 +61,7 @@ function railway(args, { input = '', stdout = 'pipe' } = {}) {
   const result = spawnSync('railway', ['sandbox', ...args], {
     input,
     env,
-    stdio: ['pipe', stdout, 'inherit'],
+    stdio: [stdin, stdout, 'inherit'],
     maxBuffer: 64 * 1024 * 1024,
   });
   if (result.error?.code === 'ENOENT') {
@@ -71,7 +71,12 @@ function railway(args, { input = '', stdout = 'pipe' } = {}) {
   }
   if (result.error) throw result.error;
   if (result.status !== 0) {
-    throw new Error(`railway sandbox ${args[0]} failed. See the output above`);
+    const error = new Error(
+      `railway sandbox ${args[0]} failed. See the output above`,
+    );
+    // "exec" exits with the remote command's own code.
+    error.exitCode = result.status;
+    throw error;
   }
   return result.stdout?.toString() ?? '';
 }
@@ -83,11 +88,7 @@ const shell = (id, command, options) =>
 /** Runs an `npm run stack` command in a sandbox. */
 const stack = (id, args, options) =>
   railway(
-    [
-      ...['exec', '--id', id, '--'],
-      ...['npm', '--prefix', REMOTE_DIR, 'run', '--silent', 'stack', '--'],
-      ...args,
-    ],
+    ['exec', '--id', id, '--', 'node', `${REMOTE_DIR}/stack/cli.mjs`, ...args],
     options,
   );
 
@@ -117,17 +118,25 @@ function requireRunning(name) {
   return running;
 }
 
-function create(name) {
+async function create(name) {
   const saved = isSaved(name);
   log(saved ? 'Restoring the saved stack…' : 'Creating a sandbox…');
-  railway([
+  const output = railway([
     ...['create', '--private-network', '--domain', `${name}:${PORT}`],
     // Short, because the timer is what keeps it.
     ...['--idle-timeout-minutes', '10', '--variable', 'STACK_BIND=0.0.0.0'],
     ...(saved ? ['--checkpoint', name] : []),
     '--json',
   ]);
-  return requireRunning(name);
+  const { id } = JSON.parse(output);
+  // The sandbox can be ready before its address is, and is nameless until then.
+  for (let attempt = 0; attempt < 30; attempt++) {
+    const running = listRunning().find((running) => running.id === id);
+    if (running) return running;
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
+  railway(['destroy', id]);
+  throw new Error('Railway gave the sandbox no address. Try again');
 }
 
 /**
@@ -145,12 +154,17 @@ function setTimer(id, hours) {
 
 /** Makes the sandbox's files match this checkout's, uncommitted ones included. */
 function upload(id) {
-  const files = spawnSync(
+  const listing = spawnSync(
     'git',
     ['ls-files', '-z', '--cached', '--others', '--exclude-standard'],
     { cwd: ROOT, encoding: 'utf8' },
-  )
-    .stdout.split('\0')
+  );
+  // An empty list would delete everything over there.
+  if (listing.status !== 0) {
+    throw new Error(`git failed: ${listing.error?.message ?? listing.stderr}`);
+  }
+  const files = listing.stdout
+    .split('\0')
     .filter((file) => file && existsSync(`${ROOT}${file}`));
   const archive = spawnSync(
     'tar',
@@ -158,39 +172,38 @@ function upload(id) {
     { cwd: ROOT, input: files.join('\0'), maxBuffer: 256 * 1024 * 1024 },
   );
   if (archive.status !== 0) throw new Error(`tar failed: ${archive.stderr}`);
-  // Overwrites in place, because a container keeps reading a replaced file's
-  // old contents. Then removes what this checkout no longer has.
+  // Removes what this checkout no longer has. Then overwrites in place, because
+  // a container keeps reading a replaced file's old contents.
   shell(
     id,
     `set -e
     mkdir -p ${REMOTE_DIR}; cd ${REMOTE_DIR}
-    tar --extract --gzip --overwrite --verbose > /tmp/files
+    cat > /tmp/checkout.tgz
+    tar --list --quoting-style=literal --file=/tmp/checkout.tgz > /tmp/files
     printf '%s\\n' stack/.env stack/.state.json >> /tmp/files
     find . -type f -printf '%P\\n' | { grep -vxFf /tmp/files || true; } |
-      xargs --no-run-if-empty --delimiter='\\n' rm`,
+      xargs --no-run-if-empty --delimiter='\\n' rm
+    tar --extract --overwrite --file=/tmp/checkout.tgz`,
     { input: archive.stdout },
   );
-  const settings = SETTINGS.filter((name) => process.env[name]).map(
-    (name) => `${name}="${process.env[name]}"\n`,
-  );
+  const settings = SETTINGS.filter((name) => process.env[name]).map((name) => {
+    const value = process.env[name];
+    // Env files have no escapes, so use a quote that the value doesn't.
+    const quote = [`'`, '"', '`'].find((mark) => !value.includes(mark));
+    return `${name}=${quote}${value}${quote}\n`;
+  });
   shell(id, `umask 077; cat > ${REMOTE_DIR}/stack/.env`, {
     input: settings.join(''),
   });
 }
 
-function up(name, { hours }) {
+async function up(name, { hours }) {
   if (!(/^\d+$/.test(hours) && hours >= 1 && hours <= 24)) {
     throw new UsageError('--hours must be from 1 to 24');
   }
-  const { CLERK_PUBLIC_KEY, CLERK_SECRET_KEY } = process.env;
-  if (!(CLERK_PUBLIC_KEY && CLERK_SECRET_KEY)) {
-    throw new UsageError(
-      'Set CLERK_PUBLIC_KEY and CLERK_SECRET_KEY in stack/.env or the environment',
-    );
-  }
-  requireDevKey(CLERK_SECRET_KEY);
+  requireClerkKeys();
 
-  const { id, url } = findRunning(name) ?? create(name);
+  const { id, url } = findRunning(name) ?? (await create(name));
   setTimer(id, hours);
   log('Copying this checkout…');
   upload(id);
@@ -213,16 +226,38 @@ function down(name) {
   if (saved) railway(['checkpoint', 'delete', name]);
 }
 
-function main() {
-  const [command, ...rest] = process.argv.slice(2);
-  if (existsSync(SETTINGS_FILE)) process.loadEnvFile(SETTINGS_FILE);
-  const commands = { up, save, down, run: undefined, list: undefined };
-  if (!Object.hasOwn(commands, command ?? '')) throw new UsageError(USAGE);
-  if (!process.env.STACK_RAILWAY_TOKEN) {
+/** Refuses a token for a production environment, where a stack must never run. */
+async function requireDevToken() {
+  const token = process.env.STACK_RAILWAY_TOKEN;
+  if (!token) {
     throw new UsageError(
       'Set STACK_RAILWAY_TOKEN in stack/.env or the environment',
     );
   }
+  const response = await fetch('https://backboard.railway.com/graphql/v2', {
+    method: 'POST',
+    headers: {
+      'Project-Access-Token': token,
+      'Content-Type': 'application/json',
+    },
+    body: '{"query":"{ projectToken { environment { name } } }"}',
+    signal: AbortSignal.timeout(10_000),
+  });
+  const { data } = await response.json();
+  const environment = data?.projectToken?.environment.name;
+  if (environment !== 'development') {
+    throw new UsageError(
+      `STACK_RAILWAY_TOKEN must belong to a "development" environment, not ${environment ?? 'an unknown one'}`,
+    );
+  }
+}
+
+async function main() {
+  const [command, ...rest] = process.argv.slice(2);
+  if (existsSync(SETTINGS_FILE)) process.loadEnvFile(SETTINGS_FILE);
+  const commands = { up, save, down, run: undefined, list: undefined };
+  if (!Object.hasOwn(commands, command ?? '')) throw new UsageError(USAGE);
+  await requireDevToken();
 
   if (command === 'list') {
     console.log(
@@ -253,15 +288,16 @@ function main() {
     );
   }
   if (command === 'run') {
-    stack(requireRunning(name).id, rest.slice(1), { stdout: 'inherit' });
+    stack(requireRunning(name).id, rest.slice(1), {
+      stdin: 'inherit',
+      stdout: 'inherit',
+    });
   } else {
-    commands[command](name, parsed.values);
+    await commands[command](name, parsed.values);
   }
 }
 
-try {
-  main();
-} catch (error) {
+main().catch((error) => {
   log(error.message);
-  process.exitCode = error instanceof UsageError ? 2 : 1;
-}
+  process.exitCode = error.exitCode ?? (error instanceof UsageError ? 2 : 1);
+});

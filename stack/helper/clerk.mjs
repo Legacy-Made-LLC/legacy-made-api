@@ -21,6 +21,17 @@ export function requireDevKey(secretKey) {
   }
 }
 
+/** Requires both Clerk keys in the environment, from the development instance. */
+export function requireClerkKeys() {
+  const { CLERK_PUBLIC_KEY, CLERK_SECRET_KEY } = process.env;
+  if (!(CLERK_PUBLIC_KEY && CLERK_SECRET_KEY)) {
+    throw new UsageError(
+      'Set CLERK_PUBLIC_KEY and CLERK_SECRET_KEY in stack/.env (copy stack/.env.example) or the environment',
+    );
+  }
+  requireDevKey(CLERK_SECRET_KEY);
+}
+
 async function clerk(path, body) {
   const secretKey = process.env.CLERK_SECRET_KEY;
   requireDevKey(secretKey);

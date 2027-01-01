@@ -70,9 +70,10 @@ npm run stack:hosted -- down alex-tiers        # Delete it, and what was saved
 - **It costs about $0.12 an hour** while it exists. `save` or `down` it when you finish.
 - **A restored stack has a new address**, so point the app at it again.
 - The first start takes about 6 minutes, and a restored one about 1.
-- Everyone with the token can read every hosted stack, and anyone with an address can read that stack's email. Use made-up data only.
+- `up` sends every file that git doesn't ignore, committed or not. Keep secrets in ignored files.
+- **Use made-up data only.** Anyone with the address can read that stack's email, and read, change or delete its files. Everyone with the token controls every hosted stack, including the keys saved in it.
 
-To let someone else's agent host stacks, set these in its environment: `STACK_RAILWAY_TOKEN`, `CLERK_PUBLIC_KEY` and `CLERK_SECRET_KEY`, plus `REVENUECAT_REST_API_KEY` to check purchases. They reach development services only. Don't add the person to the production Railway project for this.
+To let someone else's agent host stacks, set these in its environment: `STACK_RAILWAY_TOKEN`, `CLERK_PUBLIC_KEY` and `CLERK_SECRET_KEY`, plus `REVENUECAT_REST_API_KEY` to check purchases. None of them reaches production. But the Clerk development instance also holds real people's accounts, and its secret key can read them, so give these only to people you would trust with that. Don't add anyone to the production Railway project for this.
 
 ## What stands in for what
 

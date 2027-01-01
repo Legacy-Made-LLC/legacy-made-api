@@ -17,6 +17,7 @@ import {
   createToken,
   DEFAULT_TEST_EMAIL,
   getOrCreateTestUser,
+  requireClerkKeys,
   requireDevKey,
   TEST_CODE,
   UsageError,
@@ -65,12 +66,8 @@ const STACK_NAME = `lm-stack-${createHash('sha256').update(STACK_DIR).digest('he
 function readSettings({ requireKeys = true } = {}) {
   if (existsSync(SETTINGS_FILE)) process.loadEnvFile(SETTINGS_FILE);
   const { env } = process;
-  if (requireKeys && !(env.CLERK_SECRET_KEY && env.CLERK_PUBLIC_KEY)) {
-    throw new UsageError(
-      'Set CLERK_PUBLIC_KEY and CLERK_SECRET_KEY in stack/.env (copy stack/.env.example) or the environment',
-    );
-  }
-  if (env.CLERK_SECRET_KEY) requireDevKey(env.CLERK_SECRET_KEY);
+  if (requireKeys) requireClerkKeys();
+  else if (env.CLERK_SECRET_KEY) requireDevKey(env.CLERK_SECRET_KEY);
   return {
     CLERK_PUBLIC_KEY: env.CLERK_PUBLIC_KEY ?? '',
     CLERK_SECRET_KEY: env.CLERK_SECRET_KEY ?? '',
