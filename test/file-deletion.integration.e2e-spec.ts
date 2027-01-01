@@ -422,8 +422,8 @@ describeIfEnv('File deletion integration', () => {
     const NOW = new Date('2027-06-30T05:00:00Z');
     const HOLD_END = new Date(NOW.getTime() - DELETED_FILE_HOLD_MS);
 
-    /** Set when a file was deleted; null puts it back in use. */
-    const setDeletedAt = (storageKey: string, deletedAt: Date | null) =>
+    /** Set when a file was deleted. */
+    const setDeletedAt = (storageKey: string, deletedAt: Date) =>
       asOwner((tx) =>
         tx
           .update(files)
