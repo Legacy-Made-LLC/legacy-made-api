@@ -455,6 +455,14 @@ AWS_SECRET_ACCESS_KEY_KMS=...
 
 The RSA private key never exists in application code or the Neon database. All decrypt operations are API calls to KMS — the key material stays in AWS hardware.
 
+### Development Key
+
+A development environment can set `KMS_LOCAL_PRIVATE_KEY` (an RSA-4096 private key, base64 PKCS#8 DER) to run escrow and recovery without AWS. The API then encrypts and decrypts with that key in process, using the same algorithm, and logs a warning at startup.
+
+- The key sits in the environment, so it protects nothing. Use it with made-up data only.
+- With `NODE_ENV=production` the API refuses to start while it is set.
+- `npm run stack -- up` generates one per environment (see `stack/README.md`).
+
 ---
 
 ## T8. Database Schema
@@ -647,6 +655,7 @@ src/encryption/
   encryption.controller.ts      # All /encryption/* routes
   encryption.service.ts         # Key management, DEK operations, escrow, recovery
   kms.service.ts                # AWS KMS client wrapper (encrypt/decrypt only)
+  local-kms.service.ts          # Stand-in for KMS in development
   device-linking.service.ts     # QR session management + cron cleanup
   lost-device.service.ts        # Report Lost: end other sign-in sessions, deactivate the key
   dto/

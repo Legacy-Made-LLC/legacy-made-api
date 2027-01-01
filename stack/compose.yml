@@ -1,0 +1,143 @@
+# A self-contained API: database, storage, email and all. Start it with
+# `npm run stack -- up`, which supplies the variables below. See README.md.
+
+services:
+  # The only service reachable from outside.
+  caddy:
+    image: caddy:2.10.2
+    environment:
+      STACK_PORT: ${STACK_PORT}
+      API_PORT: ${API_PORT}
+    # Same port inside and out: the API shares this network, so the public URL
+    # also works from inside it when that is http://localhost:<port>.
+    ports:
+      - '${STACK_BIND:-127.0.0.1}:${STACK_PORT}:${STACK_PORT}'
+    # Also applies to the API. Loops has no test mode, so keep test users out.
+    extra_hosts:
+      - 'app.loops.so:127.0.0.1'
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_PASSWORD: stack
+    volumes:
+      - ./init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      # Over TCP: during first-time setup the server only accepts local sockets.
+      test: pg_isready -h 127.0.0.1 -d legacy_made
+      interval: 2s
+      retries: 30
+
+  s3mock:
+    image: adobe/s3mock:5.1.0
+    environment:
+      COM_ADOBE_TESTING_S3MOCK_STORE_INITIAL_BUCKETS: stack-files
+      COM_ADOBE_TESTING_S3MOCK_STORE_ROOT: /data
+      COM_ADOBE_TESTING_S3MOCK_STORE_RETAIN_FILES_ON_EXIT: 'true'
+    volumes:
+      - s3mock:/data
+    healthcheck:
+      test: wget -qO /dev/null http://localhost:9090/favicon.ico
+      interval: 2s
+      retries: 30
+
+  migrate:
+    # The CLI runs this before starting the rest.
+    profiles: [migrate]
+    image: ${STACK_NAME}-api
+    build:
+      context: ..
+      dockerfile: stack/Dockerfile
+    command: npx drizzle-kit migrate
+    init: true
+    volumes:
+      - ../src/schema.ts:/app/src/schema.ts:ro
+      - ../migrations:/app/migrations:ro
+      - ../drizzle.config.ts:/app/drizzle.config.ts:ro
+    environment:
+      DATABASE_URL_MIGRATIONS: postgres://stack_owner:stack@postgres:5432/legacy_made
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    image: ${STACK_NAME}-api
+    command: npx nest start --watch
+    init: true
+    volumes:
+      - ../src:/app/src:ro
+      - ../nest-cli.json:/app/nest-cli.json:ro
+      - ../tsconfig.json:/app/tsconfig.json:ro
+    network_mode: service:caddy
+    environment:
+      PORT: ${API_PORT}
+      NODE_ENV: development
+      DATABASE_URL_APP: postgres://stack_app:stack@postgres:5432/legacy_made
+      CLERK_PUBLIC_KEY: ${CLERK_PUBLIC_KEY}
+      CLERK_SECRET_KEY: ${CLERK_SECRET_KEY}
+      SIGNING_SECRET: ${SIGNING_SECRET}
+      R2_ENDPOINT: ${PUBLIC_URL}
+      R2_FORCE_PATH_STYLE: 'true'
+      R2_BUCKET_NAME: stack-files
+      R2_ACCESS_KEY_ID: unused
+      R2_SECRET_ACCESS_KEY: unused
+      KMS_LOCAL_PRIVATE_KEY: ${KMS_LOCAL_PRIVATE_KEY}
+      AWS_KMS_ASYMMETRIC_KEY_ARN: unused
+      AWS_ACCESS_KEY_ID_KMS: unused
+      AWS_SECRET_ACCESS_KEY_KMS: unused
+      # Email goes to the helper, which holds the real key if there is one.
+      RESEND_BASE_URL: http://helper:4001/resend
+      RESEND_API_KEY: unused
+      RESEND_FROM_EMAIL_INVITE: ${RESEND_FROM_EMAIL}
+      RESEND_FROM_EMAIL_UPDATES: ${RESEND_FROM_EMAIL}
+      LOOPS_API_KEY: unused
+      INVITATION_TOKEN_SECRET: ${INVITATION_TOKEN_SECRET}
+      REVENUECAT_API_BASE_URL: ${REVENUECAT_API_BASE_URL}
+      REVENUECAT_REST_API_KEY: ${REVENUECAT_REST_API_KEY}
+      REVENUECAT_WEBHOOK_AUTH_HEADER: ${REVENUECAT_WEBHOOK_AUTH_HEADER}
+    depends_on:
+      caddy:
+        condition: service_started
+      s3mock:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: >-
+        node -e "fetch('http://127.0.0.1:${API_PORT}/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"
+      interval: 3s
+      timeout: 5s
+      retries: 60
+
+  helper:
+    image: ${STACK_NAME}-api
+    command: node --watch stack/helper/server.mjs
+    init: true
+    volumes:
+      - ./helper:/app/stack/helper:ro
+      # The seed writes through the app's Drizzle schema.
+      - ../src/schema.ts:/app/src/schema.ts:ro
+      - ../tsconfig.json:/app/tsconfig.json:ro
+    environment:
+      API_URL: http://caddy:${STACK_PORT}
+      CLERK_SECRET_KEY: ${CLERK_SECRET_KEY}
+      SIGNING_SECRET: ${SIGNING_SECRET}
+      RESEND_API_KEY: ${RESEND_API_KEY}
+      RESEND_ALLOWED_RECIPIENTS: ${RESEND_ALLOWED_RECIPIENTS}
+      # Seeding skips row-level security, so it connects as the superuser.
+      DATABASE_URL: postgres://postgres:stack@postgres:5432/legacy_made
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: >-
+        node -e "fetch('http://127.0.0.1:4000/_dev/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"
+      interval: 2s
+      retries: 30
+
+volumes:
+  postgres:
+  s3mock:
