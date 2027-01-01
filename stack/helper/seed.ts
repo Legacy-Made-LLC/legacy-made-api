@@ -8,7 +8,14 @@
 import { and, eq, or } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { Client } from 'pg';
+import type { DrizzleTransaction as Tx } from '../../src/db/db.service';
 import {
+  type NewEntry,
+  type NewMessage,
+  type NewProgress,
+  type NewSubscription,
+  type NewTrustedContact,
+  type NewWish,
   entries,
   messages,
   plans,
@@ -24,7 +31,6 @@ const [userId, tier] = process.argv.slice(2);
 
 const client = new Client({ connectionString: process.env.DATABASE_URL });
 const db = drizzle(client);
-type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 
 const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000);
 
@@ -43,7 +49,8 @@ async function getOrCreatePlan(tx: Tx, ownerId: string) {
 }
 
 async function setTier(tx: Tx, ownerId: string, newTier: string) {
-  const values = {
+  const values: NewSubscription = {
+    userId: ownerId,
     tier: newTier,
     status: newTier === 'free' ? null : 'active',
     currentPeriodEnd:
@@ -51,37 +58,61 @@ async function setTier(tx: Tx, ownerId: string, newTier: string) {
   };
   await tx
     .insert(subscriptions)
-    .values({ userId: ownerId, ...values })
+    .values(values)
     .onConflictDoUpdate({ target: subscriptions.userId, set: values });
 }
 
+/** What entries, wishes and messages have in common in the sample. */
+type SampleItem = {
+  taskKey: string;
+  title: string | null;
+  notes?: string;
+  sortOrder: number;
+  metadata: object;
+  createdDaysAgo: number;
+  updatedDaysAgo: number;
+};
+
+// Rows list their columns instead of spreading the sample: TypeScript doesn't
+// check spread keys, and Drizzle skips unknown ones, so a renamed column would
+// silently stay empty.
 async function fillPlan(tx: Tx, planId: string) {
   for (const table of [entries, wishes, messages, progress, trustedContacts]) {
     await tx.delete(table).where(eq(table.planId, planId));
   }
 
-  /** Columns that entries, wishes and messages don't take from the sample. */
-  const shared = (item: {
-    createdDaysAgo: number;
-    updatedDaysAgo: number;
-  }) => ({
-    planId,
-    modifiedBy: userId,
-    createdAt: daysAgo(item.createdDaysAgo),
-    updatedAt: daysAgo(item.updatedDaysAgo),
-  });
-  await tx
-    .insert(entries)
-    .values(sample.entries.map((item) => ({ ...item, ...shared(item) })));
-  await tx
-    .insert(wishes)
-    .values(sample.wishes.map((item) => ({ ...item, ...shared(item) })));
-  await tx
-    .insert(messages)
-    .values(sample.messages.map((item) => ({ ...item, ...shared(item) })));
+  const shared = (item: SampleItem) =>
+    ({
+      planId,
+      taskKey: item.taskKey,
+      title: item.title,
+      notes: item.notes,
+      sortOrder: item.sortOrder,
+      metadata: item.metadata,
+      modifiedBy: userId,
+      createdAt: daysAgo(item.createdDaysAgo),
+      updatedAt: daysAgo(item.updatedDaysAgo),
+    }) satisfies NewEntry satisfies NewWish satisfies NewMessage;
+  await tx.insert(entries).values(
+    sample.entries.map(
+      (item): NewEntry => ({
+        ...shared(item),
+        completionStatus: item.completionStatus,
+      }),
+    ),
+  );
+  await tx.insert(wishes).values(sample.wishes.map(shared));
+  await tx.insert(messages).values(
+    sample.messages.map(
+      (item): NewMessage => ({
+        ...shared(item),
+        completionStatus: item.completionStatus,
+      }),
+    ),
+  );
 
   await tx.insert(progress).values(
-    sample.progress.map(({ key, status, daysAgo: days }) => {
+    sample.progress.map(({ key, status, daysAgo: days }): NewProgress => {
       const updatedAt = daysAgo(days);
       const dateField = {
         complete: 'completedAt',
@@ -97,15 +128,24 @@ async function fillPlan(tx: Tx, planId: string) {
   );
 
   await tx.insert(trustedContacts).values(
-    sample.trustedContacts.map((contact) => ({
-      ...contact,
-      planId,
-      invitedAt: daysAgo(contact.invitedDaysAgo),
-      acceptedAt:
-        contact.acceptedDaysAgo === undefined
-          ? null
-          : daysAgo(contact.acceptedDaysAgo),
-    })),
+    sample.trustedContacts.map(
+      (contact): NewTrustedContact => ({
+        planId,
+        email: contact.email,
+        firstName: contact.firstName,
+        lastName: contact.lastName,
+        relationship: contact.relationship,
+        accessLevel: contact.accessLevel,
+        accessTiming: contact.accessTiming,
+        accessStatus: contact.accessStatus,
+        notes: contact.notes,
+        invitedAt: daysAgo(contact.invitedDaysAgo),
+        acceptedAt:
+          contact.acceptedDaysAgo === undefined
+            ? null
+            : daysAgo(contact.acceptedDaysAgo),
+      }),
+    ),
   );
 }
 
