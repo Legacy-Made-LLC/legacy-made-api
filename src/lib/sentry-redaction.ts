@@ -13,6 +13,12 @@ const REDACTION_RULES: ReadonlyArray<[RegExp, string]> = [
   // Live tokens in public URL paths.
   [/(\/files\/share\/)[^/?#\s"]+/g, '$1[token]'],
   [/(\/access-invitations\/)[^/?#\s"]+/g, '$1[token]'],
+  // The extension of a storage key: whatever followed the last dot in the name
+  // the user gave the file, so it can hold part of that name.
+  [
+    /((?:entries|wishes|messages)\/[0-9a-f-]{36}\/\d+-[0-9a-f]{16})\.[^?#\s"]+/g,
+    '$1.[ext]',
+  ],
   // Expo push tokens, which Expo echoes in its error and receipt messages.
   // `[^\][]` stops each scan at the next bracket, keeping it linear.
   [/Expo(nent)?PushToken\[[^\][]*\]/g, 'ExpoPushToken[redacted]'],

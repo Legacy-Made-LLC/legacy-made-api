@@ -31,6 +31,7 @@ describe('FilesService', () => {
     shareToken: null,
     shareExpiresAt: null,
     createdAt: new Date(),
+    deletedAt: null,
     updatedAt: new Date(),
   };
 
@@ -313,7 +314,7 @@ describe('FilesService', () => {
           }),
           update: jest.fn().mockReturnThis(),
           set: jest.fn().mockReturnThis(),
-          delete: jest.fn().mockReturnThis(),
+          for: jest.fn().mockResolvedValue([]),
           returning: jest
             .fn()
             .mockImplementation(() =>
@@ -373,8 +374,10 @@ describe('FilesService', () => {
           await expect(service.completeUpload('file-123', {})).rejects.toThrow(
             EntitlementException,
           );
-          expect(tx.delete).toHaveBeenCalled();
-          expect(tx.update).not.toHaveBeenCalled();
+          expect(tx.set).toHaveBeenCalledWith({ deletedAt: expect.anything() });
+          expect(tx.set).not.toHaveBeenCalledWith(
+            expect.objectContaining({ uploadStatus: 'complete' }),
+          );
           expect(mockR2Service.deleteObject).toHaveBeenCalledWith(
             mockFile.storageKey,
           );
@@ -388,8 +391,12 @@ describe('FilesService', () => {
         await expect(service.completeUpload('file-123', {})).rejects.toThrow(
           BadRequestException,
         );
-        expect(tx.update).not.toHaveBeenCalled();
-        expect(tx.delete).not.toHaveBeenCalled();
+        expect(tx.set).not.toHaveBeenCalledWith(
+          expect.objectContaining({ uploadStatus: 'complete' }),
+        );
+        expect(tx.set).not.toHaveBeenCalledWith({
+          deletedAt: expect.anything(),
+        });
       });
 
       it('accepts a larger upload when the extra bytes fit the quota', async () => {
@@ -418,8 +425,10 @@ describe('FilesService', () => {
         await expect(service.completeUpload('file-123', {})).rejects.toThrow(
           EntitlementException,
         );
-        expect(tx.delete).toHaveBeenCalled();
-        expect(tx.update).not.toHaveBeenCalled();
+        expect(tx.set).toHaveBeenCalledWith({ deletedAt: expect.anything() });
+        expect(tx.set).not.toHaveBeenCalledWith(
+          expect.objectContaining({ uploadStatus: 'complete' }),
+        );
         expect(mockR2Service.deleteObject).toHaveBeenCalledWith(
           mockFile.storageKey,
         );
@@ -432,7 +441,7 @@ describe('FilesService', () => {
         await expect(service.completeUpload('file-123', {})).rejects.toThrow(
           BadRequestException,
         );
-        expect(tx.delete).toHaveBeenCalled();
+        expect(tx.set).toHaveBeenCalledWith({ deletedAt: expect.anything() });
         expect(mockR2Service.deleteObject).toHaveBeenCalledWith(
           mockFile.storageKey,
         );
@@ -713,54 +722,7 @@ describe('FilesService', () => {
     });
   });
 
-  describe('remove', () => {
-    it('should delete file from R2 and database', async () => {
-      const mockTx = {
-        select: jest.fn().mockReturnThis(),
-        from: jest.fn().mockReturnThis(),
-        where: jest.fn().mockResolvedValue([mockFile]),
-        delete: jest.fn().mockReturnThis(),
-      };
-
-      mockDbService.rls.mockImplementation((cb: any) => cb(mockTx));
-      mockR2Service.deleteObject.mockResolvedValue(undefined);
-
-      const result = await service.remove('file-123');
-
-      expect(result.deleted).toBe(true);
-      expect(mockR2Service.deleteObject).toHaveBeenCalledWith(
-        mockFile.storageKey,
-      );
-    });
-
-    it('should still delete DB record if storage deletion fails', async () => {
-      const mockTx = {
-        select: jest.fn().mockReturnThis(),
-        from: jest.fn().mockReturnThis(),
-        where: jest.fn().mockResolvedValue([mockFile]),
-        delete: jest.fn().mockReturnThis(),
-      };
-
-      mockDbService.rls.mockImplementation((cb: any) => cb(mockTx));
-      mockR2Service.deleteObject.mockRejectedValue(new Error('R2 error'));
-
-      // Suppress expected logger.error from the service's error handling
-      const loggerErrorSpy = jest
-        .spyOn(Logger.prototype, 'error')
-        .mockImplementation(() => {});
-
-      // Should not throw, should still return deleted: true
-      const result = await service.remove('file-123');
-
-      expect(result.deleted).toBe(true);
-      expect(loggerErrorSpy).toHaveBeenCalledWith(
-        'Failed to delete file from storage',
-        expect.any(Error),
-      );
-
-      loggerErrorSpy.mockRestore();
-    });
-  });
+  // remove() is covered in test/file-deletion.integration.e2e-spec.ts.
 
   describe('toFileResponse', () => {
     it('should return null URLs for pending uploads', async () => {

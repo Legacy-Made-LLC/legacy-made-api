@@ -11,6 +11,7 @@ import {
   UploadPartCommand,
   CompleteMultipartUploadCommand,
   AbortMultipartUploadCommand,
+  paginateListObjectsV2,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
@@ -334,6 +335,37 @@ describe('R2Service', () => {
 
       await expect(service.deleteObject(key)).rejects.toThrow(
         'S3 deletion failed',
+      );
+    });
+  });
+
+  describe('listUploadedFiles', () => {
+    it('returns every page of every upload prefix', async () => {
+      const lastModified = new Date('2026-12-01');
+      (paginateListObjectsV2 as jest.Mock).mockImplementation(async function* (
+        _config,
+        { Prefix }: { Prefix: string },
+      ) {
+        await Promise.resolve();
+        if (Prefix === 'wishes/') {
+          yield { Contents: undefined };
+          return;
+        }
+        yield {
+          Contents: [{ Key: `${Prefix}1`, LastModified: lastModified }],
+        };
+        yield {
+          Contents: [{ Key: `${Prefix}2`, LastModified: lastModified }],
+        };
+      });
+
+      const storedFiles = await service.listUploadedFiles({ timeoutMs: 5000 });
+
+      expect(storedFiles).toEqual(
+        ['entries/1', 'entries/2', 'messages/1', 'messages/2'].map((key) => ({
+          key,
+          lastModified,
+        })),
       );
     });
   });

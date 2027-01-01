@@ -85,6 +85,7 @@ const noFiles = {
   findAllForEntry: () => Promise.resolve([]),
   findAllForMessage: () => Promise.resolve([]),
   toFileResponses: () => Promise.resolve([]),
+  markParentFilesDeletedInTx: () => Promise.resolve(),
 } as unknown as FilesService;
 
 describeIfEnv('Content is reached only through its own plan', () => {
