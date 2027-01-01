@@ -220,7 +220,7 @@ async function seed(state, email, tier) {
   const { user } = await signIn(state, email);
   composeOrThrow(state, [
     ...['exec', '-T', 'helper'],
-    ...['node', 'stack/helper/seed.mjs', user.id, tier],
+    ...['npx', 'ts-node', '-T', 'stack/helper/seed.ts', user.id, tier],
   ]);
   return { email, tier };
 }

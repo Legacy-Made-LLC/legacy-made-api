@@ -118,6 +118,9 @@ services:
     init: true
     volumes:
       - ./helper:/app/stack/helper:ro
+      # The seed writes through the app's Drizzle schema.
+      - ../src/schema.ts:/app/src/schema.ts:ro
+      - ../tsconfig.json:/app/tsconfig.json:ro
     environment:
       API_URL: http://caddy:${STACK_PORT}
       CLERK_SECRET_KEY: ${CLERK_SECRET_KEY}
