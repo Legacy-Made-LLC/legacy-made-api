@@ -67,7 +67,7 @@ function readSettings({ requireKeys = true } = {}) {
   const { env } = process;
   if (requireKeys && !(env.CLERK_SECRET_KEY && env.CLERK_PUBLIC_KEY)) {
     throw new UsageError(
-      'Set CLERK_PUBLIC_KEY and CLERK_SECRET_KEY in stack/.env (copy stack/.env.example)',
+      'Set CLERK_PUBLIC_KEY and CLERK_SECRET_KEY in stack/.env (copy stack/.env.example) or the environment',
     );
   }
   if (env.CLERK_SECRET_KEY) requireDevKey(env.CLERK_SECRET_KEY);

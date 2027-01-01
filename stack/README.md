@@ -6,7 +6,7 @@ Needs Docker with Compose, Node 22 or newer, and about 2 GB of memory. It doesn'
 
 ## Use it
 
-1. Copy `stack/.env.example` to `stack/.env` and add the Clerk **development** keys. Or set them as environment variables, for example with `infisical run --env=dev -- npm run stack -- up`.
+1. Copy `stack/.env.example` to `stack/.env` and add the Clerk **development** keys. Or skip the file and run every command below with them in the environment, such as `infisical run --env=dev -- npm run stack -- up`. The environment wins over the file, so never use a production one.
 2. Start it:
 
    ```bash
