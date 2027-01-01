@@ -126,8 +126,9 @@ export class UsersService {
    */
   async deleteUser(id: string) {
     return this.db.bypassRls(async (tx) => {
-      // Step 1: mark the files in the user's plans, and blank the names on the
-      // rows that stay. A file deleted earlier keeps its own deletion time.
+      // Step 1: mark the files in the user's plans, and blank their names. A
+      // file deleted on its own earlier keeps its deletion time. Files of items
+      // deleted earlier no longer lead to the user; they are marked already.
       const ownedPlans = tx
         .select({ id: plans.id })
         .from(plans)

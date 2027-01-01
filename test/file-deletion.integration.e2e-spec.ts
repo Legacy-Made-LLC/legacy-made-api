@@ -16,7 +16,7 @@
 import { Logger } from '@nestjs/common';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
-import { eq, like, sql } from 'drizzle-orm';
+import { eq, like, or, sql } from 'drizzle-orm';
 import { Pool } from 'pg';
 import { ApiConfigService } from '../src/config/api-config.service';
 import { DbService } from '../src/db/db.service';
@@ -28,6 +28,7 @@ import {
   DELETED_FILE_HOLD_MS,
   DeletedFilesPurgeService,
 } from '../src/files/deleted-files-purge.service';
+import { MAX_FILE_SIZE_BYTES } from '../src/files/dto';
 import { FilesService } from '../src/files/files.service';
 import { MessagesService } from '../src/messages/messages.service';
 import { PlanAccessService } from '../src/plan-access/plan-access.service';
@@ -75,8 +76,12 @@ describeIfEnv('File deletion integration', () => {
   let currentUserId: string;
 
   const deleteObject = jest.fn();
+  const getObjectSize = jest.fn();
+  const createPresignedUploadUrl = jest.fn();
   const r2 = {
     deleteObject,
+    getObjectSize,
+    createPresignedUploadUrl,
     createPresignedDownloadUrl: () => Promise.resolve('https://example.com'),
   } as unknown as R2Service;
 
@@ -160,7 +165,12 @@ describeIfEnv('File deletion integration', () => {
 
   const deleteTestData = () =>
     asOwner(async (tx) => {
-      await tx.delete(files).where(like(files.storageKey, 'del_test_%'));
+      await tx.delete(files).where(
+        or(
+          like(files.storageKey, 'del_test_%'),
+          eq(files.filename, 'late.jpg'), // uploaded, so it has a real key
+        ),
+      );
       await tx.delete(users).where(like(users.id, 'del_test_%'));
       await tx
         .delete(accountDeletions)
@@ -304,6 +314,95 @@ describeIfEnv('File deletion integration', () => {
       ).resolves.toBeNull();
       expect(await usedMb()).toBe(2);
     });
+
+    it('marks a rejected upload with its children', async () => {
+      const userId = (currentUserId = 'del_test_rejected');
+      const { entryFileId } = await seed(userId);
+      await asOwner((tx) =>
+        tx
+          .update(files)
+          .set({ uploadStatus: 'pending' })
+          .where(eq(files.id, entryFileId)),
+      );
+      getObjectSize.mockResolvedValue(MAX_FILE_SIZE_BYTES + 1);
+
+      await expect(
+        filesService.completeUpload(entryFileId, {}),
+      ).rejects.toMatchObject({ status: 400 });
+
+      expect(await markedFilesOf(userId)).toEqual([
+        'child',
+        'entry',
+        'grandchild',
+      ]);
+      expect(deleteObject).toHaveBeenCalledWith(`${userId}/entry`);
+    });
+
+    it('does not complete an upload deleted in the meantime', async () => {
+      const userId = (currentUserId = 'del_test_overlap');
+      const { entryFileId } = await seed(userId);
+      await asOwner((tx) =>
+        tx
+          .update(files)
+          .set({ uploadStatus: 'pending' })
+          .where(eq(files.id, entryFileId)),
+      );
+      getObjectSize.mockImplementation(async () => {
+        await filesService.remove(entryFileId);
+        return 1;
+      });
+
+      await expect(
+        filesService.completeUpload(entryFileId, {}),
+      ).rejects.toMatchObject({ status: 404 });
+    });
+
+    it.each(['upload first', 'delete first'])(
+      'leaves no child in use when its upload overlaps the delete (%s)',
+      async (order) => {
+        const userId = (currentUserId = `del_test_${order.replace(' ', '_')}`);
+        const { entryId, entryFileId } = await seed(userId);
+        const upload = () =>
+          filesService.initiateUpload(
+            { type: 'entry', id: entryId },
+            {
+              filename: 'late.jpg',
+              mimeType: 'image/jpeg',
+              sizeBytes: 1,
+              role: 'thumbnail',
+              isEncrypted: false,
+              parentFileId: entryFileId,
+            },
+          );
+        const pause = () => new Promise((done) => setTimeout(done, 300));
+
+        if (order === 'upload first') {
+          // The child's row is inserted, not committed, while its URL is signed.
+          let removal: Promise<unknown> | undefined;
+          createPresignedUploadUrl.mockImplementation(async () => {
+            removal = filesService.remove(entryFileId);
+            await pause();
+            return 'https://example.com';
+          });
+          await upload();
+          await removal;
+        } else {
+          let started: Promise<unknown> | undefined;
+          await db.rls(async (tx) => {
+            await tx
+              .update(files)
+              .set({ deletedAt: new Date() })
+              .where(eq(files.id, entryFileId));
+            started = expect(upload()).rejects.toMatchObject({ status: 404 });
+            await pause();
+          });
+          await started;
+        }
+
+        const inUse = await filesService.findAllForEntry(entryId);
+        expect(inUse.map((file) => file.filename)).not.toContain('late.jpg');
+      },
+    );
 
     it('refuses to delete a parent whose files were not marked', async () => {
       await seed('del_test_unmarked');

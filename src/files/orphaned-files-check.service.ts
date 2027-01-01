@@ -17,9 +17,8 @@ const LIST_TIMEOUT_MS = 10 * 60 * 1000;
  * Reports stored files that no `files` row points to. It never deletes them.
  *
  * Normal deletions keep their row until the stored file is gone, so an orphan
- * means something went wrong: a failed clean-up of a rejected upload, rows
- * removed by hand, or a database that is missing data. A person has to find out
- * which before deleting anything.
+ * means something went wrong: rows removed by hand, or a database that is
+ * missing data. A person has to find out which before deleting anything.
  */
 @Injectable()
 export class OrphanedFilesCheckService {

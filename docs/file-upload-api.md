@@ -399,7 +399,8 @@ Authorization: Bearer <token>
 ### 9. Delete File
 
 Deletes a file and its child files. They disappear at once, also from share
-links and the storage quota.
+links and the storage quota. Download URLs handed out before keep working until
+they expire, within an hour.
 
 The stored file in R2 stays for 25 days. Deleting a file, or the account, entry,
 wish or message it belongs to, sets `deleted_at` on the file's row. A daily job

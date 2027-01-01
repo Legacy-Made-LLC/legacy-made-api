@@ -1203,7 +1203,9 @@ export const processedRevenuecatEvents = pgTable(
 /**
  * Account deletions - which accounts were deleted, and when.
  *
- * Written by UsersService.deleteUser. Holds no name or email. Only accessed via
+ * Nothing else shows that an account existed. This answers questions about
+ * deleted accounts, and lets later clean-up in other services start from a
+ * recorded deletion. Written by UsersService.deleteUser. No name or email. Only accessed via
  * bypassRls.
  */
 export const accountDeletions = pgTable(

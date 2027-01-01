@@ -1,3 +1,5 @@
+-- Waiting for a lock would hold up every query on these tables, so give up soon.
+SET LOCAL lock_timeout = '5s';--> statement-breakpoint
 CREATE TABLE "account_deletions" (
 	"user_id" text PRIMARY KEY NOT NULL,
 	"deleted_at" timestamp with time zone DEFAULT now() NOT NULL

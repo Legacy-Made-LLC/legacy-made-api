@@ -22,7 +22,7 @@ import {
   InitiateUploadDto,
   MAX_FILE_SIZE_BYTES,
 } from './dto';
-import { R2Service, STORAGE_KEY_PREFIXES } from './r2.service';
+import { R2Service, STORAGE_KEY_PREFIXES, toLoggableKey } from './r2.service';
 
 // Part size for multipart uploads (100MB)
 const PART_SIZE = 100 * 1024 * 1024;
@@ -104,7 +104,9 @@ export class FilesService {
             messageId: files.messageId,
           })
           .from(files)
-          .where(and(eq(files.id, dto.parentFileId), isNull(files.deletedAt)));
+          .where(and(eq(files.id, dto.parentFileId), isNull(files.deletedAt)))
+          // Waits for a delete of the parent file, which would miss this child.
+          .for('share');
 
         if (!parentFile) {
           throw new NotFoundException('Parent file not found');
@@ -236,7 +238,7 @@ export class FilesService {
    * - No object at the key: 400, the file stays pending.
    * - Larger than the 1 GiB file limit, or it doesn't fit the storage quota
    *   (the extra bytes, or the whole file once the upload's 24-hour
-   *   reservation has lapsed): the record and the object are deleted, then
+   *   reservation has lapsed): the file and its object are deleted, then
    *   400 / 403.
    * - Otherwise: the record is marked complete with the real size.
    *
@@ -293,9 +295,7 @@ export class FilesService {
         existingFile.createdAt,
       );
       if (sizeError) {
-        // Marking first also marks its child files, which outlive this row.
         await this.markDeletedInTx(tx, fileId);
-        await tx.delete(files).where(eq(files.id, fileId));
         rejection = { error: sizeError, storageKey: existingFile.storageKey };
         return null;
       }
@@ -308,21 +308,28 @@ export class FilesService {
           sizeBytes: actualSize,
           updatedAt: new Date(),
         })
-        .where(eq(files.id, fileId))
+        .where(and(eq(files.id, fileId), isNull(files.deletedAt)))
         .returning()) as File[];
+
+      // Deleted while the storage requests above were running.
+      if (!updated) {
+        throw new NotFoundException(`File with id ${fileId} not found`);
+      }
 
       return updated;
     });
 
     if (rejection) {
-      // The transaction has committed the record's deletion; drop the bytes.
+      // The record is marked as deleted, so the purge job will remove it. Drop
+      // the bytes now, as they may be over the quota; if that fails, the job
+      // deletes them too.
       const { error, storageKey } = rejection;
       try {
         await this.r2.deleteObject(storageKey);
       } catch (deleteError) {
         this.logger.error('Failed to delete rejected upload from storage', {
           fileId,
-          storageKey,
+          storageKey: toLoggableKey(storageKey),
           error:
             deleteError instanceof Error
               ? deleteError.message
@@ -737,6 +744,13 @@ export class FilesService {
     tx: DrizzleTransaction,
     id: string,
   ): Promise<void> {
+    // Wait for child uploads being started, so the update below sees them.
+    await tx
+      .select({ id: files.id })
+      .from(files)
+      .where(eq(files.id, id))
+      .for('update');
+
     await tx
       .update(files)
       .set({ deletedAt: sql`now()` })
