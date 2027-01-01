@@ -10,7 +10,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { requireClerkKeys, UsageError } from './helper/clerk.mjs';
+import { UsageError } from './helper/clerk.mjs';
 
 const USAGE = `Usage: npm run stack:hosted -- <command>
 
@@ -18,6 +18,9 @@ const USAGE = `Usage: npm run stack:hosted -- <command>
                Restores the saved one of that name, if there is one.
                  --hours <n>  delete it after this long, 1 to 24 (default: 8).
                               Run "up" again to extend it
+                 --variable <KEY=VALUE>  change one of its settings, for this
+                              stack only. Repeatable, and only as it is created
+                              or restored
   list         Show every hosted and saved stack
   run <name> <command>
                Run an "npm run stack" command there, e.g. run <name> token
@@ -33,7 +36,10 @@ const SETTINGS_FILE = fileURLToPath(new URL('.env', import.meta.url));
 const REMOTE_DIR = '/srv/api';
 const PORT = '4300';
 
-/** The settings a stack reads. They are copied to the sandbox's stack/.env. */
+/**
+ * The settings a stack reads. Each comes from the Railway project's shared
+ * variable of the same name, and is empty if there is none.
+ */
 const SETTINGS = [
   'CLERK_PUBLIC_KEY',
   'CLERK_SECRET_KEY',
@@ -118,13 +124,19 @@ function requireRunning(name) {
   return running;
 }
 
-async function create(name) {
+async function create(name, variables) {
   const saved = isSaved(name);
   log(saved ? 'Restoring the saved stack…' : 'Creating a sandbox…');
   const output = railway([
     ...['create', '--private-network', '--domain', `${name}:${PORT}`],
     // Short, because the timer is what keeps it.
-    ...['--idle-timeout-minutes', '10', '--variable', 'STACK_BIND=0.0.0.0'],
+    ...['--idle-timeout-minutes', '10'],
+    // For a repeated name, the last one wins.
+    ...[
+      'STACK_BIND=0.0.0.0',
+      ...SETTINGS.map((setting) => `${setting}=\${{shared.${setting}}}`),
+      ...variables,
+    ].flatMap((variable) => ['--variable', variable]),
     ...(saved ? ['--checkpoint', name] : []),
     '--json',
   ]);
@@ -181,32 +193,32 @@ function upload(id) {
     mkdir -p ${REMOTE_DIR}; cd ${REMOTE_DIR}
     cat > /tmp/checkout.tgz
     tar --list --quoting-style=literal --file=/tmp/checkout.tgz > /tmp/files
-    printf '%s\\n' stack/.env stack/.state.json >> /tmp/files
+    echo stack/.state.json >> /tmp/files
     find . -type f -printf '%P\\n' | { grep -vxFf /tmp/files || true; } |
       xargs --no-run-if-empty --delimiter='\\n' rm --
     find . -mindepth 1 -type d -empty -delete
     tar --extract --overwrite --file=/tmp/checkout.tgz`,
     { input: archive.stdout },
   );
-  const settings = SETTINGS.filter((name) => process.env[name]).map((name) => {
-    const value = process.env[name];
-    // Env files have no escapes, so use a quote that the value doesn't.
-    const quote = [`'`, '`', '"'].find((mark) => !value.includes(mark));
-    return `${name}=${quote}${value}${quote}\n`;
-  });
-  shell(id, `umask 077; cat > ${REMOTE_DIR}/stack/.env`, {
-    input: settings.join(''),
-  });
 }
 
-async function up(name, { hours }) {
+async function up(name, { hours, variable: variables }) {
   if (!(/^\d+$/.test(hours) && hours >= 1 && hours <= 24)) {
     throw new UsageError('--hours must be from 1 to 24');
   }
-  requireClerkKeys();
+  const running = findRunning(name);
+  if (running && variables.length) {
+    throw new UsageError(
+      `${name} is already running, so its settings can't change. "save" it, then run this again`,
+    );
+  }
 
-  const { id, url } = findRunning(name) ?? (await create(name));
+  const { id, url } = running ?? (await create(name, variables));
   setTimer(id, hours);
+  const end = new Date(Date.now() + hours * 3_600_000).toLocaleString();
+  log(
+    `${name} costs money every minute until ${end}. Delete it as soon as you finish: npm run stack:hosted -- down ${name}`,
+  );
   log('Copying this checkout…');
   upload(id);
   stack(id, ['up', '--port', PORT, '--public-url', url], { stdout: 'inherit' });
@@ -276,7 +288,10 @@ async function main() {
     parsed = parseArgs({
       args: command === 'run' ? rest.slice(0, 1) : rest,
       allowPositionals: true,
-      options: { hours: { type: 'string', default: '8' } },
+      options: {
+        hours: { type: 'string', default: '8' },
+        variable: { type: 'string', multiple: true, default: [] },
+      },
     });
   } catch (error) {
     throw new UsageError(`${error.message}\n\n${USAGE}`);
