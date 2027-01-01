@@ -139,10 +139,11 @@ export class PlanPurgeService {
    *
    * Three steps, with no transaction open during the second:
    * 1. Short transaction: lock the plan row for a moment, check the plan is
-   *    past its window and read the keys of its stored objects. A plan whose
-   *    row is held (by a restore, or another instance) is skipped.
+   *    past its window and read its files. A plan whose row is held (by a
+   *    restore, or another instance) is skipped.
    * 2. No transaction: delete the stored objects.
-   * 3. Short transaction: claim the plan row, then remove it.
+   * 3. Short transaction: claim the plan row, then remove its file rows and
+   *    the plan.
    *
    * Why the objects may go before the rows: a plan that step 1 found past
    * its window can never be live again.
@@ -150,8 +151,14 @@ export class PlanPurgeService {
    * - Restore locks the plan row, then checks the window. Step 1 takes the
    *   same lock, so a restore either holds the row (step 1 skips the plan)
    *   or gets it after step 1 and is refused.
-   * - Nothing can add a file to a deleted plan, so the keys read in step 1
-   *   are all of them.
+   * - Nothing can add a file to a deleted plan, so the files read in step 1
+   *   are all of them. If one were missed, `files_parent_or_deleted_check`
+   *   would refuse step 3, and the next run would include it.
+   *
+   * The files don't wait for DeletedFilesPurgeService: the plan's recovery
+   * window is longer than that job's hold (`DELETED_FILE_HOLD_MS`). Deleting a
+   * plan must not set `files.deletedAt`, or the job would delete the files of a
+   * plan that can still be restored.
    *
    * What a failure leaves:
    * - Storage fails: every row stays, and the next run tries again. Objects
@@ -168,7 +175,7 @@ export class PlanPurgeService {
   async purgePlan(planId: string): Promise<'purged' | 'skipped'> {
     // Step 1: is the plan due, and which objects does it have? The window
     // check here, not the caller's list, decides whether anything is deleted.
-    const storageKeys = await this.db.bypassRls(async (tx) => {
+    const planFiles = await this.db.bypassRls(async (tx) => {
       // The row lock is what makes this safe against a restore that began
       // inside the window and hasn't committed: that restore holds the row,
       // so the plan is skipped here. A restore that comes later gets the row
@@ -178,19 +185,28 @@ export class PlanPurgeService {
         .from(plans)
         .where(and(eq(plans.id, planId), planRecoveryWindowEnded()))
         .for('update', { skipLocked: true });
-      return duePlan ? this.findStorageKeysInTx(tx, planId) : null;
+      return duePlan ? this.findFilesInTx(tx, planId) : null;
     });
-    if (storageKeys === null) {
+    if (planFiles === null) {
       return 'skipped';
     }
 
     // Step 2: stored objects, with no transaction open. They go first: the
     // rows that name them go with the plan, and after that nothing could
     // find the objects again.
-    await this.deleteStoredObjects(planId, storageKeys);
+    await this.deleteStoredObjects(
+      planId,
+      planFiles.map((file) => file.storageKey),
+    );
 
     // Step 3: the rows.
-    return this.db.bypassRls((tx) => this.removeClaimedPlanInTx(tx, planId));
+    return this.db.bypassRls((tx) =>
+      this.removeClaimedPlanInTx(
+        tx,
+        planId,
+        planFiles.map((file) => file.id),
+      ),
+    );
   }
 
   /**
@@ -198,16 +214,18 @@ export class PlanPurgeService {
    *
    * @param tx - a short transaction with RLS bypassed
    * @param planId - the plan to remove
+   * @param fileIds - its file rows, whose stored objects are already deleted
    * @returns 'purged', or 'skipped' when the plan's or its owner's row is
    *   held, or the plan is already gone
    */
   private async removeClaimedPlanInTx(
     tx: DrizzleTransaction,
     planId: string,
+    fileIds: string[],
   ): Promise<'purged' | 'skipped'> {
     // Step 1: lock the owner's row before the plan's.
-    // - Deleting an account locks the user row first, then the plan row
-    //   through the cascade.
+    // - Deleting an account locks the user row first, then the file rows, then
+    //   the plan row through the cascade.
     // - Step 3 may update the user row. With the plan row taken first, the
     //   two could wait on each other, and Postgres would end one of them.
     // - Never waited for (`SKIP LOCKED`): a held user row must not stall the
@@ -272,25 +290,33 @@ export class PlanPurgeService {
       });
     }
 
-    // Step 5: the plan row. Foreign keys cascade to its entries, wishes,
-    // messages, progress, trusted contacts, activity log and key copies,
-    // and from entries, wishes and messages to their file rows.
+    // Step 5: the file rows. They don't go with their entry, wish or message,
+    // and `files_parent_or_deleted_check` refuses the plan's delete while one
+    // is left unmarked.
+    if (fileIds.length > 0) {
+      await tx.delete(files).where(inArray(files.id, fileIds));
+    }
+
+    // Step 6: the plan row. Foreign keys cascade to its entries, wishes,
+    // messages, progress, trusted contacts, activity log and key copies.
     await tx.delete(plans).where(eq(plans.id, planId));
 
     return 'purged';
   }
 
   /**
-   * The storage keys of every file in a plan, whatever its upload status.
+   * Every file in a plan, whatever its upload status. Files deleted on their
+   * own are included while their entry, wish or message exists; the others are
+   * left to DeletedFilesPurgeService.
    *
    * @param tx - a short transaction with RLS bypassed
    * @param planId - the plan being purged
-   * @returns one key per file row, children (such as thumbnails) included
+   * @returns one item per file row, children (such as thumbnails) included
    */
-  private async findStorageKeysInTx(
+  private async findFilesInTx(
     tx: DrizzleTransaction,
     planId: string,
-  ): Promise<string[]> {
+  ): Promise<{ id: string; storageKey: string }[]> {
     // Step 1: files attached to the plan's entries, wishes and messages.
     const attachedFiles = await tx
       .select({ id: files.id, storageKey: files.storageKey })
@@ -308,11 +334,9 @@ export class PlanPurgeService {
 
     // Step 2: their child files, level by level. A child normally hangs off
     // the same entry, wish or message as its parent and is already in the
-    // list, but the file rows cascade by parent too, so follow that link.
-    const storageKeyByFileId = new Map(
-      attachedFiles.map((file) => [file.id, file.storageKey]),
-    );
-    let parentIds = [...storageKeyByFileId.keys()];
+    // list, but follow the parent link too, so none is left behind.
+    const filesById = new Map(attachedFiles.map((file) => [file.id, file]));
+    let parentIds = [...filesById.keys()];
     while (parentIds.length > 0) {
       const childFiles = await tx
         .select({ id: files.id, storageKey: files.storageKey })
@@ -320,14 +344,14 @@ export class PlanPurgeService {
         .where(inArray(files.parentFileId, parentIds));
       parentIds = [];
       for (const child of childFiles) {
-        if (!storageKeyByFileId.has(child.id)) {
-          storageKeyByFileId.set(child.id, child.storageKey);
+        if (!filesById.has(child.id)) {
+          filesById.set(child.id, child);
           parentIds.push(child.id);
         }
       }
     }
 
-    return [...storageKeyByFileId.values()];
+    return [...filesById.values()];
   }
 
   /**

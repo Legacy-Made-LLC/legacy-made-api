@@ -333,7 +333,8 @@ describe('PlanPurgeService', () => {
       expect(writesBeforeStorage).toEqual([0]);
       expect(mockTx.update).toHaveBeenCalledTimes(1);
       expect(mockTx.insert).toHaveBeenCalledTimes(1);
-      expect(mockTx.delete).toHaveBeenCalledTimes(1);
+      // The file rows and the plan row.
+      expect(mockTx.delete).toHaveBeenCalledTimes(2);
     });
 
     it('claims the row after storage, with a lock that skips locked rows and the window checked again', async () => {
@@ -438,7 +439,7 @@ describe('PlanPurgeService', () => {
       expect(STORAGE_DELETE_TIMEOUT_MS).toBeGreaterThan(0);
     });
 
-    it('deletes the stored objects of every file, children included, before the plan row', async () => {
+    it('deletes the stored objects of every file, children included, then the file rows, then the plan row', async () => {
       queuePurgeSelects({
         attachedFiles: [
           { id: 'file-1', storageKey: 'entries/entry-1/file-1' },
@@ -460,7 +461,16 @@ describe('PlanPurgeService', () => {
         'wishes/wish-1/file-2',
         'entries/entry-1/thumb-1',
       ]);
-      expect(mockTx.deleteWhere).toHaveBeenCalledTimes(1);
+      const rowDeletes = mockTx.deleteWhere.mock.calls.map(([condition]) =>
+        dialect.sqlToQuery(condition as SQL),
+      );
+      expect(rowDeletes).toMatchObject([
+        {
+          sql: '"files"."id" in ($1, $2, $3)',
+          params: ['file-1', 'file-2', 'thumb-1'],
+        },
+        { sql: '"plans"."id" = $1', params: [PLAN_ID] },
+      ]);
       const lastObjectDeleted = Math.max(
         ...mockR2.deleteObject.mock.invocationCallOrder,
       );

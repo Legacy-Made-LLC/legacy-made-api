@@ -28,7 +28,7 @@ import {
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { randomUUID } from 'node:crypto';
-import { and, eq, inArray, like, sql } from 'drizzle-orm';
+import { and, eq, inArray, like, or, SQL, sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import type { ClsService } from 'nestjs-cls';
@@ -44,6 +44,7 @@ import { KmsService } from '../src/encryption/kms.service';
 import { EntitlementException } from '../src/entitlements/entitlements.exception';
 import { EntitlementsService } from '../src/entitlements/entitlements.service';
 import { EntriesService } from '../src/entries/entries.service';
+import { DeletedFilesPurgeService } from '../src/files/deleted-files-purge.service';
 import { FilesService } from '../src/files/files.service';
 import { R2Service } from '../src/files/r2.service';
 import { ApiClsService } from '../src/lib/api-cls.service';
@@ -69,6 +70,7 @@ import {
 import { PlansService } from '../src/plans/plans.service';
 import { PushNotificationsService } from '../src/push-notifications/push-notifications.service';
 import {
+  accountDeletions,
   encryptedDeks,
   entries,
   files,
@@ -88,6 +90,7 @@ import { SharedPlansService } from '../src/shared-plans/shared-plans.service';
 import { createTrustedContactSchema } from '../src/trusted-contacts/dto/create-trusted-contact.dto';
 import { InvitationTokenService } from '../src/trusted-contacts/invitation-token.service';
 import { TrustedContactsService } from '../src/trusted-contacts/trusted-contacts.service';
+import { UsersService } from '../src/users/users.service';
 import { WishesService } from '../src/wishes/wishes.service';
 
 // EmailService imports React Email templates (.tsx), which this Jest config
@@ -218,6 +221,8 @@ describeIfEnv('Plan deletion integration', () => {
   let plansService: PlansService;
   let purge: PlanPurgeService;
   let filesService: FilesService;
+  let filesPurge: DeletedFilesPurgeService;
+  let usersService: UsersService;
   let entriesService: EntriesService;
   let wishesService: WishesService;
   let messagesService: MessagesService;
@@ -312,8 +317,35 @@ describeIfEnv('Plan deletion integration', () => {
     clsStore.userId = userId;
   };
 
+  /** Delete the file rows of these plans, which a plan's delete needs gone. */
+  const deleteFileRows = async (tx: typeof owner, whichPlans: SQL) => {
+    const testPlans = tx.select({ id: plans.id }).from(plans).where(whichPlans);
+    const testItems = (
+      table: typeof entries | typeof wishes | typeof messages,
+    ) =>
+      tx
+        .select({ id: table.id })
+        .from(table)
+        .where(inArray(table.planId, testPlans));
+    await tx
+      .delete(files)
+      .where(
+        or(
+          inArray(files.entryId, testItems(entries)),
+          inArray(files.wishId, testItems(wishes)),
+          inArray(files.messageId, testItems(messages)),
+        ),
+      );
+  };
+
   const deleteTestUsers = () =>
-    asOwner((tx) => tx.delete(users).where(like(users.id, `${USER_PREFIX}%`)));
+    asOwner(async (tx) => {
+      await deleteFileRows(tx, like(plans.userId, `${USER_PREFIX}%`));
+      await tx.delete(users).where(like(users.id, `${USER_PREFIX}%`));
+      await tx
+        .delete(accountDeletions)
+        .where(like(accountDeletions.userId, `${USER_PREFIX}%`));
+    });
 
   /**
    * Seed a user and subscription, with no plan.
@@ -817,6 +849,8 @@ describeIfEnv('Plan deletion integration', () => {
     plansService = new PlansService(db, apiCls, entitlements, emailService);
     purge = new PlanPurgeService(db, r2, config);
     filesService = new FilesService(db, config, r2, entitlements, planAccess);
+    filesPurge = new DeletedFilesPurgeService(db, r2);
+    usersService = new UsersService(db, config, emailService);
     entriesService = new EntriesService(
       db,
       entitlements,
@@ -898,7 +932,7 @@ describeIfEnv('Plan deletion integration', () => {
   });
 
   // ---------------------------------------------------------------------------
-  // Migration 0023
+  // Migration 0024
   // ---------------------------------------------------------------------------
 
   describe('the schema', () => {
@@ -913,9 +947,10 @@ describeIfEnv('Plan deletion integration', () => {
       expect(definition).toContain('deleted_at IS NULL');
     });
 
-    it('removes everything that points at a plan when the plan row goes', async () => {
+    it('removes everything that points at a plan when the plan row goes, except file rows', async () => {
       // Every foreign key that references plans, entries, wishes, messages
-      // or files, and what it does on delete ('c' is CASCADE).
+      // or files, and what it does on delete: 'c' is CASCADE, 'n' SET NULL.
+      // The purge job removes the file rows itself.
       const result = await owner.execute<{
         fromTable: string;
         toTable: string;
@@ -936,10 +971,10 @@ describeIfEnv('Plan deletion integration', () => {
       expect(references).toEqual([
         'encrypted_deks -> plans: c',
         'entries -> plans: c',
-        'files -> entries: c',
-        'files -> files: c',
-        'files -> messages: c',
-        'files -> wishes: c',
+        'files -> entries: n',
+        'files -> files: n',
+        'files -> messages: n',
+        'files -> wishes: n',
         'messages -> plans: c',
         'plan_activity_log -> plans: c',
         'progress -> plans: c',
@@ -2894,6 +2929,59 @@ describeIfEnv('Plan deletion integration', () => {
   // The purge job
   // ---------------------------------------------------------------------------
 
+  describe('the job that deletes files after their hold', () => {
+    it('leaves the files of a plan that can still be restored', async () => {
+      const ownerId = await seedUser('owner');
+      const contactId = await seedUser('contact');
+      const contents = await fillPlan(await seedPlan(ownerId), ownerId, {
+        contactId,
+      });
+      actAs(ownerId);
+      await plansService.remove(contents.planId);
+
+      // The hold on deleted files is shorter than the plan's window. Run the
+      // job as of the window's last minute.
+      await filesPurge.purge(new Date(Date.now() + WINDOW_MS - 60 * 1000));
+
+      expect(storage.deleteCalls).toEqual([]);
+      await plansService.restore(contents.planId);
+      expect(await census(contents)).toEqual(FULL_PLAN);
+      await expect(
+        filesService.getDownloadUrl(contents.fileIds[0]),
+      ).resolves.toMatchObject({ expiresIn: 3600 });
+    });
+
+    it('removes the files of every plan when the account is deleted, deleted plans included', async () => {
+      const ownerId = await seedUser('owner');
+      const livePlan = await fillPlan(await seedPlan(ownerId), ownerId);
+      const deletedPlan = await fillPlan(await seedPlan(ownerId), ownerId);
+      actAs(ownerId);
+      await plansService.remove(deletedPlan.planId);
+
+      await usersService.deleteUser(ownerId);
+
+      const fileIds = [...livePlan.fileIds, ...deletedPlan.fileIds];
+      const rows = await asOwner((tx) =>
+        tx
+          .select({ filename: files.filename, deletedAt: files.deletedAt })
+          .from(files)
+          .where(inArray(files.id, fileIds)),
+      );
+      expect(rows).toEqual(
+        fileIds.map(() => ({
+          filename: '',
+          deletedAt: expect.any(Date) as Date,
+        })),
+      );
+
+      await filesPurge.purge(new Date(Date.now() + WINDOW_MS));
+      expect(await census(livePlan)).toEqual(NOTHING_LEFT);
+      expect(await census(deletedPlan)).toEqual(NOTHING_LEFT);
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+
   describe('the purge job', () => {
     it('removes a plan past its window: every row and every stored object', async () => {
       const ownerId = await seedUser('owner');
@@ -2910,6 +2998,30 @@ describeIfEnv('Plan deletion integration', () => {
       expect([...storage.deleteCalls].sort()).toEqual(
         [...contents.storageKeys].sort(),
       );
+    });
+
+    it('removes files that were deleted before the plan was, too', async () => {
+      const ownerId = await seedUser('owner');
+      const contents = await fillPlan(await seedPlan(ownerId), ownerId);
+      // One file deleted on its own, and all files of a deleted wish.
+      actAs(ownerId);
+      await filesService.remove(contents.fileIds[0]);
+      const [wish] = await asOwner((tx) =>
+        tx
+          .select({ id: wishes.id })
+          .from(wishes)
+          .where(eq(wishes.planId, contents.planId)),
+      );
+      await wishesService.remove(wish.id, contents.planId);
+      await deleteAndExpire(ownerId, contents.planId);
+
+      await expect(purge.purgePlan(contents.planId)).resolves.toBe('purged');
+
+      // The wish's file no longer leads to the plan. It is the file job's.
+      const wishKey = `wishes/${wish.id}/wish.pdf`;
+      expect([...storage.objects]).toEqual([wishKey]);
+      await filesPurge.purge(new Date(Date.now() + WINDOW_MS));
+      expect(await census(contents)).toEqual(NOTHING_LEFT);
     });
 
     it('removes nothing else: live plans, plans still in their window, other accounts', async () => {
@@ -3323,18 +3435,22 @@ describeIfEnv('Plan deletion integration', () => {
             throw new Error(`The purge ended before its claim: ${outcome}`);
           }),
         ]);
-        // What the Clerk webhook runs when the account is deleted
-        // (UsersService.deleteUser). It cascades to the plan.
-        const deletingUser = asOwner((tx) =>
-          tx.delete(users).where(eq(users.id, ownerId)).returning(),
-        );
-        await waitForLockWait('delete from "users"');
+        // What the Clerk webhook runs when the account is deleted.
+        const deletingUser = usersService.deleteUser(ownerId);
+        // Whichever statement meets the purge's lock on the user row.
+        await waitForLockWait('%"users"');
         letPurgeGoOn();
 
-        // With the plan row locked before the user row, Postgres found a
-        // deadlock here and ended one of the two.
-        await expect(purging).resolves.toBe('purged');
-        await expect(deletingUser).resolves.toHaveLength(1);
+        // If either of the two locked the plan or its file rows before the
+        // user row, Postgres would find a deadlock here and end one of them.
+        const outcomes = await Promise.allSettled([purging, deletingUser]);
+        expect(outcomes).toEqual([
+          { status: 'fulfilled', value: 'purged' },
+          {
+            status: 'fulfilled',
+            value: expect.objectContaining({ id: ownerId }) as unknown,
+          },
+        ]);
       } finally {
         letPurgeGoOn();
         oldestPlanRead.mockRestore();
@@ -3735,6 +3851,7 @@ describeIfEnv('Plan deletion integration', () => {
           markRemoved = resolve;
         });
         const removing = asOwner(async (tx) => {
+          await deleteFileRows(tx, eq(plans.id, planId));
           await tx.delete(plans).where(eq(plans.id, planId));
           markRemoved();
           await mayCommit;

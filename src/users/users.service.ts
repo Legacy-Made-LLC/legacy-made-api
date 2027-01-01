@@ -126,7 +126,17 @@ export class UsersService {
    */
   async deleteUser(id: string) {
     return this.db.bypassRls(async (tx) => {
-      // Step 1: mark the files in the user's plans, and blank their names. A
+      // Step 1: lock the user row before the file rows, the order
+      // PlanPurgeService takes them in, so the two can't wait on each other.
+      // NO KEY UPDATE: an item being deleted right now still needs to
+      // reference this user in the activity log.
+      await tx
+        .select({ id: users.id })
+        .from(users)
+        .where(eq(users.id, id))
+        .for('no key update');
+
+      // Step 2: mark the files in the user's plans, and blank their names. A
       // file deleted on its own earlier keeps its deletion time. Files of items
       // deleted earlier no longer lead to the user; they are marked already.
       const ownedPlans = tx
@@ -155,7 +165,7 @@ export class UsersService {
           ),
         );
 
-      // Step 2: delete the user, and record it unless it was already gone.
+      // Step 3: delete the user, and record it unless it was already gone.
       const [deleted] = await tx
         .delete(users)
         .where(eq(users.id, id))
