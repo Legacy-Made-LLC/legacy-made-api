@@ -52,6 +52,28 @@ npm run stack -- up --port 4300 --public-url https://my-stack.example.com
 
 Anyone who can open that address can also read the stack's email at `/_dev/emails` and, with a little effort, its files. Keep it to made-up data.
 
+## Host it, for a phone or another person
+
+`npm run stack:hosted` runs a stack in a [Railway sandbox](https://docs.railway.com/sandboxes), a virtual machine with its own public address. It needs the [Railway CLI](https://docs.railway.com/cli) (`npm install -g @railway/cli`) and `STACK_RAILWAY_TOKEN`, but not Docker.
+
+```bash
+npm run stack:hosted -- up alex-tiers          # Start it from this checkout; prints the address
+npm run stack:hosted -- up alex-tiers          # Again: send it your changes, and restart its 8 hours
+npm run stack:hosted -- run alex-tiers token   # Any `npm run stack` command, run there
+npm run stack:hosted -- list                   # Everyone's stacks
+npm run stack:hosted -- save alex-tiers        # Stop paying for it, but keep its data
+npm run stack:hosted -- down alex-tiers        # Delete it, and what was saved
+```
+
+- **Name it `<owner>-<purpose>`**, so that others can see whose it is. Leave other people's stacks alone.
+- **It is deleted, with its data, soon after its time runs out**: 8 hours, or `--hours` up to 24. Being used from a phone doesn't extend it. Run `up` again, or `save` it first.
+- **It costs about $0.12 an hour** while it exists. `save` or `down` it when you finish.
+- **A restored stack has a new address**, so point the app at it again.
+- The first start takes about 6 minutes, and a restored one about 1.
+- Everyone with the token can read every hosted stack, and anyone with an address can read that stack's email. Use made-up data only.
+
+To let someone else's agent host stacks, set these in its environment: `STACK_RAILWAY_TOKEN`, `CLERK_PUBLIC_KEY` and `CLERK_SECRET_KEY`, plus `REVENUECAT_REST_API_KEY` to check purchases. They reach development services only. Don't add the person to the production Railway project for this.
+
 ## What stands in for what
 
 | Service            | In the stack                                                                                                             |

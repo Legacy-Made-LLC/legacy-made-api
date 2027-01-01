@@ -11,7 +11,7 @@ services:
     # Same port inside and out: the API shares this network, so the public URL
     # also works from inside it when that is http://localhost:<port>.
     ports:
-      - '127.0.0.1:${STACK_PORT}:${STACK_PORT}'
+      - '${STACK_BIND:-127.0.0.1}:${STACK_PORT}:${STACK_PORT}'
     # Also applies to the API. Loops has no test mode, so keep test users out.
     extra_hosts:
       - 'app.loops.so:127.0.0.1'

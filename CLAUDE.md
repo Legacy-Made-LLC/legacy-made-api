@@ -44,6 +44,7 @@ npm run stack -- down    # Remove it and its data
 - Use made-up data and `+clerk_test` addresses only (code `424242`). The Clerk development instance also holds real people's accounts.
 - Emails, including invitation links, are at `<url>/_dev/emails`. Nothing is sent, unless `STACK_RESEND_API_KEY` is set.
 - Never give a stack a production key.
+- For a stack that a phone or another person can reach, use `npm run stack:hosted -- up <owner>-<purpose>`. It costs money while it exists, so `save` or `down` it before you finish.
 
 ## Deploy (Railway)
 
