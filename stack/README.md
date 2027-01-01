@@ -58,7 +58,7 @@ Anyone who can open that address can also read the stack's email at `/_dev/email
 >
 > - Host one only when something outside this machine must reach it. Otherwise use `npm run stack`.
 > - Keep one per task. Run `list` first, and reuse yours.
-> - Set `--hours` to what the task needs. Don't extend a stack just in case.
+> - Set `--hours` to what the task needs, each time you run `up`. Don't extend a stack just in case.
 > - Run `down` as soon as you finish, also when the task failed or was dropped. `save` it only if someone needs its data again.
 > - Before you end your work, run `list` and check that none of yours are left. If you leave one up for someone, tell them its name and when it ends.
 
@@ -75,13 +75,13 @@ npm run stack:hosted -- down alex-tiers        # Delete it, and what was saved
 
 - **Name it `<owner>-<purpose>`**, so that others can see whose it is. Leave other people's stacks alone.
 - **It is deleted, with its data, soon after its time runs out**: 8 hours, or `--hours` up to 24. Being used from a phone doesn't extend it. Run `up` again, or `save` it first.
-- **Its settings are the project's [shared variables](https://docs.railway.com/variables#shared-variables)**, read when it is created or restored. To change one for a single stack, pass `up` a `--variable KEY=VALUE`, each time it is created or restored.
+- **Its settings are the project's [shared variables](https://docs.railway.com/variables#shared-variables)**, read when it is created or restored. To change one for a single stack, set your own value in `stack/.env` or the environment and name it each time the stack is created or restored, e.g. `up alex-tiers --variable REVENUECAT_REST_API_KEY`.
 - **A restored stack has a new address**, so point the app at it again.
 - The first start takes about 6 minutes, and a restored one about 1.
 - `up` sends every file that git doesn't ignore, committed or not. Keep secrets in ignored files.
 - **Use made-up data only.** Anyone with the address can read that stack's email, and read, change or delete its files. Everyone with the token controls every hosted stack, including the keys saved in it.
 
-To let someone else's agent host stacks, give it a `STACK_RAILWAY_TOKEN` of its own, a project token for the `development` environment, so that you can revoke it alone. It needs no other key. The token can't reach production, but it can read the shared variables, and the Clerk secret key there can read the real people's accounts in the development instance. So give one only to people you would trust with that. Don't add anyone to the production Railway project for this.
+To let someone else's agent host stacks, give it a `STACK_RAILWAY_TOKEN` of its own, a project token for the `development` environment, so that you can revoke it alone. It needs no other key. The token can't reach production, but it can read and change the shared variables, so replace those keys too when you revoke one. The Clerk secret key there can read the real people's accounts in the development instance. So give one only to people you would trust with that. Don't add anyone to the production Railway project for this.
 
 ## What stands in for what
 

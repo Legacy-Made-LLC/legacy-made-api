@@ -10,7 +10,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { UsageError } from './helper/clerk.mjs';
+import { requireDevKey, UsageError } from './helper/clerk.mjs';
 
 const USAGE = `Usage: npm run stack:hosted -- <command>
 
@@ -18,9 +18,9 @@ const USAGE = `Usage: npm run stack:hosted -- <command>
                Restores the saved one of that name, if there is one.
                  --hours <n>  delete it after this long, 1 to 24 (default: 8).
                               Run "up" again to extend it
-                 --variable <KEY=VALUE>  change one of its settings, for this
-                              stack only. Repeatable, and only as it is created
-                              or restored
+                 --variable <name>  use your own value of this setting, from
+                              stack/.env or the environment, in this stack only.
+                              Repeatable, and only as it is created or restored
   list         Show every hosted and saved stack
   run <name> <command>
                Run an "npm run stack" command there, e.g. run <name> token
@@ -124,19 +124,18 @@ function requireRunning(name) {
   return running;
 }
 
-async function create(name, variables) {
+async function create(name, overrides) {
   const saved = isSaved(name);
   log(saved ? 'Restoring the saved stack…' : 'Creating a sandbox…');
   const output = railway([
     ...['create', '--private-network', '--domain', `${name}:${PORT}`],
     // Short, because the timer is what keeps it.
     ...['--idle-timeout-minutes', '10'],
-    // For a repeated name, the last one wins.
-    ...[
-      'STACK_BIND=0.0.0.0',
-      ...SETTINGS.map((setting) => `${setting}=\${{shared.${setting}}}`),
-      ...variables,
-    ].flatMap((variable) => ['--variable', variable]),
+    ...['--variable', 'STACK_BIND=0.0.0.0'],
+    ...SETTINGS.flatMap((setting) => [
+      '--variable',
+      `${setting}=${overrides.includes(setting) ? process.env[setting] : `\${{shared.${setting}}}`}`,
+    ]),
     ...(saved ? ['--checkpoint', name] : []),
     '--json',
   ]);
@@ -202,18 +201,26 @@ function upload(id) {
   );
 }
 
-async function up(name, { hours, variable: variables }) {
+async function up(name, { hours, variable: overrides }) {
   if (!(/^\d+$/.test(hours) && hours >= 1 && hours <= 24)) {
     throw new UsageError('--hours must be from 1 to 24');
   }
-  const running = findRunning(name);
-  if (running && variables.length) {
+  if (!overrides.every((key) => SETTINGS.includes(key) && process.env[key])) {
     throw new UsageError(
-      `${name} is already running, so its settings can't change. "save" it, then run this again`,
+      `--variable takes the name of a setting that you have set: ${SETTINGS.join(', ')}`,
+    );
+  }
+  if (overrides.includes('CLERK_SECRET_KEY')) {
+    requireDevKey(process.env.CLERK_SECRET_KEY);
+  }
+  const running = findRunning(name);
+  if (running && overrides.length) {
+    throw new UsageError(
+      `${name} is already running, so its settings can't change. Leave out --variable to send your changes, or "save" it and run this again`,
     );
   }
 
-  const { id, url } = running ?? (await create(name, variables));
+  const { id, url } = running ?? (await create(name, overrides));
   setTimer(id, hours);
   const end = new Date(Date.now() + hours * 3_600_000).toLocaleString();
   log(
@@ -221,7 +228,18 @@ async function up(name, { hours, variable: variables }) {
   );
   log('Copying this checkout…');
   upload(id);
-  stack(id, ['up', '--port', PORT, '--public-url', url], { stdout: 'inherit' });
+  try {
+    stack(id, ['up', '--port', PORT, '--public-url', url], {
+      stdout: 'inherit',
+    });
+  } catch (error) {
+    // Refused settings can't be changed in place, so don't pay to keep them.
+    if (!running && error.exitCode === 2) {
+      railway(['destroy', id]);
+      log(`Deleted it. Check the Railway project's shared variables`);
+    }
+    throw error;
+  }
 }
 
 function save(name) {
