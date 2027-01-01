@@ -1,5 +1,5 @@
 import { Injectable } from '@nestjs/common';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import { DbService } from '../db/db.service';
 import { ApiClsService } from '../lib/api-cls.service';
 import { AccessLevel, PlanAccessRole } from '../lib/types/cls';
@@ -133,7 +133,7 @@ export class PlanAccessService {
             .leftJoin(entries, eq(files.entryId, entries.id))
             .leftJoin(wishes, eq(files.wishId, wishes.id))
             .leftJoin(messages, eq(files.messageId, messages.id))
-            .where(eq(files.id, ref.id));
+            .where(and(eq(files.id, ref.id), isNull(files.deletedAt)));
           if (!row) return null;
           return row.entryPlanId ?? row.wishPlanId ?? row.messagePlanId ?? null;
         }

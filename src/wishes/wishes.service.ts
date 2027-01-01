@@ -197,6 +197,10 @@ export class WishesService {
   async remove(id: string, planId: string) {
     return this.db.rls(async (tx) => {
       const existing = await this.findOneInTx(tx, id, planId);
+      await this.filesService.markParentFilesDeletedInTx(tx, {
+        type: 'wish',
+        id,
+      });
       await tx.delete(wishes).where(eq(wishes.id, id));
       await this.activityLog.log(tx, {
         planId: existing.planId,
