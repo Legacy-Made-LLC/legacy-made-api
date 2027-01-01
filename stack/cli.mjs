@@ -77,8 +77,8 @@ function readSettings({ requireKeys = true } = {}) {
     RESEND_API_KEY: env.STACK_RESEND_API_KEY ?? '',
     RESEND_FROM_EMAIL: env.STACK_RESEND_FROM_EMAIL || 'stack@example.com',
     RESEND_ALLOWED_RECIPIENTS: env.STACK_RESEND_ALLOWED_RECIPIENTS ?? '',
-    REVENUECAT_REST_API_KEY: env.STACK_REVENUECAT_REST_API_KEY || 'unused',
-    REVENUECAT_API_BASE_URL: env.STACK_REVENUECAT_REST_API_KEY
+    REVENUECAT_REST_API_KEY: env.REVENUECAT_REST_API_KEY || 'unused',
+    REVENUECAT_API_BASE_URL: env.REVENUECAT_REST_API_KEY
       ? 'https://api.revenuecat.com/v1'
       : 'http://helper:4001/revenuecat',
   };

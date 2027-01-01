@@ -6,7 +6,7 @@ Needs Docker with Compose, Node 22 or newer, and about 2 GB of memory. It doesn'
 
 ## Use it
 
-1. Copy `stack/.env.example` to `stack/.env` and add the Clerk **development** keys.
+1. Copy `stack/.env.example` to `stack/.env` and add the Clerk **development** keys. Or set them as environment variables, for example with `infisical run --env=dev -- npm run stack -- up`.
 2. Start it:
 
    ```bash
@@ -41,7 +41,7 @@ Set these for a development build of the app, then sign in as `stack-agent+clerk
 
 ```
 EXPO_PUBLIC_API_URL_DEV=<url>
-EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY_DEV=<CLERK_PUBLIC_KEY from stack/.env>
+EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY_DEV=<the stack's CLERK_PUBLIC_KEY>
 ```
 
 A phone or a simulator on another machine can't open `localhost`. Point an HTTPS proxy or tunnel at the port, and tell the stack its address, because upload links contain it:
@@ -62,7 +62,7 @@ Anyone who can open that address can also read the stack's email at `/_dev/email
 | Clerk              | The real development instance, test users only: any `+clerk_test` address, code `424242`                                 |
 | Clerk webhooks     | The helper polls for test users and sends the API the same signed webhooks                                               |
 | Resend             | The helper keeps every email. List them at `<url>/_dev/emails?to=<address>`, with their links                            |
-| RevenueCat         | Unavailable: a purchase sync returns 502 and the seeded tier stays. Change it with `seed --tier`                         |
+| RevenueCat         | Unavailable without a key: a purchase sync returns 502 and the seeded tier stays. Change it with `seed --tier`           |
 | Loops              | Blocked. "Failed to update Loops" in the logs is expected                                                                |
 | Push notifications | Blocked by the API outside production                                                                                    |
 
@@ -72,10 +72,10 @@ Clerk test users are shared by every stack, and the development instance holds a
 
 ## Use a real service
 
-Both are optional, and go in `stack/.env`:
+Both are optional, and go in `stack/.env` or the environment:
 
 - **Resend.** With a key, email also goes out for real, but only to `@resend.dev` [test inboxes](https://resend.com/docs/dashboard/emails/send-test-emails) and the addresses you list. Use a key with "Sending access" to a test domain.
-- **RevenueCat.** Use the secret key of a separate development project with a Test Store. A secret key reaches every customer in its project, so never use production's. Its webhooks can't reach a stack without a public address.
+- **RevenueCat.** Set `REVENUECAT_REST_API_KEY` to the secret key of a separate development project with a Test Store. A secret key reaches every customer in its project, so never use production's. Its webhooks can't reach a stack without a public address.
 
 ## How it fits together
 
