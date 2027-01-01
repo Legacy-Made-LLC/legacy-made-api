@@ -81,7 +81,7 @@ npm run stack:hosted -- down alex-tiers        # Delete it, and what was saved
 - `up` sends every file that git doesn't ignore, committed or not. Keep secrets in ignored files.
 - **Use made-up data only.** Anyone with the address can read that stack's email, and read, change or delete its files. Everyone with the token controls every hosted stack, including the keys saved in it.
 
-To let someone else's agent host stacks, give it a `STACK_RAILWAY_TOKEN` of its own, a project token for the `development` environment, so that you can revoke it alone. It needs no other key. The token can't reach production, but it can read and change the shared variables, so replace those keys too when you revoke one. The Clerk secret key there can read the real people's accounts in the development instance. So give one only to people you would trust with that. Don't add anyone to the production Railway project for this.
+To let someone else's agent host stacks, give it a `STACK_RAILWAY_TOKEN` of its own, a project token for the `development` environment, so that you can revoke it alone. It needs no other key. The token can't reach production, but it can read and change the shared variables, so replace those keys too when you revoke one. Give one only to people you would trust with those. Don't add anyone to the production Railway project for this.
 
 ## What stands in for what
 
