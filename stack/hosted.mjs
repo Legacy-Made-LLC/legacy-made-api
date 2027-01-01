@@ -163,9 +163,10 @@ function upload(id) {
   if (listing.status !== 0) {
     throw new Error(`git failed: ${listing.error?.message ?? listing.stderr}`);
   }
-  const files = listing.stdout
-    .split('\0')
-    .filter((file) => file && existsSync(`${ROOT}${file}`));
+  const files = listing.stdout.split('\0').filter(
+    // A nested checkout is listed as a folder, whose ignored files would go too.
+    (file) => file && !file.endsWith('/') && existsSync(`${ROOT}${file}`),
+  );
   const archive = spawnSync(
     'tar',
     ['--create', '--gzip', '--null', '--files-from=-'],
@@ -182,14 +183,15 @@ function upload(id) {
     tar --list --quoting-style=literal --file=/tmp/checkout.tgz > /tmp/files
     printf '%s\\n' stack/.env stack/.state.json >> /tmp/files
     find . -type f -printf '%P\\n' | { grep -vxFf /tmp/files || true; } |
-      xargs --no-run-if-empty --delimiter='\\n' rm
+      xargs --no-run-if-empty --delimiter='\\n' rm --
+    find . -mindepth 1 -type d -empty -delete
     tar --extract --overwrite --file=/tmp/checkout.tgz`,
     { input: archive.stdout },
   );
   const settings = SETTINGS.filter((name) => process.env[name]).map((name) => {
     const value = process.env[name];
     // Env files have no escapes, so use a quote that the value doesn't.
-    const quote = [`'`, '"', '`'].find((mark) => !value.includes(mark));
+    const quote = [`'`, '`', '"'].find((mark) => !value.includes(mark));
     return `${name}=${quote}${value}${quote}\n`;
   });
   shell(id, `umask 077; cat > ${REMOTE_DIR}/stack/.env`, {
@@ -247,7 +249,9 @@ async function requireDevToken() {
   const environment = data?.projectToken?.environment.name;
   if (environment !== 'development') {
     throw new UsageError(
-      `STACK_RAILWAY_TOKEN must belong to a "development" environment, not ${environment ?? 'an unknown one'}`,
+      environment
+        ? `STACK_RAILWAY_TOKEN must belong to a "development" environment, not "${environment}"`
+        : "Railway didn't accept STACK_RAILWAY_TOKEN",
     );
   }
 }
