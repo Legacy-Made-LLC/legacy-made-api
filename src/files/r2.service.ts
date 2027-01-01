@@ -51,6 +51,7 @@ export class R2Service {
     this.client = new S3Client({
       region: 'auto',
       endpoint: this.config.get('R2_ENDPOINT'),
+      forcePathStyle: this.config.get('R2_FORCE_PATH_STYLE'),
       credentials: {
         accessKeyId: this.config.get('R2_ACCESS_KEY_ID'),
         secretAccessKey: this.config.get('R2_SECRET_ACCESS_KEY'),

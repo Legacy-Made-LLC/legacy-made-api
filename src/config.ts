@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-export const configSchema = z.object({
+const configFields = z.object({
   // GENERAL
   PORT: z.coerce.number().optional().default(3000),
   NODE_ENV: z
@@ -32,12 +32,20 @@ export const configSchema = z.object({
   R2_ACCESS_KEY_ID: z.string(),
   R2_SECRET_ACCESS_KEY: z.string(),
   R2_BUCKET_NAME: z.string(),
+  // Puts the bucket in the URL's path instead of its host name. For local S3
+  // stand-ins, which serve every bucket from one host; R2 doesn't need it.
+  R2_FORCE_PATH_STYLE: z
+    .stringbool({ truthy: ['true', '1'], falsy: ['false', '0'] })
+    .default(false),
 
   // AWS KMS (E2EE key escrow)
   AWS_KMS_REGION: z.string().optional().default('us-east-1'),
   AWS_KMS_ASYMMETRIC_KEY_ARN: z.string(),
   AWS_ACCESS_KEY_ID_KMS: z.string(),
   AWS_SECRET_ACCESS_KEY_KMS: z.string(),
+  // FOR DEVELOPMENT: an RSA-4096 private key (base64 PKCS#8 DER) used in place
+  // of AWS KMS. Refused in production; see the check below the schema.
+  KMS_LOCAL_PRIVATE_KEY: z.string().min(1).optional(),
 
   // RESEND (Email Service)
   RESEND_API_KEY: z.string(),
@@ -105,5 +113,16 @@ export const configSchema = z.object({
     })
     .default(false),
 });
+
+// A recovery key readable from the environment would undo what KMS protects.
+export const configSchema = configFields.refine(
+  (config) =>
+    config.NODE_ENV !== 'production' ||
+    config.KMS_LOCAL_PRIVATE_KEY === undefined,
+  {
+    path: ['KMS_LOCAL_PRIVATE_KEY'],
+    error: 'KMS_LOCAL_PRIVATE_KEY must not be set in production',
+  },
+);
 
 export type Config = z.infer<typeof configSchema>;

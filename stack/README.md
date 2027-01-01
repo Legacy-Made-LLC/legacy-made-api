@@ -1,0 +1,90 @@
+# Development stack
+
+A complete, private copy of the API for one checkout: the API, a database, file storage and email, filled with sample data. Several can run side by side, and none of them touches production.
+
+Needs Docker with Compose, Node 22 or newer, and about 2 GB of memory. It doesn't need `npm ci`.
+
+## Use it
+
+1. Copy `stack/.env.example` to `stack/.env` and add the Clerk **development** keys. Or skip the file and run every command below with them in the environment, such as `infisical run --env=dev -- npm run stack -- up`. The environment wins over the file, so never use a production one.
+2. Start it:
+
+   ```bash
+   npm run stack -- up
+   ```
+
+   This prints the address once a test user can sign in, save an entry, and upload a file. The first start takes a few minutes.
+
+3. Edit `src/`. The running API reloads within seconds. If the code doesn't compile, the last working version keeps answering, so check `npm run stack -- compose logs api`.
+4. Remove it when you finish. This also deletes its data:
+
+   ```bash
+   npm run stack -- down
+   ```
+
+Run `up` again after changing `package.json` or adding a migration. To undo a migration that already ran, use `reset`, which starts over with an empty database.
+
+| To                                    | Run                                                                           |
+| ------------------------------------- | ----------------------------------------------------------------------------- |
+| Call the API                          | `curl -H "Authorization: Bearer $(npm run -s stack -- token)" <url>/plans/me` |
+| Read the logs                         | `npm run stack -- compose logs api`                                           |
+| Query the database                    | `npm run stack -- compose exec postgres psql -U postgres legacy_made`         |
+| Put the sample data back              | `npm run stack -- seed`                                                       |
+| Try the free tier                     | `npm run stack -- seed --tier free`                                           |
+| Find forgotten stacks on this machine | `npm run stack -- status`                                                     |
+
+Add `--json` to `up`, `status`, `check`, `seed` or `reset` for output a script can read. Exit codes: 0 done, 1 failed, 2 wrong usage or missing settings.
+
+## Connect the app
+
+Set these for a development build of the app, then sign in as `stack-agent+clerk_test@example.com` with the code `424242`:
+
+```
+EXPO_PUBLIC_API_URL_DEV=<url>
+EXPO_PUBLIC_CLERK_PUBLISHABLE_KEY_DEV=<the stack's CLERK_PUBLIC_KEY>
+```
+
+A phone or a simulator on another machine can't open `localhost`. Point an HTTPS proxy or tunnel at the port, and tell the stack its address, because upload links contain it:
+
+```bash
+npm run stack -- up --port 4300 --public-url https://my-stack.example.com
+```
+
+Anyone who can open that address can also read the stack's email at `/_dev/emails` and, with a little effort, its files. Keep it to made-up data.
+
+## What stands in for what
+
+| Service            | In the stack                                                                                                             |
+| ------------------ | ------------------------------------------------------------------------------------------------------------------------ |
+| Neon               | Postgres, with separate owner and app roles so row-level security applies                                                |
+| Cloudflare R2      | [S3Mock](https://github.com/adobe/S3Mock). It doesn't verify signatures, so test expired links and size limits elsewhere |
+| AWS KMS            | An RSA key made for this stack (`KMS_LOCAL_PRIVATE_KEY`)                                                                 |
+| Clerk              | The real development instance, test users only: any `+clerk_test` address, code `424242`                                 |
+| Clerk webhooks     | The helper polls for test users and sends the API the same signed webhooks                                               |
+| Resend             | The helper keeps every email. List them at `<url>/_dev/emails?to=<address>`, with their links                            |
+| RevenueCat         | Unavailable without a key: a purchase sync returns 502 and the seeded tier stays. Change it with `seed --tier`           |
+| Loops              | Blocked. "Failed to update Loops" in the logs is expected                                                                |
+| Push notifications | Blocked by the API outside production                                                                                    |
+
+The sample user also has a plan shared with them. The app lists it but shows "Waiting for access" inside, because sample data has no encryption keys.
+
+Clerk test users are shared by every stack, and the development instance holds at most 100. Reuse one instead of signing up a new user for each test.
+
+## Use a real service
+
+Both are optional, and go in `stack/.env` or the environment:
+
+- **Resend.** With a key, email also goes out for real, but only to `@resend.dev` [test inboxes](https://resend.com/docs/dashboard/emails/send-test-emails) and the addresses you list. Use a key with "Sending access" to a test domain.
+- **RevenueCat.** Set `REVENUECAT_REST_API_KEY` to the secret key of a separate development project with a Test Store. A secret key reaches every customer in its project, so never use production's. Its webhooks can't reach a stack without a public address.
+
+## How it fits together
+
+```
+app ──> Caddy ──> /stack-files/*  S3Mock
+                  /_dev/*         helper
+                  the rest        API ──> Postgres
+```
+
+Everything goes through one address, because phones upload files straight to storage. `up` writes the port, address and generated keys to `stack/.state.json`, which git ignores.
+
+Docker keeps its build cache after `down`, to make the next start faster. `docker builder prune` clears it for every project on the machine.

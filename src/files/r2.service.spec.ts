@@ -28,6 +28,7 @@ describe('R2Service', () => {
     R2_ACCESS_KEY_ID: 'test-access-key',
     R2_SECRET_ACCESS_KEY: 'test-secret-key',
     R2_BUCKET_NAME: 'test-bucket',
+    R2_FORCE_PATH_STYLE: true,
   };
 
   const mockApiConfigService = {
@@ -69,6 +70,7 @@ describe('R2Service', () => {
     expect(S3Client).toHaveBeenCalledWith({
       region: 'auto',
       endpoint: mockConfig.R2_ENDPOINT,
+      forcePathStyle: mockConfig.R2_FORCE_PATH_STYLE,
       credentials: {
         accessKeyId: mockConfig.R2_ACCESS_KEY_ID,
         secretAccessKey: mockConfig.R2_SECRET_ACCESS_KEY,
