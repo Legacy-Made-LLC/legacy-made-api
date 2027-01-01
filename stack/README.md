@@ -52,6 +52,37 @@ npm run stack -- up --port 4300 --public-url https://my-stack.example.com
 
 Anyone who can open that address can also read the stack's email at `/_dev/emails` and, with a little effort, its files. Keep it to made-up data.
 
+## Host it, for a phone or another person
+
+> **Every hosted stack bills by the minute until it is deleted, even if nobody uses it**: about $0.12 an hour, or $3 a day.
+>
+> - Host one only when something outside this machine must reach it. Otherwise use `npm run stack`.
+> - Keep one per task. Run `list` first, and reuse yours.
+> - Set `--hours` to what the task needs, each time you run `up`. Don't extend a stack just in case.
+> - Run `down` as soon as you finish, also when the task failed or was dropped. `save` it only if someone needs its data again.
+> - Before you end your work, run `list` and check that none of yours are left. If you leave one up for someone, tell them its name and when it ends.
+
+`npm run stack:hosted` runs a stack in a [Railway sandbox](https://docs.railway.com/sandboxes), a virtual machine with its own public address. It needs the [Railway CLI](https://docs.railway.com/cli) (`npm install -g @railway/cli`) and `STACK_RAILWAY_TOKEN`, but not Docker.
+
+```bash
+npm run stack:hosted -- up alex-tiers          # Start it from this checkout; prints the address
+npm run stack:hosted -- up alex-tiers          # Again: send it your changes, and restart its 8 hours
+npm run stack:hosted -- run alex-tiers token   # Any `npm run stack` command, run there
+npm run stack:hosted -- list                   # Everyone's stacks
+npm run stack:hosted -- save alex-tiers        # Stop paying for it, but keep its data
+npm run stack:hosted -- down alex-tiers        # Delete it, and what was saved
+```
+
+- **Name it `<owner>-<purpose>`**, so that others can see whose it is. Leave other people's stacks alone.
+- **It is deleted, with its data, soon after its time runs out**: 8 hours, or `--hours` up to 24. Being used from a phone doesn't extend it. Run `up` again, or `save` it first.
+- **Its settings are the project's [shared variables](https://docs.railway.com/variables#shared-variables)**, read when it is created or restored. To change one for a single stack, set your own value in `stack/.env` or the environment and name it each time the stack is created or restored, e.g. `up alex-tiers --variable REVENUECAT_REST_API_KEY`.
+- **A restored stack has a new address**, so point the app at it again.
+- The first start takes about 6 minutes, and a restored one about 1.
+- `up` sends every file that git doesn't ignore, committed or not. Keep secrets in ignored files.
+- **Use made-up data only.** Anyone with the address can read that stack's email, and read, change or delete its files. Everyone with the token controls every hosted stack, including the keys saved in it.
+
+To let someone else's agent host stacks, give it a `STACK_RAILWAY_TOKEN` of its own, a project token for the `development` environment, so that you can revoke it alone. It needs no other key. The token can't reach production, but it can read and change the shared variables, so replace those keys too when you revoke one. Give one only to people you would trust with those. Don't add anyone to the production Railway project for this.
+
 ## What stands in for what
 
 | Service            | In the stack                                                                                                             |
@@ -72,7 +103,7 @@ Clerk test users are shared by every stack, and the development instance holds a
 
 ## Use a real service
 
-Both are optional, and go in `stack/.env` or the environment:
+Both are optional, and go in `stack/.env` or the environment. A hosted stack reads them from the shared variables:
 
 - **Resend.** With a key, email also goes out for real, but only to `@resend.dev` [test inboxes](https://resend.com/docs/dashboard/emails/send-test-emails) and the addresses you list. Use a key with "Sending access" to a test domain.
 - **RevenueCat.** Set `REVENUECAT_REST_API_KEY` to the secret key of a separate development project with a Test Store. A secret key reaches every customer in its project, so never use production's. Its webhooks can't reach a stack without a public address.

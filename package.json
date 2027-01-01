@@ -24,7 +24,8 @@
     "email:dev": "email dev --dir src/email/templates",
     "db:migrate": "node dist/scripts/migrate",
     "loops:backfill-plan": "node dist/scripts/backfill-loops-plan",
-    "stack": "node stack/cli.mjs"
+    "stack": "node stack/cli.mjs",
+    "stack:hosted": "node stack/hosted.mjs"
   },
   "dependencies": {
     "@aws-sdk/client-kms": "^3.975.0",
