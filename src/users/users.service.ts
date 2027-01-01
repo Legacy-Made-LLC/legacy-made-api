@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { eq } from 'drizzle-orm';
+import { eq, inArray, or, sql } from 'drizzle-orm';
 import { ApiConfigService } from 'src/config/api-config.service';
 import { DbService } from 'src/db/db.service';
 import { EmailService } from 'src/email/email.service';
@@ -9,7 +9,17 @@ import {
   readPlanStates,
 } from 'src/email/loops-plan';
 import { SubscriptionTier } from 'src/entitlements';
-import { NewUser, subscriptions, users } from 'src/schema';
+import {
+  accountDeletions,
+  entries,
+  files,
+  messages,
+  NewUser,
+  plans,
+  subscriptions,
+  users,
+  wishes,
+} from 'src/schema';
 
 /**
  * Service for managing user records.
@@ -109,14 +119,52 @@ export class UsersService {
   /**
    * Delete a user record.
    * Called by Clerk webhook when a user is deleted.
-   * Uses withRLSAs to set user context for RLS validation.
+   *
+   * Everything they own goes by cascade, except their file rows: those are
+   * marked as deleted and stay until DeletedFilesPurgeService has deleted the
+   * stored objects. All in one transaction, so a deletion is always recorded.
    */
   async deleteUser(id: string) {
     return this.db.bypassRls(async (tx) => {
+      // Step 1: mark the files in the user's plans, and blank the names on the
+      // rows that stay. A file deleted earlier keeps its own deletion time.
+      const ownedPlans = tx
+        .select({ id: plans.id })
+        .from(plans)
+        .where(eq(plans.userId, id));
+      const ownedItems = (
+        table: typeof entries | typeof wishes | typeof messages,
+      ) =>
+        tx
+          .select({ id: table.id })
+          .from(table)
+          .where(inArray(table.planId, ownedPlans));
+      await tx
+        .update(files)
+        .set({
+          deletedAt: sql`coalesce(${files.deletedAt}, now())`,
+          filename: '',
+          shareToken: null,
+        })
+        .where(
+          or(
+            inArray(files.entryId, ownedItems(entries)),
+            inArray(files.wishId, ownedItems(wishes)),
+            inArray(files.messageId, ownedItems(messages)),
+          ),
+        );
+
+      // Step 2: delete the user, and record it unless it was already gone.
       const [deleted] = await tx
         .delete(users)
         .where(eq(users.id, id))
         .returning();
+      if (deleted) {
+        await tx
+          .insert(accountDeletions)
+          .values({ userId: id })
+          .onConflictDoNothing();
+      }
       return deleted;
     });
   }

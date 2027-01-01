@@ -36,6 +36,12 @@ export const STORAGE_KEY_PREFIXES = {
   message: 'messages',
 } as const;
 
+/**
+ * A storage key as it may be logged: without its extension, which is whatever
+ * followed the last dot in the name the user gave the file.
+ */
+export const toLoggableKey = (key: string): string => key.split('.')[0];
+
 @Injectable()
 export class R2Service {
   private readonly client: S3Client;

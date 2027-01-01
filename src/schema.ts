@@ -613,8 +613,15 @@ export const planActivityLog = pgTable(
  * Files table - stores metadata for uploaded files
  *
  * Files can be attached to entries, wishes, or messages (polymorphic relationship).
- * Exactly one of entryId, wishId, or messageId must be set.
+ * Exactly one of entryId, wishId, or messageId must be set on a file in use.
  * Actual file storage is in Cloudflare R2.
+ *
+ * Deleting a file sets `deletedAt`; DeletedFilesPurgeService later deletes the
+ * stored object and then the row. So:
+ * - Every query that serves files must filter on `deletedAt`.
+ * - Before deleting an entry, wish, message, plan or user, mark its files as
+ *   deleted in the same transaction. `files_parent_or_deleted_check` refuses
+ *   the delete otherwise.
  *
  * RLS policies ensure users can only access files belonging to their plans.
  */
@@ -622,20 +629,21 @@ export const files = pgTable(
   'files',
   {
     id: uuid('id').defaultRandom().primaryKey(),
-    // Polymorphic: exactly one of entryId, wishId, or messageId must be set
+    // Polymorphic: exactly one of entryId, wishId, or messageId must be set,
+    // until the parent is deleted and a deleted file is left with none.
     entryId: uuid('entry_id').references(() => entries.id, {
-      onDelete: 'cascade',
+      onDelete: 'set null',
     }),
     wishId: uuid('wish_id').references(() => wishes.id, {
-      onDelete: 'cascade',
+      onDelete: 'set null',
     }),
     messageId: uuid('message_id').references(() => messages.id, {
-      onDelete: 'cascade',
+      onDelete: 'set null',
     }),
 
     // Relationship: link child files to a parent (e.g. thumbnail → video)
     parentFileId: uuid('parent_file_id').references(() => files.id, {
-      onDelete: 'cascade',
+      onDelete: 'set null',
     }),
 
     // File metadata
@@ -659,6 +667,9 @@ export const files = pgTable(
     shareToken: text('share_token'), // Unique token for shareable links
     shareExpiresAt: timestamp('share_expires_at', { withTimezone: true }),
 
+    // Set when someone deletes the file, or the item or account it belongs to.
+    deletedAt: timestamp('deleted_at', { withTimezone: true }),
+
     // Timestamps
     createdAt: timestamp('created_at', { withTimezone: true })
       .defaultNow()
@@ -673,6 +684,10 @@ export const files = pgTable(
     index('files_message_id_idx').on(table.messageId),
     index('files_parent_file_id_idx').on(table.parentFileId),
     index('files_share_token_idx').on(table.shareToken),
+    check(
+      'files_parent_or_deleted_check',
+      sql`${table.deletedAt} IS NOT NULL OR num_nonnulls(${table.entryId}, ${table.wishId}, ${table.messageId}) = 1`,
+    ),
     shouldBypassRlsPolicy(),
     // Files RLS: uses separate EXISTS subqueries (not JOIN) for the owner
     // and trusted-contact checks. A JOIN to plans would fail for trusted
@@ -1183,6 +1198,23 @@ export const processedRevenuecatEvents = pgTable(
     index('processed_revenuecat_events_received_at_idx').on(table.receivedAt),
     shouldBypassRlsPolicy(),
   ],
+).enableRLS();
+
+/**
+ * Account deletions - which accounts were deleted, and when.
+ *
+ * Written by UsersService.deleteUser. Holds no name or email. Only accessed via
+ * bypassRls.
+ */
+export const accountDeletions = pgTable(
+  'account_deletions',
+  {
+    userId: text('user_id').primaryKey(), // Clerk user id; the user row is gone
+    deletedAt: timestamp('deleted_at', { withTimezone: true })
+      .defaultNow()
+      .notNull(),
+  },
+  () => [shouldBypassRlsPolicy()],
 ).enableRLS();
 
 // =============================================================================

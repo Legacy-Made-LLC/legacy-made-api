@@ -6,7 +6,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { randomBytes } from 'crypto';
-import { and, eq, inArray } from 'drizzle-orm';
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { ApiConfigService } from '../config/api-config.service';
 import { DbService, DrizzleTransaction } from '../db/db.service';
 import { EntitlementException } from '../entitlements/entitlements.exception';
@@ -104,7 +104,7 @@ export class FilesService {
             messageId: files.messageId,
           })
           .from(files)
-          .where(eq(files.id, dto.parentFileId));
+          .where(and(eq(files.id, dto.parentFileId), isNull(files.deletedAt)));
 
         if (!parentFile) {
           throw new NotFoundException('Parent file not found');
@@ -293,6 +293,8 @@ export class FilesService {
         existingFile.createdAt,
       );
       if (sizeError) {
+        // Marking first also marks its child files, which outlive this row.
+        await this.markDeletedInTx(tx, fileId);
         await tx.delete(files).where(eq(files.id, fileId));
         rejection = { error: sizeError, storageKey: existingFile.storageKey };
         return null;
@@ -384,7 +386,9 @@ export class FilesService {
       return (await tx
         .select()
         .from(files)
-        .where(eq(files.entryId, entryId))) as File[];
+        .where(
+          and(eq(files.entryId, entryId), isNull(files.deletedAt)),
+        )) as File[];
     });
   }
 
@@ -399,7 +403,7 @@ export class FilesService {
       return (await tx
         .select()
         .from(files)
-        .where(inArray(files.entryId, entryIds))
+        .where(and(inArray(files.entryId, entryIds), isNull(files.deletedAt)))
         .orderBy(files.createdAt)) as File[];
     });
   }
@@ -412,7 +416,9 @@ export class FilesService {
       return (await tx
         .select()
         .from(files)
-        .where(eq(files.wishId, wishId))) as File[];
+        .where(
+          and(eq(files.wishId, wishId), isNull(files.deletedAt)),
+        )) as File[];
     });
   }
 
@@ -427,7 +433,7 @@ export class FilesService {
       return (await tx
         .select()
         .from(files)
-        .where(inArray(files.wishId, wishIds))
+        .where(and(inArray(files.wishId, wishIds), isNull(files.deletedAt)))
         .orderBy(files.createdAt)) as File[];
     });
   }
@@ -440,7 +446,9 @@ export class FilesService {
       return (await tx
         .select()
         .from(files)
-        .where(eq(files.messageId, messageId))) as File[];
+        .where(
+          and(eq(files.messageId, messageId), isNull(files.deletedAt)),
+        )) as File[];
     });
   }
 
@@ -455,7 +463,9 @@ export class FilesService {
       return (await tx
         .select()
         .from(files)
-        .where(inArray(files.messageId, messageIds))
+        .where(
+          and(inArray(files.messageId, messageIds), isNull(files.deletedAt)),
+        )
         .orderBy(files.createdAt)) as File[];
     });
   }
@@ -537,7 +547,7 @@ export class FilesService {
     const [file] = (await tx
       .select()
       .from(files)
-      .where(eq(files.id, id))) as File[];
+      .where(and(eq(files.id, id), isNull(files.deletedAt)))) as File[];
 
     if (!file) {
       throw new NotFoundException(`File with id ${id} not found`);
@@ -667,7 +677,11 @@ export class FilesService {
         .select()
         .from(files)
         .where(
-          and(eq(files.shareToken, token), eq(files.accessLevel, 'shareable')),
+          and(
+            eq(files.shareToken, token),
+            eq(files.accessLevel, 'shareable'),
+            isNull(files.deletedAt),
+          ),
         );
 
       if (!file) {
@@ -686,39 +700,60 @@ export class FilesService {
   }
 
   /**
-   * Delete a file.
-   * Also deletes the file from R2.
+   * Delete a file and its child files (such as thumbnails).
+   * They disappear at once; DeletedFilesPurgeService deletes the stored
+   * objects after a hold.
    * Checks pillar modify access based on file's parent.
    */
   async remove(id: string): Promise<{ deleted: boolean }> {
     return this.db.rls(async (tx) => {
-      const file = await this.findOneWithPillarCheck(tx, id, 'modify');
-
-      // Find child files that will be cascade-deleted so we can clean up their storage
-      const childFiles = await tx
-        .select()
-        .from(files)
-        .where(eq(files.parentFileId, id));
-
-      // Delete all related files from storage (parent + children) in parallel
-      const results = await Promise.allSettled(
-        [file, ...childFiles].map(async (f) => {
-          await this.r2.deleteObject(f.storageKey);
-        }),
-      );
-      for (const result of results) {
-        if (result.status === 'rejected') {
-          this.logger.error(
-            'Failed to delete file from storage',
-            result.reason,
-          );
-        }
-      }
-
-      // DB cascade will also delete child file records
-      await tx.delete(files).where(eq(files.id, id));
+      await this.findOneWithPillarCheck(tx, id, 'modify');
+      await this.markDeletedInTx(tx, id);
       return { deleted: true };
     });
+  }
+
+  /**
+   * Mark every file of an entry, wish or message as deleted. Call it before
+   * deleting the parent, in the same transaction.
+   */
+  async markParentFilesDeletedInTx(
+    tx: DrizzleTransaction,
+    parent: FileParent,
+  ): Promise<void> {
+    const parentColumn = {
+      entry: files.entryId,
+      wish: files.wishId,
+      message: files.messageId,
+    }[parent.type];
+    await tx
+      .update(files)
+      .set({ deletedAt: sql`now()` })
+      .where(and(eq(parentColumn, parent.id), isNull(files.deletedAt)));
+  }
+
+  /** Mark a file as deleted, with its child files at every level. */
+  private async markDeletedInTx(
+    tx: DrizzleTransaction,
+    id: string,
+  ): Promise<void> {
+    await tx
+      .update(files)
+      .set({ deletedAt: sql`now()` })
+      .where(
+        and(
+          isNull(files.deletedAt),
+          sql`${files.id} IN (
+            WITH RECURSIVE family AS (
+              SELECT ${id}::uuid AS id
+              UNION
+              SELECT child.id FROM files child
+              JOIN family ON child.parent_file_id = family.id
+            )
+            SELECT id FROM family
+          )`,
+        ),
+      );
   }
 
   /**
