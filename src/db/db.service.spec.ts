@@ -10,12 +10,12 @@ const mockConfig: Partial<Config> = {
   DATABASE_URL_APP: 'postgresql://test:test@localhost:5432/test',
 };
 
-/** What `pg_get_indexdef` answers once migration 0023 replaced the index. */
+/** What `pg_get_indexdef` answers once migration 0024 replaced the index. */
 const LIVE_SELF_PLAN_INDEX_DEFINITION =
   'CREATE UNIQUE INDEX plans_one_self_per_user_uniq ON public.plans USING ' +
   "btree (user_id) WHERE ((plan_type = 'self'::plan_type) AND (deleted_at IS NULL))";
 
-/** The definition from migration 0022, which also counts deleted plans. */
+/** The definition from migration 0023, which also counts deleted plans. */
 const OLD_SELF_PLAN_INDEX_DEFINITION =
   'CREATE UNIQUE INDEX plans_one_self_per_user_uniq ON public.plans USING ' +
   "btree (user_id) WHERE (plan_type = 'self'::plan_type)";
@@ -134,7 +134,7 @@ describe('DbService', () => {
       expect(logError).toHaveBeenCalledTimes(1);
       const [message] = logError.mock.calls[0] as [string];
       expect(message).toContain('has its old definition');
-      expect(message).toContain('migrations/0023_plan_delete.sql');
+      expect(message).toContain('migrations/0024_plan_delete.sql');
     });
 
     it('only warns when the check itself fails', async () => {

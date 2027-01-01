@@ -202,6 +202,13 @@ describeIfEnv('Tier limits integration', () => {
     });
   }
 
+  /** Remove the test users; their file rows have to go first. */
+  const deleteTestUsers = () =>
+    asOwner(async (tx) => {
+      await tx.delete(files).where(like(files.storageKey, 'ent_test_%'));
+      await tx.delete(users).where(like(users.id, 'ent_test_%'));
+    });
+
   const quota = (feature: QuotaFeature) => entitlements.canUseQuota(feature);
 
   beforeAll(async () => {
@@ -223,7 +230,7 @@ describeIfEnv('Tier limits integration', () => {
         GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO ${APP_ROLE};`),
     );
 
-    await asOwner((tx) => tx.delete(users).where(like(users.id, 'ent_test_%')));
+    await deleteTestUsers();
 
     cls = new MutableCls();
     const apiCls = cls as unknown as ApiClsService;
@@ -233,7 +240,7 @@ describeIfEnv('Tier limits integration', () => {
   });
 
   afterAll(async () => {
-    await asOwner((tx) => tx.delete(users).where(like(users.id, 'ent_test_%')));
+    await deleteTestUsers();
     await ownerPool.end();
     await (db.drizzle as unknown as { $client: Pool }).$client.end();
   });

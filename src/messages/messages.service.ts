@@ -203,6 +203,10 @@ export class MessagesService {
   async remove(id: string, planId: string) {
     return this.db.rls(async (tx) => {
       const existing = await this.findOneInTx(tx, id, planId);
+      await this.filesService.markParentFilesDeletedInTx(tx, {
+        type: 'message',
+        id,
+      });
       await tx.delete(messages).where(eq(messages.id, id));
       await this.activityLog.log(tx, {
         planId: existing.planId,

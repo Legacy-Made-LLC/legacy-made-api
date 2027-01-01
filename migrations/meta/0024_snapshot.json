@@ -1,67 +1,21 @@
 {
-  "id": "87a31213-0988-436a-82ce-210624370330",
-  "prevId": "2288b64e-7e8b-4602-897e-8d1a17a6c99f",
+  "id": "2288b64e-7e8b-4602-897e-8d1a17a6c99f",
+  "prevId": "c800e0fa-a532-4bfd-956a-4edfe8abe1ac",
   "version": "7",
   "dialect": "postgresql",
   "tables": {
-    "public.communities": {
-      "name": "communities",
+    "public.account_deletions": {
+      "name": "account_deletions",
       "schema": "",
       "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
+        "user_id": {
+          "name": "user_id",
+          "type": "text",
           "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "display_name": {
-          "name": "display_name",
-          "type": "text",
-          "primaryKey": false,
           "notNull": true
         },
-        "tier": {
-          "name": "tier",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "'family'"
-        },
-        "accounts_per_apartment": {
-          "name": "accounts_per_apartment",
-          "type": "integer",
-          "primaryKey": false,
-          "notNull": true,
-          "default": 3
-        },
-        "paid_through": {
-          "name": "paid_through",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "first_paid_at": {
-          "name": "first_paid_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "cancelled_at": {
-          "name": "cancelled_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        },
-        "updated_at": {
-          "name": "updated_at",
+        "deleted_at": {
+          "name": "deleted_at",
           "type": "timestamp with time zone",
           "primaryKey": false,
           "notNull": true,
@@ -81,276 +35,6 @@
             "public"
           ],
           "using": "'on' = current_setting('app.bypass_rls_status', true)"
-        },
-        "communities_covered_read": {
-          "name": "communities_covered_read",
-          "as": "PERMISSIVE",
-          "for": "SELECT",
-          "to": [
-            "public"
-          ],
-          "using": "EXISTS (\n        SELECT 1 FROM community_apartments\n        WHERE community_apartments.community_id = \"communities\".\"id\"\n      )"
-        }
-      },
-      "checkConstraints": {
-        "communities_tier_check": {
-          "name": "communities_tier_check",
-          "value": "\"communities\".\"tier\" IN ('individual', 'family')"
-        },
-        "communities_accounts_per_apartment_check": {
-          "name": "communities_accounts_per_apartment_check",
-          "value": "\"communities\".\"accounts_per_apartment\" > 0"
-        }
-      },
-      "isRLSEnabled": true
-    },
-    "public.community_accounts": {
-      "name": "community_accounts",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "apartment_id": {
-          "name": "apartment_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "email": {
-          "name": "email",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "user_id": {
-          "name": "user_id",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "removed_at": {
-          "name": "removed_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "community_accounts_apartment_email_uniq": {
-          "name": "community_accounts_apartment_email_uniq",
-          "columns": [
-            {
-              "expression": "apartment_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            },
-            {
-              "expression": "email",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": true,
-          "where": "removed_at IS NULL",
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "community_accounts_user_id_idx": {
-          "name": "community_accounts_user_id_idx",
-          "columns": [
-            {
-              "expression": "user_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        },
-        "community_accounts_email_idx": {
-          "name": "community_accounts_email_idx",
-          "columns": [
-            {
-              "expression": "email",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "community_accounts_apartment_id_community_apartments_id_fk": {
-          "name": "community_accounts_apartment_id_community_apartments_id_fk",
-          "tableFrom": "community_accounts",
-          "tableTo": "community_apartments",
-          "columnsFrom": [
-            "apartment_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        },
-        "community_accounts_user_id_users_id_fk": {
-          "name": "community_accounts_user_id_users_id_fk",
-          "tableFrom": "community_accounts",
-          "tableTo": "users",
-          "columnsFrom": [
-            "user_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
-      "policies": {
-        "bypass_rls_policy": {
-          "name": "bypass_rls_policy",
-          "as": "PERMISSIVE",
-          "for": "ALL",
-          "to": [
-            "public"
-          ],
-          "using": "'on' = current_setting('app.bypass_rls_status', true)"
-        },
-        "community_accounts_own_read": {
-          "name": "community_accounts_own_read",
-          "as": "PERMISSIVE",
-          "for": "SELECT",
-          "to": [
-            "public"
-          ],
-          "using": "\"community_accounts\".\"user_id\" = current_setting('app.user_id', true)\n        OR (\"community_accounts\".\"user_id\" IS NULL AND \"community_accounts\".\"email\" = (\n          SELECT lower(users.email) FROM users\n          WHERE users.id = current_setting('app.user_id', true)\n        ))"
-        }
-      },
-      "checkConstraints": {},
-      "isRLSEnabled": true
-    },
-    "public.community_apartments": {
-      "name": "community_apartments",
-      "schema": "",
-      "columns": {
-        "id": {
-          "name": "id",
-          "type": "uuid",
-          "primaryKey": true,
-          "notNull": true,
-          "default": "gen_random_uuid()"
-        },
-        "community_id": {
-          "name": "community_id",
-          "type": "uuid",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "code": {
-          "name": "code",
-          "type": "text",
-          "primaryKey": false,
-          "notNull": true
-        },
-        "moved_out_at": {
-          "name": "moved_out_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": false
-        },
-        "created_at": {
-          "name": "created_at",
-          "type": "timestamp with time zone",
-          "primaryKey": false,
-          "notNull": true,
-          "default": "now()"
-        }
-      },
-      "indexes": {
-        "community_apartments_community_id_idx": {
-          "name": "community_apartments_community_id_idx",
-          "columns": [
-            {
-              "expression": "community_id",
-              "isExpression": false,
-              "asc": true,
-              "nulls": "last"
-            }
-          ],
-          "isUnique": false,
-          "concurrently": false,
-          "method": "btree",
-          "with": {}
-        }
-      },
-      "foreignKeys": {
-        "community_apartments_community_id_communities_id_fk": {
-          "name": "community_apartments_community_id_communities_id_fk",
-          "tableFrom": "community_apartments",
-          "tableTo": "communities",
-          "columnsFrom": [
-            "community_id"
-          ],
-          "columnsTo": [
-            "id"
-          ],
-          "onDelete": "cascade",
-          "onUpdate": "no action"
-        }
-      },
-      "compositePrimaryKeys": {},
-      "uniqueConstraints": {
-        "community_apartments_code_unique": {
-          "name": "community_apartments_code_unique",
-          "nullsNotDistinct": false,
-          "columns": [
-            "code"
-          ]
-        }
-      },
-      "policies": {
-        "bypass_rls_policy": {
-          "name": "bypass_rls_policy",
-          "as": "PERMISSIVE",
-          "for": "ALL",
-          "to": [
-            "public"
-          ],
-          "using": "'on' = current_setting('app.bypass_rls_status', true)"
-        },
-        "community_apartments_covered_read": {
-          "name": "community_apartments_covered_read",
-          "as": "PERMISSIVE",
-          "for": "SELECT",
-          "to": [
-            "public"
-          ],
-          "using": "EXISTS (\n        SELECT 1 FROM community_accounts\n        WHERE community_accounts.apartment_id = \"community_apartments\".\"id\"\n      )"
         }
       },
       "checkConstraints": {},
@@ -1059,6 +743,12 @@
           "primaryKey": false,
           "notNull": false
         },
+        "deleted_at": {
+          "name": "deleted_at",
+          "type": "timestamp with time zone",
+          "primaryKey": false,
+          "notNull": false
+        },
         "created_at": {
           "name": "created_at",
           "type": "timestamp with time zone",
@@ -1162,7 +852,7 @@
           "columnsTo": [
             "id"
           ],
-          "onDelete": "cascade",
+          "onDelete": "set null",
           "onUpdate": "no action"
         },
         "files_wish_id_wishes_id_fk": {
@@ -1175,7 +865,7 @@
           "columnsTo": [
             "id"
           ],
-          "onDelete": "cascade",
+          "onDelete": "set null",
           "onUpdate": "no action"
         },
         "files_message_id_messages_id_fk": {
@@ -1188,7 +878,7 @@
           "columnsTo": [
             "id"
           ],
-          "onDelete": "cascade",
+          "onDelete": "set null",
           "onUpdate": "no action"
         },
         "files_parent_file_id_files_id_fk": {
@@ -1201,12 +891,20 @@
           "columnsTo": [
             "id"
           ],
-          "onDelete": "cascade",
+          "onDelete": "set null",
           "onUpdate": "no action"
         }
       },
       "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
+      "uniqueConstraints": {
+        "files_storage_key_unique": {
+          "name": "files_storage_key_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "storage_key"
+          ]
+        }
+      },
       "policies": {
         "bypass_rls_policy": {
           "name": "bypass_rls_policy",
@@ -1255,7 +953,12 @@
           "using": "\n        (\n          \"files\".\"entry_id\" IS NOT NULL AND EXISTS (\n            SELECT 1 FROM entries e\n            WHERE e.id = \"files\".\"entry_id\"\n            AND (\n              EXISTS (\n                SELECT 1 FROM plans p\n                WHERE p.id = e.plan_id\n                AND p.user_id = current_setting('app.user_id', true)\n              )\n              OR EXISTS (\n                SELECT 1 FROM trusted_contacts tc\n                WHERE tc.plan_id = e.plan_id\n                AND tc.clerk_user_id = current_setting('app.user_id', true)\n                AND tc.access_status = 'accepted'\n                AND tc.access_timing = 'immediate'\n                AND tc.access_level = 'full_edit'\n              )\n            )\n          )\n        )\n        OR\n        (\n          \"files\".\"wish_id\" IS NOT NULL AND EXISTS (\n            SELECT 1 FROM wishes w\n            WHERE w.id = \"files\".\"wish_id\"\n            AND (\n              EXISTS (\n                SELECT 1 FROM plans p\n                WHERE p.id = w.plan_id\n                AND p.user_id = current_setting('app.user_id', true)\n              )\n              OR EXISTS (\n                SELECT 1 FROM trusted_contacts tc\n                WHERE tc.plan_id = w.plan_id\n                AND tc.clerk_user_id = current_setting('app.user_id', true)\n                AND tc.access_status = 'accepted'\n                AND tc.access_timing = 'immediate'\n                AND tc.access_level = 'full_edit'\n              )\n            )\n          )\n        )\n        OR\n        (\n          \"files\".\"message_id\" IS NOT NULL AND EXISTS (\n            SELECT 1 FROM messages m\n            WHERE m.id = \"files\".\"message_id\"\n            AND (\n              EXISTS (\n                SELECT 1 FROM plans p\n                WHERE p.id = m.plan_id\n                AND p.user_id = current_setting('app.user_id', true)\n              )\n              OR EXISTS (\n                SELECT 1 FROM trusted_contacts tc\n                WHERE tc.plan_id = m.plan_id\n                AND tc.clerk_user_id = current_setting('app.user_id', true)\n                AND tc.access_status = 'accepted'\n                AND tc.access_timing = 'immediate'\n                AND tc.access_level = 'full_edit'\n              )\n            )\n          )\n        )\n      "
         }
       },
-      "checkConstraints": {},
+      "checkConstraints": {
+        "files_parent_or_deleted_check": {
+          "name": "files_parent_or_deleted_check",
+          "value": "\"files\".\"deleted_at\" IS NOT NULL OR num_nonnulls(\"files\".\"entry_id\", \"files\".\"wish_id\", \"files\".\"message_id\") = 1"
+        }
+      },
       "isRLSEnabled": true
     },
     "public.key_recovery_events": {

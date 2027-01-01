@@ -130,6 +130,10 @@ describe('redactText', () => {
       'DeviceNotRegistered: "ExponentPushToken[xxxx]" is not registered',
       'DeviceNotRegistered: "ExpoPushToken[redacted]" is not registered',
     ],
+    [
+      '/wishes/0b7e9c1a-3f52-4a86-9d10-5c2e8f7a6b41/1700000000000-0123456789abcdef.%20Jane%20Doe?x-id=DeleteObject',
+      '/wishes/0b7e9c1a-3f52-4a86-9d10-5c2e8f7a6b41/1700000000000-0123456789abcdef.[ext]?x-id=DeleteObject',
+    ],
     ['email=jane%40example.com', 'email=[email]'],
     ['to jane.doe+1@example.co.uk', 'to [email]'],
   ])('redacts %j', (input, expected) => {

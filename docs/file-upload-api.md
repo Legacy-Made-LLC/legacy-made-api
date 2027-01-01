@@ -398,7 +398,17 @@ Authorization: Bearer <token>
 
 ### 9. Delete File
 
-Deletes a file from the database and storage (R2/Mux).
+Deletes a file and its child files. They disappear at once, also from share
+links and the storage quota. Download URLs handed out before keep working until
+they expire, within an hour.
+
+The stored file in R2 stays for 25 days. Deleting a file, or the account, entry,
+wish or message it belongs to, sets `deleted_at` on the file's row. A daily job
+(`DeletedFilesPurgeService`) deletes the stored files whose 25 days are over,
+then their rows.
+
+A stored file with no row at all is never deleted automatically.
+`OrphanedFilesCheckService` looks for those once a month and logs an error.
 
 **Request:**
 ```http

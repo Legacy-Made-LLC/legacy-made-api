@@ -11,7 +11,7 @@ Code: `src/plans/` (`plans.service.ts`, `plan-purge.service.ts`, `original-plan.
 - Only a plan's owner can delete it. A trusted contact can't.
 - Deleting removes nothing at once. The plan gets a 30-day recovery window (`PLAN_RECOVERY_WINDOW_DAYS` in `src/plans/plans.constants.ts`). Until it ends, the owner can restore the plan exactly as it was.
 - During the window the plan is invisible on every route except the three below.
-- When the window ends, a daily job removes the plan, everything in it and the stored files it still lists, for good. Stored objects it can't reach are in section 9.
+- When the window ends, a daily job removes the plan, everything in it and the stored files it still lists, for good. Files that were deleted before the plan was go with the daily job for deleted files.
 
 A "day" is exactly 24 hours. The window is measured by the database clock (`clock_timestamp()`), never the API server's.
 
@@ -153,12 +153,15 @@ The last row is what `users.plans_me_retired_at` is for. The purge job sets it i
 
 For each plan whose window has ended:
 
-1. **Short transaction.** Lock the plan row with `FOR UPDATE SKIP LOCKED`, check the plan is past its window (database clock) and read the storage keys of its files and their thumbnails. A plan whose row is held, by a restore, a key-copy change (`PUT` or `DELETE /encryption/deks`) or another instance, is skipped. The lock ends with this transaction.
+1. **Short transaction.** Lock the plan row with `FOR UPDATE SKIP LOCKED`, check the plan is past its window (database clock) and read its files and their thumbnails. A plan whose row is held, by a restore, a key-copy change (`PUT` or `DELETE /encryption/deks`) or another instance, is skipped. The lock ends with this transaction.
 2. **No transaction.** Delete the stored objects. Each delete gives up after 30 seconds (`STORAGE_DELETE_TIMEOUT_MS`), so a hung storage request can't stall the run.
-3. **Short transaction.** Lock the owner's user row (`FOR NO KEY UPDATE SKIP LOCKED`), then claim the plan row with `FOR UPDATE SKIP LOCKED`, checking the window again. A plan whose owner's row or own row is held is skipped. The user row comes first because deleting the owner's account takes the two in that order; taking the plan row first could deadlock with it. Then:
+3. **Short transaction.** Lock the owner's user row (`FOR NO KEY UPDATE SKIP LOCKED`), then claim the plan row with `FOR UPDATE SKIP LOCKED`, checking the window again. A plan whose owner's row or own row is held is skipped. The user row comes first because deleting the owner's account takes the two in that order; taking the plan row first could deadlock with it. (`UsersService.deleteUser` locks the user row before it marks the account's file rows, for the same reason.) Then:
    - if the plan is the account's oldest, set `users.plans_me_retired_at`;
    - if the plan had a Legacy Made recovery (escrow) copy, record an `escrow_revoked` event with `{ planId, reason: 'plan_purged' }`;
-   - delete the plan row. The database cascades to entries, wishes, messages, files, progress, the activity log, trusted contacts and key copies.
+   - delete the plan's file rows. They don't cascade, and `files_parent_or_deleted_check` refuses to remove an entry, wish or message that still has an unmarked file;
+   - delete the plan row. The database cascades to entries, wishes, messages, progress, the activity log, trusted contacts and key copies.
+
+**Files and `files.deleted_at`.** Deleting a plan does not mark its files as deleted. `DeletedFilesPurgeService` removes marked files after 25 days, which is before the plan's 30-day window ends, so a marked plan could come back without its files. The plan's own purge removes them instead. Files that were deleted before the plan was keep their own mark.
 
 No transaction or row lock is held while storage is called. A stalled storage request would otherwise leave a transaction idle until the database ended the session.
 
@@ -166,7 +169,7 @@ Deleting the objects before the rows is safe because a plan that step 1 found pa
 
 - `deleted_at` is written only by delete and restore.
 - A restore locks the plan row and then checks the window. Step 1 takes the same lock (`FOR UPDATE SKIP LOCKED`) for its check. So a restore that began inside the window and hasn't committed holds the row, and step 1 skips the plan; a restore that comes later gets the row after step 1 and is refused.
-- Nothing can add a file to a deleted plan, so the keys read in step 1 are all of them.
+- Nothing can add a file to a deleted plan, so the files read in step 1 are all of them.
 
 Failure handling:
 
@@ -227,7 +230,7 @@ Before rolling forward again:
 
 ## 8. Schema
 
-Migration `0023_plan_delete.sql`:
+Migration `0024_plan_delete.sql`:
 
 - `plans.deleted_at` (nullable timestamp). Null means live.
 - `users.plans_me_retired_at` (nullable timestamp). See section 5.
@@ -239,9 +242,6 @@ Migration `0023_plan_delete.sql`:
 
 ## 9. Known gaps
 
-- **Stored objects the purge doesn't reach.** The purge deletes the objects of the files a plan still lists. Two kinds of object are left in storage today, as they were before plan deletion existed:
-  - files of an entry, wish or message that was itself deleted before the plan was: deleting the record removes its file rows (cascade) but not their stored objects;
-  - files of plans removed by deleting the account: the rows go with the user (cascade) and the objects stay.
 - **Emails are not retried.** A notice that fails, or is dropped because the process stopped mid-round, is not sent again (section 7).
 - **Rate-limit counts live in memory** (section 2).
 - **A key change can deadlock with its owner's account being deleted.** `POST`, `PUT` and `DELETE /encryption/deks` take the plan's row first and the key copies after; deleting the account reaches the same rows through the user (cascade), in another order. If they lock each other out, Postgres ends one of them: the key change answers `500` for an account that is going away, or the account-deletion webhook answers `500` and Clerk sends it again.

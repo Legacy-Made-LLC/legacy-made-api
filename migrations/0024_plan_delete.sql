@@ -1,4 +1,4 @@
--- Hand-added, as in 0021. Migrations run before a deploy, inside one transaction.
+-- Hand-added, as in 0023. Migrations run before a deploy, inside one transaction.
 -- The ALTERs below need a brief exclusive lock on "plans" and "users". If
 -- another session holds a lock on either table, fail after 5 seconds
 -- instead of waiting: a waiting ALTER makes every other "plans" query queue
@@ -17,11 +17,11 @@ ALTER TABLE "users" ADD COLUMN "plans_me_retired_at" timestamp with time zone;--
 --
 -- A failed CREATE UNIQUE INDEX would block every deploy, so the index
 -- is replaced only when no user has two live self plans:
---   * 0021 created the index: there are no duplicates, so it is replaced.
---   * 0021 skipped the index and the duplicates are still there: nothing is
+--   * 0023 created the index: there are no duplicates, so it is replaced.
+--   * 0023 skipped the index and the duplicates are still there: nothing is
 --     dropped or created, and a warning is raised. DbService repeats it as an
 --     error on every boot, and PlansService enforces the rule either way.
---   * 0021 skipped the index and the duplicates have since been resolved: the
+--   * 0023 skipped the index and the duplicates have since been resolved: the
 --     index is created here.
 -- "deleted_at" was added above, so it is NULL on every row at this point. The
 -- ALTER TABLE on "plans" holds its exclusive lock until this transaction ends,
