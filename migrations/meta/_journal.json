@@ -159,15 +159,22 @@
     {
       "idx": 22,
       "version": "7",
-      "when": 1796886292851,
-      "tag": "0022_multi_plan",
+      "when": 1798833426344,
+      "tag": "0022_record_file_deletions",
       "breakpoints": true
     },
     {
       "idx": 23,
       "version": "7",
-      "when": 1796886669605,
-      "tag": "0023_plan_delete",
+      "when": 1798836688246,
+      "tag": "0023_multi_plan",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1798836748246,
+      "tag": "0024_plan_delete",
       "breakpoints": true
     }
   ]

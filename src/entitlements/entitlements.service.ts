@@ -1,5 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { and, count, eq, gt, inArray, ne, or, sum } from 'drizzle-orm';
+import { and, count, eq, gt, inArray, isNull, ne, or, sum } from 'drizzle-orm';
 import { DbService, DrizzleTransaction } from '../db/db.service';
 import { ApiClsService } from '../lib/api-cls.service';
 import { oldestPlanFirst, planIsLive } from '../plans/plans.constants';
@@ -598,12 +598,16 @@ export class EntitlementsService {
 
       case 'storage_mb': {
         // Completed files, plus uploads started in the last day: in-flight
-        // uploads reserve their space, abandoned ones stop counting.
-        const countsTowardStorage = or(
-          eq(files.uploadStatus, 'complete'),
-          gt(
-            files.createdAt,
-            new Date(Date.now() - PENDING_UPLOAD_RESERVATION_MS),
+        // uploads reserve their space, abandoned ones stop counting. Deleted
+        // files free their space at once.
+        const countsTowardStorage = and(
+          isNull(files.deletedAt),
+          or(
+            eq(files.uploadStatus, 'complete'),
+            gt(
+              files.createdAt,
+              new Date(Date.now() - PENDING_UPLOAD_RESERVATION_MS),
+            ),
           ),
         );
         const [[entryFilesResult], [wishFilesResult], [messageFilesResult]] =
