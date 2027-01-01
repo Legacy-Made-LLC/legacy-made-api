@@ -654,7 +654,7 @@ export const files = pgTable(
 
     // Storage location
     storageType: text('storage_type').notNull(), // 'r2'
-    storageKey: text('storage_key').notNull(), // R2 object key
+    storageKey: text('storage_key').notNull().unique(), // R2 object key
 
     // Upload status (for multipart/async uploads)
     uploadStatus: text('upload_status').default('pending').notNull(), // 'pending' | 'uploading' | 'complete' | 'failed'

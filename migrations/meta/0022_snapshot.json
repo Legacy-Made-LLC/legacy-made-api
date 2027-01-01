@@ -1,5 +1,5 @@
 {
-  "id": "3025162d-56ee-43f3-b66b-427e68ba8381",
+  "id": "2a2e845b-10bb-4f86-bffb-1d09af33a937",
   "prevId": "59b1f9c8-e9ab-4242-9db0-94163e8092e1",
   "version": "7",
   "dialect": "postgresql",
@@ -896,7 +896,15 @@
         }
       },
       "compositePrimaryKeys": {},
-      "uniqueConstraints": {},
+      "uniqueConstraints": {
+        "files_storage_key_unique": {
+          "name": "files_storage_key_unique",
+          "nullsNotDistinct": false,
+          "columns": [
+            "storage_key"
+          ]
+        }
+      },
       "policies": {
         "bypass_rls_policy": {
           "name": "bypass_rls_policy",

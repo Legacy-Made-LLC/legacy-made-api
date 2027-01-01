@@ -471,25 +471,5 @@ describeIfEnv('File deletion integration', () => {
       expect(purgedKeys()).toEqual(['del_test_retry/child']);
       expect(await markedFilesOf('del_test_retry')).toEqual([]);
     });
-
-    it('keeps an object that a file in use also points to', async () => {
-      const error = jest
-        .spyOn(Logger.prototype, 'error')
-        .mockReturnValue(undefined);
-      await seed('del_test_shared');
-      await setDeletedAt('del_test_shared/wish', HOLD_END);
-      await asOwner((tx) =>
-        tx
-          .update(files)
-          .set({ storageKey: 'del_test_shared/wish' })
-          .where(eq(files.storageKey, 'del_test_shared/message')),
-      );
-
-      await purgeService.purge(NOW);
-
-      expect(deleteObject).not.toHaveBeenCalled();
-      expect(error).toHaveBeenCalled();
-      expect(await rowsOf('del_test_shared')).toHaveLength(5);
-    });
   });
 });

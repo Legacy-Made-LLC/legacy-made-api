@@ -1,6 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
-import { and, eq, isNull, lte } from 'drizzle-orm';
+import { eq, lte } from 'drizzle-orm';
 import { DbService } from 'src/db/db.service';
 import { files } from 'src/schema';
 import { R2Service, toLoggableKey } from './r2.service';
@@ -65,10 +65,8 @@ export class DeletedFilesPurgeService {
     let purged = 0;
     for (const { id, storageKey } of dueFiles) {
       try {
-        if (await this.isInUse(storageKey)) {
-          throw new Error('A file in use has the same storage key');
-        }
-        // The object goes first: once the row is gone, nothing names it.
+        // The object goes first: once the row is gone, nothing names it. If the
+        // row then fails to go, the next run repeats both, which is harmless.
         await this.r2.deleteObject(storageKey, {
           timeoutMs: DELETE_TIMEOUT_MS,
         });
@@ -88,17 +86,5 @@ export class DeletedFilesPurgeService {
       due: dueFiles.length,
       purged,
     });
-  }
-
-  /** Whether a file that isn't deleted points to this stored object. */
-  private async isInUse(storageKey: string): Promise<boolean> {
-    const rows = await this.db.bypassRls((tx) =>
-      tx
-        .select({ id: files.id })
-        .from(files)
-        .where(and(eq(files.storageKey, storageKey), isNull(files.deletedAt)))
-        .limit(1),
-    );
-    return rows.length > 0;
   }
 }
