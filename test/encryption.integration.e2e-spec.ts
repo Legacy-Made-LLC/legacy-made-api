@@ -536,6 +536,13 @@ describeIfEnv('DEK copies integration', () => {
     });
   });
 
+  it("finds an account's keys whatever the capitals in the email", async () => {
+    const typed = `${CONTACT}@Example.com`.replace('enc', 'ENC');
+    expect(await encryption.getUserKeysByEmail(typed)).toEqual(
+      expect.objectContaining({ found: true }),
+    );
+  });
+
   describe('a contact who accepted', () => {
     const withoutContactCopy = [
       `device:${OWNER}:1:for-phone`,

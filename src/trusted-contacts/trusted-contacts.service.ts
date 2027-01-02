@@ -11,6 +11,7 @@ import { DbService, DrizzleTransaction } from '../db/db.service';
 import { EmailService } from '../email/email.service';
 import { EncryptionService } from '../encryption/encryption.service';
 import { EntitlementsService } from '../entitlements/entitlements.service';
+import { sameEmail } from '../lib/same-email';
 import { AccessLevel } from '../lib/types/cls';
 import { PlanAccessService } from '../plan-access/plan-access.service';
 import {
@@ -121,7 +122,7 @@ export class TrustedContactsService {
         .where(
           and(
             eq(trustedContacts.planId, planId),
-            eq(trustedContacts.email, contactFields.email),
+            sameEmail(trustedContacts.email, contactFields.email),
           ),
         );
 
@@ -647,7 +648,7 @@ export class TrustedContactsService {
         return tx
           .select({ id: users.id })
           .from(users)
-          .where(eq(users.email, inviteeEmail))
+          .where(sameEmail(users.email, inviteeEmail))
           .limit(1);
       });
 

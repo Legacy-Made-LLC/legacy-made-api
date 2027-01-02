@@ -1,5 +1,6 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { and, eq, or } from 'drizzle-orm';
+import { sameEmail } from '../lib/same-email';
 import { InvitationActionsService } from '../access-invitations/invitation-actions.service';
 import { DbService } from '../db/db.service';
 import { ApiClsService } from '../lib/api-cls.service';
@@ -64,7 +65,7 @@ export class SharedPlansService {
               ...(userEmail
                 ? [
                     and(
-                      eq(trustedContacts.email, userEmail),
+                      sameEmail(trustedContacts.email, userEmail),
                       eq(trustedContacts.accessStatus, 'pending'),
                     ),
                   ]
@@ -128,7 +129,7 @@ export class SharedPlansService {
               ...(userEmail
                 ? [
                     and(
-                      eq(trustedContacts.email, userEmail),
+                      sameEmail(trustedContacts.email, userEmail),
                       eq(trustedContacts.accessStatus, 'pending'),
                     ),
                   ]
@@ -209,7 +210,7 @@ export class SharedPlansService {
       .where(
         and(
           eq(trustedContacts.planId, planId),
-          eq(trustedContacts.email, userEmail),
+          sameEmail(trustedContacts.email, userEmail),
           eq(trustedContacts.accessStatus, 'pending'),
           planIsLive(),
         ),
