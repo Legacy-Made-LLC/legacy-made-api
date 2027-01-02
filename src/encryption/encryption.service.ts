@@ -7,6 +7,7 @@ import {
   InternalServerErrorException,
 } from '@nestjs/common';
 import { eq, and, or, sql, desc, inArray, ne } from 'drizzle-orm';
+import { sameEmail } from '../lib/same-email';
 import { DbService, DrizzleTransaction } from '../db/db.service';
 import { ApiClsService } from '../lib/api-cls.service';
 import { waitForUserRow } from '../lib/wait-for-user';
@@ -616,7 +617,7 @@ export class EncryptionService {
         })
         .from(userKeys)
         .innerJoin(users, eq(userKeys.userId, users.id))
-        .where(and(eq(users.email, email), eq(userKeys.isActive, true)))
+        .where(and(sameEmail(users.email, email), eq(userKeys.isActive, true)))
         .orderBy(desc(userKeys.keyVersion));
 
       if (rows.length === 0) {
@@ -1662,7 +1663,7 @@ export class EncryptionService {
       return tx
         .select({ id: users.id })
         .from(users)
-        .where(eq(sql`lower(${users.email})`, email.toLowerCase()));
+        .where(sameEmail(users.email, email));
     });
 
     return user?.id ?? null;

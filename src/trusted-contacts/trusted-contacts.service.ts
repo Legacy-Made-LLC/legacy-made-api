@@ -4,13 +4,14 @@ import {
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { and, eq, sql } from 'drizzle-orm';
+import { and, eq, inArray, sql } from 'drizzle-orm';
 import { ActivityLogService } from '../activity-log/activity-log.service';
 import { ApiConfigService } from '../config/api-config.service';
 import { DbService, DrizzleTransaction } from '../db/db.service';
 import { EmailService } from '../email/email.service';
 import { EncryptionService } from '../encryption/encryption.service';
 import { EntitlementsService } from '../entitlements/entitlements.service';
+import { sameEmail } from '../lib/same-email';
 import { AccessLevel } from '../lib/types/cls';
 import { PlanAccessService } from '../plan-access/plan-access.service';
 import {
@@ -25,6 +26,7 @@ import {
   encryptedDeks,
   plans,
   trustedContacts,
+  userKeys,
   users,
   type TrustedContact,
 } from '../schema';
@@ -120,7 +122,7 @@ export class TrustedContactsService {
         .where(
           and(
             eq(trustedContacts.planId, planId),
-            eq(trustedContacts.email, contactFields.email),
+            sameEmail(trustedContacts.email, contactFields.email),
           ),
         );
 
@@ -288,26 +290,67 @@ export class TrustedContactsService {
         .where(eq(trustedContacts.planId, planId))
         .orderBy(trustedContacts.createdAt);
 
-      // Batch-check which contacts have a DEK copy shared with them
-      const dekCopies = await tx
-        .select({ recipientId: encryptedDeks.recipientId })
-        .from(encryptedDeks)
-        .where(
-          and(
-            eq(encryptedDeks.planId, planId),
-            eq(encryptedDeks.dekType, 'contact'),
-          ),
-        );
-
-      const recipientsWithDek = new Set(dekCopies.map((d) => d.recipientId));
+      const withKey = await this.contactsWithKeyInTx(
+        tx,
+        planId,
+        contacts.map((contact) => contact.clerkUserId),
+      );
 
       return contacts.map((contact) => ({
         ...contact,
         dekShared: contact.clerkUserId
-          ? recipientsWithDek.has(contact.clerkUserId)
+          ? withKey.has(contact.clerkUserId)
           : false,
       }));
     });
+  }
+
+  /**
+   * Which of these people can open the plan on every phone they use.
+   *
+   * Each device has its own key, so a copy made for someone's old phone
+   * doesn't open the plan on a new one. They count only when every active
+   * device has a copy. Otherwise the owner would be told the plan is shared,
+   * with no way to share it again.
+   *
+   * @returns the user ids that don't need the owner to share again
+   */
+  private async contactsWithKeyInTx(
+    tx: DrizzleTransaction,
+    planId: string,
+    clerkUserIds: (string | null)[],
+  ): Promise<Set<string>> {
+    const userIds = clerkUserIds.filter((id) => id !== null);
+    if (userIds.length === 0) return new Set();
+
+    const copies = await tx
+      .select({
+        userId: encryptedDeks.recipientId,
+        keyVersion: encryptedDeks.keyVersion,
+      })
+      .from(encryptedDeks)
+      .where(
+        and(
+          eq(encryptedDeks.planId, planId),
+          eq(encryptedDeks.dekType, 'contact'),
+          inArray(encryptedDeks.recipientId, userIds),
+        ),
+      );
+    const deviceKeys = await tx
+      .select({ userId: userKeys.userId, keyVersion: userKeys.keyVersion })
+      .from(userKeys)
+      .where(
+        and(inArray(userKeys.userId, userIds), eq(userKeys.isActive, true)),
+      );
+
+    const withKey = new Set(copies.map((copy) => copy.userId));
+    for (const { userId, keyVersion } of deviceKeys) {
+      const hasCopy = copies.some(
+        (copy) => copy.userId === userId && copy.keyVersion === keyVersion,
+      );
+      if (!hasCopy) withKey.delete(userId);
+    }
+    return withKey;
   }
 
   /**
@@ -328,21 +371,9 @@ export class TrustedContactsService {
         throw new NotFoundException('Trusted contact not found');
       }
 
-      let dekShared = false;
-      if (trustedContact.clerkUserId) {
-        const [dekCopy] = await tx
-          .select({ id: encryptedDeks.id })
-          .from(encryptedDeks)
-          .where(
-            and(
-              eq(encryptedDeks.planId, planId),
-              eq(encryptedDeks.recipientId, trustedContact.clerkUserId),
-              eq(encryptedDeks.dekType, 'contact'),
-            ),
-          )
-          .limit(1);
-        dekShared = !!dekCopy;
-      }
+      const { clerkUserId } = trustedContact;
+      const withKey = await this.contactsWithKeyInTx(tx, planId, [clerkUserId]);
+      const dekShared = clerkUserId !== null && withKey.has(clerkUserId);
 
       return { ...trustedContact, dekShared };
     });
@@ -617,7 +648,7 @@ export class TrustedContactsService {
         return tx
           .select({ id: users.id })
           .from(users)
-          .where(eq(users.email, inviteeEmail))
+          .where(sameEmail(users.email, inviteeEmail))
           .limit(1);
       });
 
