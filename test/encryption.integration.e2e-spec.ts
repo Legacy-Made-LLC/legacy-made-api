@@ -566,6 +566,53 @@ describeIfEnv('DEK copies integration', () => {
     });
   });
 
+  describe('whether a contact can open the plan', () => {
+    const newPhone = { userId: CONTACT, keyVersion: 2, keyType: 'device' };
+    /** What the owner's app is told, from the list and from the one page. */
+    const isShared = async () => {
+      const [listed] = await contacts.findAll(planId);
+      const opened = await contacts.findOne(listed.id, planId);
+      expect(opened.dekShared).toBe(listed.dekShared);
+      return listed.dekShared;
+    };
+
+    it('is true while their only phone has a copy', async () => {
+      expect(await isShared()).toBe(true);
+    });
+
+    it('turns false with a new phone, until the owner shares again', async () => {
+      await asOwner((tx) =>
+        tx.insert(userKeys).values({ ...newPhone, publicKey: 'new-phone' }),
+      );
+      expect(await isShared()).toBe(false);
+
+      await encryption.storeEncryptedDek({
+        planId,
+        recipientId: CONTACT,
+        dekType: 'contact',
+        encryptedDek: 'for-new-phone',
+        keyVersion: 2,
+      });
+      expect(await isShared()).toBe(true);
+    });
+
+    it("doesn't count a phone that is no longer used", async () => {
+      await asOwner((tx) =>
+        tx
+          .insert(userKeys)
+          .values({ ...newPhone, publicKey: 'lost', isActive: false }),
+      );
+      expect(await isShared()).toBe(true);
+    });
+
+    it('is false when nothing was ever shared', async () => {
+      await asOwner((tx) =>
+        tx.delete(encryptedDeks).where(eq(encryptedDeks.recipientId, CONTACT)),
+      );
+      expect(await isShared()).toBe(false);
+    });
+  });
+
   describe('a device key that is removed or reported lost', () => {
     // The tablet (key 2) saved the recovery document, so that copy carries
     // key version 2. It is wrapped with the document's words, not the
